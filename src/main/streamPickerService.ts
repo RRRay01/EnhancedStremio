@@ -13,6 +13,7 @@ import type {
   StremioLibrarySnapshot,
   StremioStreamRaw,
 } from '../shared/types';
+import type { LocalStreamProxy } from './localStreamProxy';
 import type { SettingsStore } from './settingsStore';
 import type { StreamAddonEndpoint, StremioDataService } from './stremioDataService';
 import type { StreamUrlResolver } from './streamUrlResolver';
@@ -68,6 +69,7 @@ export class StreamPickerService {
     private readonly stremioDataService: StremioDataService,
     private readonly isUsingLibmpv: () => boolean,
     private readonly urlResolver?: StreamUrlResolver,
+    private readonly localStreamProxy?: LocalStreamProxy,
   ) {
     this.probeCachePath = join(userDataDir, 'probed-subtitles-cache.json');
     this.loadProbeCache();
@@ -81,6 +83,7 @@ export class StreamPickerService {
     this.probeAbort.abort();
     this.probeAbort = new AbortController();
     this.urlResolver?.abortBackgroundWork();
+    this.localStreamProxy?.abortBackgroundPrewarms();
   }
 
   private loadProbeCache(): void {
@@ -248,7 +251,11 @@ export class StreamPickerService {
       }
 
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
-        // Resolve Debrid/TorBox 302 redirects and warm DNS/TLS/CDN edge (cached for instant libmpv loadfile)
+        // Prefer LocalStreamProxy prewarm (single-shot 302 resolve + Head & Tail MKV Cues RAM prefetch)
+        if (this.localStreamProxy?.canProxyUrl(stream.url)) {
+          const warmed = await this.localStreamProxy.prewarmUrl(stream.url, signal);
+          return { ok: warmed.ok, bytesPreloaded: warmed.bytesWarmed };
+        }
         if (this.urlResolver) {
           const resolved = await this.urlResolver.resolveAndWarm(stream.url, {
             maxBytes: Math.min(maxBytes, 256 * 1024),
@@ -329,11 +336,15 @@ export class StreamPickerService {
       }
     }
 
-    // Fire-and-forget pre-resolve of the top recommended direct HTTP/Debrid stream
-    // so TorBox's 302 redirect & CDN TLS handshake are already done when the user clicks Play.
+    // Fire-and-forget pre-resolve + Head/Tail RAM prefetch of the top recommended direct HTTP/Debrid stream
+    // so TorBox's 302 redirect, CDN TLS handshake, and MKV Cues are already in RAM when the user clicks Play.
     const topDirect = ranked[0];
-    if (topDirect?.stream.url && /^https?:\/\//i.test(topDirect.stream.url) && this.urlResolver) {
-      void this.urlResolver.resolveAndWarm(topDirect.stream.url);
+    if (topDirect?.stream.url && /^https?:\/\//i.test(topDirect.stream.url)) {
+      if (this.localStreamProxy?.canProxyUrl(topDirect.stream.url)) {
+        void this.localStreamProxy.prewarmUrl(topDirect.stream.url);
+      } else if (this.urlResolver) {
+        void this.urlResolver.resolveAndWarm(topDirect.stream.url);
+      }
     }
 
     if (candidatesToProbe.length > 0) {
@@ -419,7 +430,11 @@ export class StreamPickerService {
 
       const bestDirect = ranked.find((r) => r.stream.url && /^https?:\/\//i.test(r.stream.url));
       if (bestDirect?.stream.url) {
-        await this.urlResolver.resolveAndWarm(bestDirect.stream.url, { maxBytes: 128 * 1024 });
+        if (this.localStreamProxy?.canProxyUrl(bestDirect.stream.url)) {
+          await this.localStreamProxy.prewarmUrl(bestDirect.stream.url);
+        } else {
+          await this.urlResolver.resolveAndWarm(bestDirect.stream.url, { maxBytes: 128 * 1024 });
+        }
       }
     } catch {
       // Non-fatal background warmup

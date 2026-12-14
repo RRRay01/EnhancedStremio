@@ -159,6 +159,34 @@ if (shellActive) {
       } catch {
         window.chrome.webview = webview;
       }
+      // Match official Stremio 5 (stremio-shell-ng): expose window.qt.webChannelTransport
+      // so web.stremio.com's withStreamingServer (module 11802) skips /hlsv2/probe and
+      // ffmpeg HLSv2 transcoding and passes direct MKV/MP4 URLs straight to libmpv.
+      if (window.self === window.top) {
+        const qtShim = {
+          webChannelTransport: {
+            send: function (msg) {
+              webview.postMessage(msg);
+            },
+            onmessage: function () {},
+          },
+        };
+        try {
+          Object.defineProperty(window, 'qt', {
+            value: qtShim,
+            configurable: true,
+            enumerable: true,
+            writable: true,
+          });
+        } catch {
+          window.qt = qtShim;
+        }
+        webview.addEventListener('message', function (ev) {
+          if (window.qt && window.qt.webChannelTransport && typeof window.qt.webChannelTransport.onmessage === 'function') {
+            try { window.qt.webChannelTransport.onmessage(ev); } catch {}
+          }
+        });
+      }
     })();`,
     true,
   );

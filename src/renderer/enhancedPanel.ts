@@ -1135,13 +1135,23 @@ export class EnhancedPanel {
 
     const mpv = this.mpvStatus;
     const mpvClass = mpv?.initialized ? 'ok' : mpv?.available ? 'muted' : 'warn';
+    const modeLabel =
+      mpv?.streamMode === 'direct-proxy'
+        ? ' · Direct Fast-Proxy'
+        : mpv?.streamMode === 'direct'
+          ? ' · Direct'
+          : mpv?.streamMode === 'local-torrent'
+            ? ' · Local Torrent'
+            : mpv?.streamMode === 'hlsv2'
+              ? ' · HLSv2'
+              : '';
     const loadTiming =
       typeof mpv?.lastLoadMs === 'number' && mpv.lastLoadMs > 0
-        ? ` · Start: ${(mpv.lastLoadMs / 1000).toFixed(1)}s${mpv.usedDirectCdnUrl ? ' (Direct CDN)' : ''}`
+        ? ` · Start: ${(mpv.lastLoadMs / 1000).toFixed(1)}s`
         : '';
     const mpvLabel = mpv
       ? mpv.initialized
-        ? `Native libmpv (${mpv.mpvVersion ? mpv.mpvVersion.replace(/^mpv\s+/i, '').split('-')[0] : 'active'}${mpv.hwdec ? ` · ${mpv.hwdec}` : ''}${loadTiming})`
+        ? `Native libmpv (${mpv.mpvVersion ? mpv.mpvVersion.replace(/^mpv\s+/i, '').split('-')[0] : 'active'}${mpv.hwdec ? ` · ${mpv.hwdec}` : ''}${modeLabel}${loadTiming})`
         : mpv.available
           ? 'Web HTML5 Player (libmpv available)'
           : 'Web HTML5 Player (libmpv-2.dll not found)'

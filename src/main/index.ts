@@ -9,6 +9,7 @@ import type {
   StremioStreamRaw,
 } from '../shared/types';
 import { ExtensionManager } from './extensionManager';
+import { LocalStreamProxy } from './localStreamProxy';
 import { MpvController } from './mpvController';
 import { NextEpisodePreloader } from './nextEpisodePreloader';
 import { SettingsStore } from './settingsStore';
@@ -116,6 +117,7 @@ let stopWatchingExtensions: (() => void) | null = null;
 let streamingServerManager: StreamingServerManager | null = null;
 let updaterService: UpdaterService | null = null;
 let mpvController: MpvController | null = null;
+let localStreamProxy: LocalStreamProxy | null = null;
 let streamUrlResolver: StreamUrlResolver | null = null;
 let streamPickerService: StreamPickerService | null = null;
 let nextEpisodePreloader: NextEpisodePreloader | null = null;
@@ -555,6 +557,7 @@ function registerIpcHandlers(
     updaterService?.dispose();
     stopWatchingExtensions?.();
     mpvController?.dispose();
+    localStreamProxy?.dispose();
     streamingServerManager?.stop();
     app.relaunch();
     app.exit(0);
@@ -656,7 +659,16 @@ async function createMainWindow(
       onPlaybackStarting: () => {
         streamPickerService?.abortBackgroundProbes();
       },
+      onPlaybackStopped: () => {
+        localStreamProxy?.abortActiveStream();
+      },
       resolveCachedUrl: (rawUrl) => streamUrlResolver?.getCachedFinalUrl(rawUrl) ?? null,
+      wrapStreamUrl: (rawUrl) => {
+        if (localStreamProxy?.canProxyUrl(rawUrl)) {
+          return { url: localStreamProxy.registerStream(rawUrl, true), proxied: true };
+        }
+        return { url: rawUrl, proxied: false };
+      },
     },
     settings.player.useLibmpv,
     settings.player.hardwareDecoding,
@@ -896,6 +908,12 @@ app.whenReady().then(async () => {
   const skipService = new SkipSegmentService();
   const stremioDataService = new StremioDataService(userDataDir, skipService);
   streamingServerManager = new StreamingServerManager(userDataDir);
+  localStreamProxy = new LocalStreamProxy();
+  try {
+    await localStreamProxy.start();
+  } catch (err) {
+    console.warn('[StremioEnhanced] LocalStreamProxy failed to start, using direct URLs:', err);
+  }
   streamUrlResolver = new StreamUrlResolver();
   streamPickerService = new StreamPickerService(
     userDataDir,
@@ -903,6 +921,7 @@ app.whenReady().then(async () => {
     stremioDataService,
     () => Boolean(mpvController?.isInitialized()),
     streamUrlResolver,
+    localStreamProxy,
   );
   nextEpisodePreloader = new NextEpisodePreloader(
     streamPickerService,
@@ -923,6 +942,7 @@ app.whenReady().then(async () => {
       nextEpisodePreloader?.cancel();
       stopWatchingExtensions?.();
       mpvController?.dispose();
+      localStreamProxy?.dispose();
       streamingServerManager?.stop();
     },
   );
@@ -976,6 +996,7 @@ app.on('before-quit', () => {
   nextEpisodePreloader?.cancel();
   updaterService?.dispose();
   mpvController?.dispose();
+  localStreamProxy?.dispose();
   streamingServerManager?.stop();
 });
 
@@ -984,6 +1005,7 @@ app.on('window-all-closed', () => {
   updaterService?.dispose();
   stopWatchingExtensions?.();
   mpvController?.dispose();
+  localStreamProxy?.dispose();
   streamingServerManager?.stop();
   if (process.platform !== 'darwin') {
     app.quit();

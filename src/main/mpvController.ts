@@ -96,7 +96,9 @@ export interface MpvControllerCallbacks {
   onInterfaceScaleRequest(scale: number): void;
   onQuitRequest(): void;
   onPlaybackStarting?: () => void;
+  onPlaybackStopped?: () => void;
   resolveCachedUrl?: (rawUrl: string) => string | null;
+  wrapStreamUrl?: (rawUrl: string) => { url: string; proxied: boolean };
 }
 
 interface KoffiMpvBindings {
@@ -140,6 +142,7 @@ export class MpvController {
   private loadStartedAt = 0;
   private lastLoadMs: number | undefined;
   private usedDirectCdnUrl = false;
+  private streamMode: MpvRuntimeStatus['streamMode'];
   private videoReadyEmitted = false;
   private hasActiveFile = false;
   private assFontSizePercent = 100;
@@ -176,6 +179,7 @@ export class MpvController {
       hwdec: this.ctx ? this.getPropString('hwdec-current') ?? undefined : undefined,
       lastLoadMs: this.lastLoadMs,
       usedDirectCdnUrl: this.usedDirectCdnUrl,
+      streamMode: this.streamMode,
       error: this.initError,
     };
   }
@@ -244,7 +248,7 @@ export class MpvController {
           : BigInt(nativeWindowHandle.readUInt32LE(0));
 
       bindings.mpv_set_option_string(ctx, 'wid', hwnd.toString());
-      bindings.mpv_set_option_string(ctx, 'vo', 'gpu-next');
+      bindings.mpv_set_option_string(ctx, 'vo', 'gpu-next,gpu');
       bindings.mpv_set_option_string(
         ctx,
         'hwdec',
@@ -264,13 +268,11 @@ export class MpvController {
       bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '150MiB');
       bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '75MiB');
       bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '30');
-      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-analyzeduration', '1.5');
       bindings.mpv_set_option_string(
         ctx,
-        'demuxer-lavf-o',
-        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,multiple_requests=1',
+        'stream-lavf-o',
+        'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5',
       );
-      bindings.mpv_set_option_string(ctx, 'stream-lavf-o', 'http_persistent=1');
       bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
       bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
       bindings.mpv_set_option_string(ctx, 'force-window', 'no');
@@ -476,12 +478,30 @@ export class MpvController {
           this.hasActiveFile = true;
           this.lastEmittedRaw.clear();
 
-          // If we already pre-resolved a Debrid/TorBox 302 redirect to its final CDN URL, use it directly
+          // Route remote HTTP(S) Debrid/TorBox streams through LocalStreamProxy (single-shot 302 resolve,
+          // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and 4-conn striped read-ahead)
           if (cmdArgs[1]) {
-            const directUrl = this.callbacks.resolveCachedUrl?.(cmdArgs[1]);
-            if (directUrl && directUrl !== cmdArgs[1]) {
-              cmdArgs[1] = directUrl;
-              this.usedDirectCdnUrl = true;
+            const rawUrl = cmdArgs[1];
+            if (/\/hlsv2\//i.test(rawUrl)) {
+              this.streamMode = 'hlsv2';
+            } else if (/^http:\/\/(?:127\.0\.0\.1|localhost):11470\//i.test(rawUrl)) {
+              this.streamMode = 'local-torrent';
+            } else if (this.callbacks.wrapStreamUrl) {
+              const wrapped = this.callbacks.wrapStreamUrl(rawUrl);
+              cmdArgs[1] = wrapped.url;
+              if (wrapped.proxied) {
+                this.streamMode = 'direct-proxy';
+                this.usedDirectCdnUrl = true;
+              } else {
+                this.streamMode = 'direct';
+              }
+            } else {
+              const directUrl = this.callbacks.resolveCachedUrl?.(rawUrl);
+              if (directUrl && directUrl !== rawUrl) {
+                cmdArgs[1] = directUrl;
+                this.usedDirectCdnUrl = true;
+              }
+              this.streamMode = 'direct';
             }
           }
 
@@ -490,6 +510,7 @@ export class MpvController {
             ready: false,
           });
         } else if (cmdName === 'stop') {
+          this.callbacks.onPlaybackStopped?.();
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();

@@ -53,6 +53,7 @@ export interface MpvRuntimeStatus {
   hwdec?: string;
   lastLoadMs?: number;
   usedDirectCdnUrl?: boolean;
+  streamMode?: 'direct-proxy' | 'direct' | 'hlsv2' | 'local-torrent';
   error?: string;
 }
 
