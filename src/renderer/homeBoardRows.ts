@@ -281,9 +281,31 @@ export class HomeBoardRows {
     }
   }
 
-  private findAnchorPoint(): { board: HTMLElement; afterNode: Element | null } | null {
-    const board = document.querySelector<HTMLElement>('[class*="board-content-"]');
-    if (!board) return null;
+  private findAnchorPoint(): {
+    board: HTMLElement;
+    afterNode: Element | null;
+    padLeft: string;
+    padRight: string;
+  } | null {
+    // Anchor directly off the real scrollable board rows container (parent of `.board-row-*`),
+    // NEVER the outer `board-content-container-*` nav shell!
+    const firstBoardRow = document.querySelector<HTMLElement>('[class*="board-row-"]');
+    const board = firstBoardRow?.parentElement;
+    if (!board || !firstBoardRow) return null;
+
+    const rowStyle = window.getComputedStyle(firstBoardRow);
+    const padLeft =
+      rowStyle.paddingLeft && rowStyle.paddingLeft !== '0px'
+        ? rowStyle.paddingLeft
+        : rowStyle.marginLeft && rowStyle.marginLeft !== '0px'
+          ? rowStyle.marginLeft
+          : '24px';
+    const padRight =
+      rowStyle.paddingRight && rowStyle.paddingRight !== '0px'
+        ? rowStyle.paddingRight
+        : rowStyle.marginRight && rowStyle.marginRight !== '0px'
+          ? rowStyle.marginRight
+          : '24px';
 
     const children = Array.from(board.children).filter(
       (el) => el.id !== 'se-home-watchlist-row' && el.id !== 'se-home-recommended-row',
@@ -293,15 +315,23 @@ export class HomeBoardRows {
     // Locate the "Continue watching" row specifically
     const continueRow = children.find((row) => {
       const titleEl = row.querySelector('[class*="title-"]');
-      const txt = (titleEl?.textContent ?? row.textContent ?? '').slice(0, 80);
+      const txt = (titleEl?.textContent ?? row.textContent ?? '').slice(0, 100);
       return /continue\s+watching/i.test(txt);
     });
 
     if (continueRow) {
-      return { board, afterNode: continueRow };
+      return { board, afterNode: continueRow, padLeft, padRight };
     }
-    // Fallback: insert above the first regular catalog row
-    return { board, afterNode: null };
+
+    // Fallback when no Continue Watching row exists: insert directly before the first catalog row
+    // (which keeps us BELOW the Hero Banner if one exists!)
+    const firstCatalogRow = children.find((row) => /board-row-/i.test(row.className));
+    return {
+      board,
+      afterNode: firstCatalogRow?.previousElementSibling ?? null,
+      padLeft,
+      padRight,
+    };
   }
 
   private ensureInjected(): void {
@@ -314,7 +344,7 @@ export class HomeBoardRows {
     const anchor = this.findAnchorPoint();
     if (!anchor) return;
 
-    const { board, afterNode } = anchor;
+    const { board, afterNode, padLeft, padRight } = anchor;
 
     // 1. Watchlist Row
     if (this.settings.home.showWatchlistRow && this.library.watchlist.length > 0) {
@@ -323,6 +353,8 @@ export class HomeBoardRows {
         this.watchlistHost.id = 'se-home-watchlist-row';
         this.watchlistShadow = this.watchlistHost.attachShadow({ mode: 'open' });
       }
+      this.watchlistHost.style.paddingLeft = padLeft;
+      this.watchlistHost.style.paddingRight = padRight;
       if (this.watchlistHost.parentElement !== board) {
         if (afterNode) {
           afterNode.insertAdjacentElement('afterend', this.watchlistHost);
@@ -342,6 +374,8 @@ export class HomeBoardRows {
         this.recsHost.id = 'se-home-recommended-row';
         this.recsShadow = this.recsHost.attachShadow({ mode: 'open' });
       }
+      this.recsHost.style.paddingLeft = padLeft;
+      this.recsHost.style.paddingRight = padRight;
       const prevSibling =
         this.watchlistHost && this.watchlistHost.parentElement === board
           ? this.watchlistHost

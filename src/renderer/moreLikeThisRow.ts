@@ -46,6 +46,7 @@ export class MoreLikeThisRow {
   private data: RecommendationResponse | null = null;
   private loading = false;
   private expanded = false;
+  private routePollTimer: number | null = null;
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -197,6 +198,8 @@ export class MoreLikeThisRow {
   mount(): void {
     document.body?.appendChild(this.host);
     window.addEventListener('hashchange', this.onHashChange);
+    window.addEventListener('popstate', this.onHashChange);
+    this.routePollTimer = window.setInterval(this.onHashChange, 500);
     this.onHashChange();
   }
 
@@ -320,6 +323,11 @@ export class MoreLikeThisRow {
 
   dispose(): void {
     window.removeEventListener('hashchange', this.onHashChange);
+    window.removeEventListener('popstate', this.onHashChange);
+    if (this.routePollTimer !== null) {
+      window.clearInterval(this.routePollTimer);
+      this.routePollTimer = null;
+    }
     this.host.remove();
   }
 }
