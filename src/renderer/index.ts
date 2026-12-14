@@ -1,4 +1,6 @@
 import { EnhancedPanel } from './enhancedPanel';
+import { HomeBoardRows } from './homeBoardRows';
+import { MoreLikeThisRow } from './moreLikeThisRow';
 import { NextEpisodeCard } from './nextEpisodeCard';
 import { PlaybackTracker } from './playbackTracker';
 import { PluginRuntime } from './pluginRuntime';
@@ -6,6 +8,7 @@ import { SkipOverlay } from './skipOverlay';
 import { StreamPickerUI } from './streamPicker';
 import { SubtitleFixer } from './subtitleFixer';
 import { UpdateBanner } from './updateBanner';
+import { WatchPartyUI } from './watchPartyUI';
 
 declare global {
   interface Window {
@@ -23,12 +26,30 @@ async function bootstrap(): Promise<void> {
 
   window.__seRuntimeBootstrapped = true;
 
-  const [initialSettings, initialLibrary, assFallbackFont, initialUpdateStatus] = await Promise.all([
+  const [
+    initialSettings,
+    initialLibrary,
+    assFallbackFont,
+    initialUpdateStatus,
+    initialWatchParty,
+  ] = await Promise.all([
     bridge.getSettings(),
     bridge.getLibrarySnapshot(),
     bridge.getAssFallbackFont().catch(() => null),
     bridge.getUpdateStatus().catch(() => ({ phase: 'idle' as const, currentVersion: '1.0.0' })),
+    bridge.getWatchPartyState().catch(() => ({
+      status: 'idle' as const,
+      isHost: false,
+      hostOnlyControl: true,
+      clientId: '',
+      nickname: 'Viewer',
+      members: [],
+      remotePlayback: null,
+      chat: [],
+    })),
   ]);
+
+  let currentSettings = initialSettings;
   const subtitleFixer = new SubtitleFixer(initialSettings, assFallbackFont, bridge);
   subtitleFixer.install();
 
@@ -44,14 +65,33 @@ async function bootstrap(): Promise<void> {
     initialSettings,
     initialLibrary,
     initialUpdateStatus,
+    subtitleFixer,
+    initialWatchParty,
   );
   const updateBanner = new UpdateBanner(bridge, tracker, initialUpdateStatus);
   const streamPicker = new StreamPickerUI(bridge, initialSettings);
   const nextEpisodeCard = new NextEpisodeCard(bridge, initialSettings);
+  const homeBoardRows = new HomeBoardRows(bridge, initialSettings, initialLibrary);
+  const moreLikeThisRow = new MoreLikeThisRow(bridge, initialSettings);
+  const watchPartyUI = new WatchPartyUI(bridge, tracker, initialWatchParty, () => {
+    panel.openWatchPartyTab();
+  });
   panelRef = panel;
 
+  subtitleFixer.setOnExternalSubtitleCaptured(() => {
+    if (currentSettings.subtitles.autoSyncExternalOnLoad && tracker.getSnapshot().isPlayerRoute) {
+      void panel.runAutoSyncSubtitles().then((res) => {
+        if (res.ok) {
+          watchPartyUI.showToast(res.message);
+        }
+      });
+    }
+  });
+
   const onPlaybackTick = () => {
-    nextEpisodeCard.onPlaybackUpdate(tracker.getSnapshot());
+    const snap = tracker.getSnapshot();
+    nextEpisodeCard.onPlaybackUpdate(snap);
+    watchPartyUI.onPlaybackUpdate(snap);
   };
   tracker.on('timeupdate', onPlaybackTick);
   tracker.on('state', onPlaybackTick);
@@ -62,6 +102,9 @@ async function bootstrap(): Promise<void> {
     skipOverlay.mount();
     panel.mount();
     updateBanner.mount();
+    homeBoardRows.mount();
+    moreLikeThisRow.mount();
+    watchPartyUI.mount();
     void bridge.notifyRuntimeReady();
   };
 
@@ -72,12 +115,15 @@ async function bootstrap(): Promise<void> {
   }
 
   bridge.onSettingsChanged((nextSettings) => {
+    currentSettings = nextSettings;
     subtitleFixer.updateSettings(nextSettings);
     tracker.updateSettings(nextSettings);
     skipOverlay.updateSettings(nextSettings);
     panel.updateSettings(nextSettings);
     streamPicker.updateSettings(nextSettings);
     nextEpisodeCard.updateSettings(nextSettings);
+    homeBoardRows.updateSettings(nextSettings);
+    moreLikeThisRow.updateSettings(nextSettings);
   });
 
   bridge.onExtensionsChanged((list) => {
@@ -87,11 +133,26 @@ async function bootstrap(): Promise<void> {
   bridge.onLibraryChanged((snapshot) => {
     pluginRuntime.updateLibrarySnapshot(snapshot);
     panel.setLibrary(snapshot);
+    homeBoardRows.setLibrary(snapshot);
   });
 
   bridge.onUpdateStatusChanged((status) => {
     panel.setUpdateStatus(status);
     updateBanner.setStatus(status);
+  });
+
+  bridge.onWatchPartyChanged((state) => {
+    panel.setWatchPartyState(state);
+    watchPartyUI.setState(state);
+  });
+
+  bridge.onWatchPartyAction((action) => {
+    void watchPartyUI.handleRemoteAction(action);
+  });
+
+  bridge.onWatchPartyInvite((code) => {
+    panel.openWatchPartyTab(code);
+    watchPartyUI.showToast(`Watch Party invite received: ${code}`);
   });
 }
 

@@ -7,18 +7,23 @@ import type {
   SkipLookupRequest,
   StreamPickerRequest,
   StremioStreamRaw,
+  SubtitleSyncRequest,
 } from '../shared/types';
+import { formatRoomCode, normalizeRoomCode } from '../shared/watchPartyCrypto';
 import { ExtensionManager } from './extensionManager';
 import { LocalStreamProxy } from './localStreamProxy';
 import { MpvController } from './mpvController';
 import { NextEpisodePreloader } from './nextEpisodePreloader';
+import { RecommendationService } from './recommendationService';
 import { SettingsStore } from './settingsStore';
 import { SkipSegmentService } from './skipSegmentService';
 import { StreamPickerService } from './streamPickerService';
 import { StreamUrlResolver } from './streamUrlResolver';
 import { StremioDataService } from './stremioDataService';
 import { StreamingServerManager } from './streamingServerManager';
+import { SubtitleSyncService } from './subtitleSyncService';
 import { UpdaterService } from './updaterService';
+import { WatchPartyService } from './watchPartyService';
 
 const STREMIO_WEB_URL = 'https://web.stremio.com/';
 const ALLOWED_NAVIGATION_HOSTS = new Set([
@@ -121,7 +126,26 @@ let localStreamProxy: LocalStreamProxy | null = null;
 let streamUrlResolver: StreamUrlResolver | null = null;
 let streamPickerService: StreamPickerService | null = null;
 let nextEpisodePreloader: NextEpisodePreloader | null = null;
+let recommendationService: RecommendationService | null = null;
+let subtitleSyncService: SubtitleSyncService | null = null;
+let watchPartyService: WatchPartyService | null = null;
+let pendingWatchPartyInviteCode: string | null = null;
 let hasAttemptedInitialHydration = false;
+
+function extractPartyCodeFromArgv(argv: readonly string[]): string | null {
+  for (const arg of argv) {
+    if (typeof arg === 'string' && /^stremio-enhanced:\/\/party\//i.test(arg.trim())) {
+      const norm = normalizeRoomCode(arg);
+      if (norm) return formatRoomCode(norm);
+    }
+  }
+  return null;
+}
+
+if (app.isPackaged) {
+  app.setAsDefaultProtocolClient('stremio-enhanced');
+}
+pendingWatchPartyInviteCode = extractPartyCodeFromArgv(process.argv);
 let cachedAssFallbackFont: { name: string; bytes: Uint8Array } | null | undefined;
 
 function loadSystemAssFallbackFont(): { name: string; bytes: Uint8Array } | null {
@@ -551,9 +575,20 @@ function registerIpcHandlers(
     mpvController?.seekTo(seconds);
   });
 
+  ipcMain.handle('se:mpv:setPaused', (event, paused: boolean) => {
+    assertMainWindowSender(event);
+    mpvController?.setPaused(Boolean(paused));
+  });
+
+  ipcMain.handle('se:mpv:setSubDelay', (event, seconds: number) => {
+    assertMainWindowSender(event);
+    mpvController?.setSubDelay(seconds);
+  });
+
   ipcMain.handle('se:app:relaunch', (event) => {
     assertMainWindowSender(event);
     nextEpisodePreloader?.cancel();
+    watchPartyService?.dispose();
     updaterService?.dispose();
     stopWatchingExtensions?.();
     mpvController?.dispose();
@@ -616,6 +651,124 @@ function registerIpcHandlers(
     assertMainWindowSender(event);
     nextEpisodePreloader?.cancel();
   });
+
+  // Recommendations ("More Like This" & "Recommended For You")
+  ipcMain.handle(
+    'se:recs:moreLikeThis',
+    async (event, request: { type: 'movie' | 'series'; imdbId: string }) => {
+      assertMainWindowSender(event);
+      if (!recommendationService) {
+        return { items: [], sourceLabel: 'Unavailable', cached: false, fetchedAt: Date.now() };
+      }
+      return recommendationService.getMoreLikeThis(request);
+    },
+  );
+
+  ipcMain.handle('se:recs:forYou', async (event) => {
+    assertMainWindowSender(event);
+    if (!recommendationService) {
+      return { items: [], sourceLabel: 'Unavailable', cached: false, fetchedAt: Date.now() };
+    }
+    return recommendationService.getPersonalizedRecommendations(stremioDataService.getSnapshot());
+  });
+
+  // Auto-Sync Subtitles
+  ipcMain.handle('se:subtitles:autoSync', async (event, request: SubtitleSyncRequest) => {
+    assertMainWindowSender(event);
+    if (!subtitleSyncService) {
+      return {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none' as const,
+        matchedCues: 0,
+        message: 'Subtitle sync service unavailable.',
+      };
+    }
+    return subtitleSyncService.autoSync(request);
+  });
+
+  // Watch Party (E2EE)
+  ipcMain.handle('se:watchParty:getState', (event) => {
+    assertMainWindowSender(event);
+    return (
+      watchPartyService?.getState() ?? {
+        status: 'idle' as const,
+        isHost: false,
+        hostOnlyControl: true,
+        clientId: '',
+        nickname: settingsStore.get().watchParty.nickname,
+        members: [],
+        remotePlayback: null,
+        chat: [],
+      }
+    );
+  });
+
+  ipcMain.handle(
+    'se:watchParty:create',
+    async (event, options?: { nickname?: string; hostOnlyControl?: boolean }) => {
+      assertMainWindowSender(event);
+      const wpSettings = settingsStore.get().watchParty;
+      if (!watchPartyService) return null;
+      return watchPartyService.createRoom({
+        nickname: options?.nickname || wpSettings.nickname,
+        hostOnlyControl: options?.hostOnlyControl ?? wpSettings.hostOnlyControl,
+        customRelayUrl: wpSettings.customRelayUrl,
+      });
+    },
+  );
+
+  ipcMain.handle(
+    'se:watchParty:join',
+    async (event, request: { code: string; nickname?: string }) => {
+      assertMainWindowSender(event);
+      const wpSettings = settingsStore.get().watchParty;
+      if (!watchPartyService) return null;
+      return watchPartyService.joinRoom({
+        code: request.code,
+        nickname: request.nickname || wpSettings.nickname,
+        customRelayUrl: wpSettings.customRelayUrl,
+      });
+    },
+  );
+
+  ipcMain.handle('se:watchParty:leave', async (event) => {
+    assertMainWindowSender(event);
+    return watchPartyService?.leaveRoom();
+  });
+
+  ipcMain.handle('se:watchParty:setHostOnly', async (event, hostOnly: boolean) => {
+    assertMainWindowSender(event);
+    return watchPartyService?.setHostOnlyControl(hostOnly);
+  });
+
+  ipcMain.handle('se:watchParty:sendChat', async (event, text: string) => {
+    assertMainWindowSender(event);
+    await watchPartyService?.sendChat(text);
+  });
+
+  ipcMain.handle(
+    'se:watchParty:publishPlayback',
+    async (
+      event,
+      state: {
+        imdbId: string;
+        type: 'movie' | 'series';
+        videoId?: string;
+        season?: number;
+        episode?: number;
+        title?: string;
+        timeSec: number;
+        paused: boolean;
+        playbackRate?: number;
+        force?: boolean;
+      },
+    ) => {
+      assertMainWindowSender(event);
+      await watchPartyService?.publishPlaybackState(state);
+    },
+  );
 }
 
 async function createMainWindow(
@@ -882,6 +1035,15 @@ async function createMainWindow(
     if (reloaded) return;
     await syncInjectedThemes(win, extensionManager);
     await injectRendererRuntime(win);
+    if (pendingWatchPartyInviteCode) {
+      const code = pendingWatchPartyInviteCode;
+      pendingWatchPartyInviteCode = null;
+      setTimeout(() => {
+        if (!win.isDestroyed()) {
+          win.webContents.send('se:watchParty:invite', code);
+        }
+      }, 1200);
+    }
   });
 
   const urlArg = process.argv.find((arg) => arg.startsWith('--url='));
@@ -891,7 +1053,15 @@ async function createMainWindow(
   return win;
 }
 
-app.on('second-instance', () => {
+app.on('second-instance', (_event, commandLine) => {
+  const inviteCode = extractPartyCodeFromArgv(commandLine);
+  if (inviteCode) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('se:watchParty:invite', inviteCode);
+    } else {
+      pendingWatchPartyInviteCode = inviteCode;
+    }
+  }
   const focusTarget = shellWindow && !shellWindow.isDestroyed() ? shellWindow : mainWindow;
   if (focusTarget && !focusTarget.isDestroyed()) {
     if (focusTarget.isMinimized()) focusTarget.restore();
@@ -933,6 +1103,22 @@ app.whenReady().then(async () => {
       }
     },
   );
+  recommendationService = new RecommendationService(userDataDir);
+  subtitleSyncService = new SubtitleSyncService(() => {
+    return mpvController?.getActiveMediaInfo() ?? { mediaUrl: null, hasEmbeddedSubs: false };
+  });
+  watchPartyService = new WatchPartyService({
+    onStateChanged: (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:watchParty:changed', state);
+      }
+    },
+    onRemoteAction: (action) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:watchParty:action', action);
+      }
+    },
+  });
   updaterService = new UpdaterService(
     (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -941,6 +1127,7 @@ app.whenReady().then(async () => {
     },
     () => {
       nextEpisodePreloader?.cancel();
+      watchPartyService?.dispose();
       stopWatchingExtensions?.();
       mpvController?.dispose();
       localStreamProxy?.dispose();
@@ -995,6 +1182,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   nextEpisodePreloader?.cancel();
+  watchPartyService?.dispose();
   updaterService?.dispose();
   mpvController?.dispose();
   localStreamProxy?.dispose();
@@ -1003,6 +1191,7 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   nextEpisodePreloader?.cancel();
+  watchPartyService?.dispose();
   updaterService?.dispose();
   stopWatchingExtensions?.();
   mpvController?.dispose();

@@ -43,6 +43,12 @@ export class SubtitleFixer {
   private lastRawAssContent: string | null = null;
   private lastAssTimeSec = 0;
 
+  // External subtitle capture & live sync delay state (for Auto-Sync Subtitles)
+  private readonly originalCueTimes = new WeakMap<VTTCue, { start: number; end: number }>();
+  private lastCapturedExternalSubText: string | null = null;
+  private externalSubDelaySec = 0;
+  private onExternalSubtitleCaptured?: (text: string) => void;
+
   constructor(
     initialSettings: AppSettings,
     assFallbackFont: AssFallbackFontResponse | null = null,
@@ -63,6 +69,7 @@ export class SubtitleFixer {
     this.installAssFontFallbackHook();
     this.installAssWorkerSizeHook();
     this.installNativeSizeMenuPatcher();
+    this.installExternalSubtitleCaptureHook();
 
     if (typeof window.VTTCue === 'undefined') return;
 
@@ -84,6 +91,7 @@ export class SubtitleFixer {
       window.TextTrack.prototype.addCue = function (cue: TextTrackCue) {
         if (cue instanceof window.VTTCue) {
           fixer.captureOriginalMetadata(cue);
+          fixer.captureAndShiftCueTime(cue);
           if (fixer.enabled) {
             fixer.applyCleanLayout(cue, fixer.lastOffsetPercent);
           }
@@ -473,6 +481,189 @@ export class SubtitleFixer {
       this.styleEl.remove();
       this.styleEl = null;
     }
+  }
+
+  setOnExternalSubtitleCaptured(cb: (text: string) => void): void {
+    this.onExternalSubtitleCaptured = cb;
+  }
+
+  getExternalSubtitleDelaySec(): number {
+    return this.externalSubDelaySec;
+  }
+
+  /**
+   * Returns the active external subtitle text (from intercepted fetch, ASS worker, or active VTT cues)
+   * so SubtitleSyncService can cross-correlate cue timestamps against the playing video.
+   */
+  getCapturedSubtitleText(): string | null {
+    if (this.lastCapturedExternalSubText && this.lastCapturedExternalSubText.length > 40) {
+      return this.lastCapturedExternalSubText;
+    }
+    if (this.lastRawAssContent && this.lastRawAssContent.length > 40) {
+      return this.lastRawAssContent;
+    }
+
+    // Fallback: serialize active VTT TextTrack cues
+    const lines: string[] = ['WEBVTT', ''];
+    let count = 0;
+    for (const video of Array.from(document.querySelectorAll('video'))) {
+      for (const track of Array.from(video.textTracks || [])) {
+        if (track.mode === 'disabled') continue;
+        for (const cue of Array.from(track.cues || [])) {
+          if (!(cue instanceof window.VTTCue)) continue;
+          const orig = this.originalCueTimes.get(cue);
+          const s = orig ? orig.start : cue.startTime;
+          const e = orig ? orig.end : cue.endTime;
+          lines.push(`${this.formatVttTime(s)} --> ${this.formatVttTime(e)}`);
+          lines.push(cue.text || '.');
+          lines.push('');
+          count++;
+        }
+      }
+    }
+    return count >= 5 ? lines.join('\n') : null;
+  }
+
+  /**
+   * Applies an exact additive offset (seconds) to active external VTT/ASS subtitles.
+   * Restores pristine original cue timings when `offsetSec === 0`.
+   */
+  setExternalSubtitleDelaySec(offsetSec: number): void {
+    const clean = Number.isFinite(offsetSec)
+      ? Math.max(-60, Math.min(60, Math.round(offsetSec * 100) / 100))
+      : 0;
+    this.externalSubDelaySec = Object.is(clean, -0) ? 0 : clean;
+
+    for (const video of Array.from(document.querySelectorAll('video'))) {
+      for (const track of Array.from(video.textTracks || [])) {
+        for (const cue of Array.from(track.cues || [])) {
+          if (cue instanceof window.VTTCue) {
+            this.captureAndShiftCueTime(cue);
+          }
+        }
+      }
+    }
+
+    if (this.activeAssWorker && this.lastRawAssContent && this.origWorkerPostMessage) {
+      try {
+        const scaled = scaleAssFontSizes(this.lastRawAssContent, this.assFontSizePercent);
+        const shifted = this.shiftAssContentTimestamps(scaled, this.externalSubDelaySec);
+        this.origWorkerPostMessage.call(this.activeAssWorker, {
+          target: 'set-track',
+          content: shifted,
+        });
+        this.origWorkerPostMessage.call(this.activeAssWorker, {
+          target: 'video',
+          currentTime: this.lastAssTimeSec,
+          isPaused: true,
+          rate: 1,
+        });
+      } catch {
+        // Ignore terminated worker
+      }
+    }
+  }
+
+  private formatVttTime(sec: number): string {
+    const clamped = Math.max(0, sec);
+    const h = Math.floor(clamped / 3600);
+    const m = Math.floor((clamped % 3600) / 60);
+    const s = (clamped % 60).toFixed(3).padStart(6, '0');
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${s}`;
+  }
+
+  private formatAssTime(sec: number): string {
+    const clamped = Math.max(0, sec);
+    const h = Math.floor(clamped / 3600);
+    const m = Math.floor((clamped % 3600) / 60);
+    const s = (clamped % 60).toFixed(2).padStart(5, '0');
+    return `${h}:${String(m).padStart(2, '0')}:${s}`;
+  }
+
+  private parseAssTime(raw: string): number | null {
+    const parts = raw.trim().split(':');
+    if (parts.length !== 3) return null;
+    const h = Number(parts[0]);
+    const m = Number(parts[1]);
+    const s = Number(parts[2]);
+    return Number.isFinite(h) && Number.isFinite(m) && Number.isFinite(s)
+      ? h * 3600 + m * 60 + s
+      : null;
+  }
+
+  private shiftAssContentTimestamps(assContent: string, offsetSec: number): string {
+    if (offsetSec === 0) return assContent;
+    return assContent
+      .split(/\r?\n/)
+      .map((line) => {
+        if (!/^\s*Dialogue\s*:/i.test(line)) return line;
+        const prefixIdx = line.indexOf(':');
+        const fields = line.slice(prefixIdx + 1).split(',');
+        if (fields.length < 10) return line;
+        const s = this.parseAssTime(fields[1]);
+        const e = this.parseAssTime(fields[2]);
+        if (s === null || e === null) return line;
+        fields[1] = this.formatAssTime(s + offsetSec);
+        fields[2] = this.formatAssTime(Math.max(s + offsetSec + 0.05, e + offsetSec));
+        return `${line.slice(0, prefixIdx + 1)}${fields.join(',')}`;
+      })
+      .join('\n');
+  }
+
+  private captureAndShiftCueTime(cue: VTTCue): void {
+    let orig = this.originalCueTimes.get(cue);
+    if (!orig) {
+      orig = { start: cue.startTime, end: cue.endTime };
+      this.originalCueTimes.set(cue, orig);
+    }
+    if (this.externalSubDelaySec === 0 && cue.startTime === orig.start && cue.endTime === orig.end) {
+      return;
+    }
+    try {
+      const nextStart = Math.max(0, orig.start + this.externalSubDelaySec);
+      const nextEnd = Math.max(nextStart + 0.05, orig.end + this.externalSubDelaySec);
+      cue.startTime = nextStart;
+      cue.endTime = nextEnd;
+    } catch {
+      // Ignore invalid cue state
+    }
+  }
+
+  private installExternalSubtitleCaptureHook(): void {
+    if (typeof window.fetch !== 'function') return;
+    const origFetch = window.fetch.bind(window);
+    const fixer = this;
+
+    window.fetch = (async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      const res = await origFetch(input, init);
+      try {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        const looksLikeSub =
+          /\/subtitles\.vtt\b/i.test(url) ||
+          /\.(?:vtt|srt|ass|ssa)(?:$|[?#])/i.test(url);
+        if (looksLikeSub && res.ok) {
+          void res
+            .clone()
+            .text()
+            .then((text) => {
+              if (text && text.length > 40) {
+                fixer.lastCapturedExternalSubText = text;
+                fixer.externalSubDelaySec = 0;
+                fixer.onExternalSubtitleCaptured?.(text);
+              }
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Never break Stremio fetch
+      }
+      return res;
+    }) as typeof window.fetch;
   }
 
   private captureOriginalMetadata(cue: VTTCue): OriginalCueMetadata {

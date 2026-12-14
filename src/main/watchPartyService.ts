@@ -1,0 +1,656 @@
+import { randomBytes } from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import type {
+  WatchPartyChatMessage,
+  WatchPartyMember,
+  WatchPartyPlaybackState,
+  WatchPartyRemoteAction,
+  WatchPartyState,
+} from '../shared/types';
+import {
+  buildInviteLink,
+  computeExpectedPartyTime,
+  decryptPartyMessage,
+  deriveTopicId,
+  encryptPartyMessage,
+  formatRoomCode,
+  generateRoomCode,
+  normalizeRoomCode,
+} from '../shared/watchPartyCrypto';
+
+const DEFAULT_RELAY_ORIGIN = 'https://ntfy.sh';
+const HEARTBEAT_INTERVAL_MS = 5000;
+const MEMBER_TIMEOUT_MS = 20_000;
+const MAX_CHAT_HISTORY = 50;
+
+type PartyWireMessage =
+  | {
+      kind: 'hello' | 'heartbeat' | 'leave';
+      clientId: string;
+      nickname: string;
+      isHost: boolean;
+      hostOnlyControl?: boolean;
+      sentAt: number;
+    }
+  | {
+      kind: 'policy';
+      clientId: string;
+      nickname: string;
+      hostOnlyControl: boolean;
+      sentAt: number;
+    }
+  | {
+      kind: 'playback';
+      playback: WatchPartyPlaybackState;
+    }
+  | {
+      kind: 'chat';
+      id: string;
+      clientId: string;
+      nickname: string;
+      text: string;
+      sentAt: number;
+    };
+
+export interface WatchPartyCallbacks {
+  onStateChanged: (state: WatchPartyState) => void;
+  onRemoteAction: (action: WatchPartyRemoteAction) => void;
+}
+
+/**
+ * Zero-server, end-to-end encrypted (AES-256-GCM) Watch Party service.
+ *
+ * Uses outbound HTTPS/WSS pub-sub (`ntfy.sh` by default, or user-configured custom relay)
+ * so it works through any ISP NAT/CGNAT/firewall without port forwarding.
+ * Never transmits Debrid/TorBox URLs or Stremio auth keys — only media IDs and timestamps.
+ */
+export class WatchPartyService {
+  private readonly clientId = randomBytes(8).toString('hex');
+  private readonly httpsAgent = new https.Agent({ family: 4, keepAlive: true, maxSockets: 4 });
+  private readonly httpAgent = new http.Agent({ family: 4, keepAlive: true, maxSockets: 4 });
+
+  private ws: WebSocket | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private relayOrigin = DEFAULT_RELAY_ORIGIN;
+
+  private roomCode: string | null = null;
+  private topicId: string | null = null;
+  private isHost = false;
+  private hostOnlyControl = true;
+  private nickname = 'Viewer';
+  private status: WatchPartyState['status'] = 'idle';
+  private error: string | undefined;
+  private latencyMs: number | undefined;
+
+  private readonly members = new Map<string, WatchPartyMember>();
+  private chat: WatchPartyChatMessage[] = [];
+  private remotePlayback: WatchPartyPlaybackState | null = null;
+  private lastLocalPlayback: WatchPartyPlaybackState | null = null;
+  private lastPublishedAt = 0;
+  private suppressBroadcastUntil = 0;
+  private disposed = false;
+
+  constructor(private readonly callbacks: WatchPartyCallbacks) {}
+
+  setRelayOrigin(customRelayUrl: string): void {
+    const clean = customRelayUrl.trim().replace(/\/+$/, '');
+    this.relayOrigin = /^https?:\/\//i.test(clean) ? clean : DEFAULT_RELAY_ORIGIN;
+  }
+
+  getState(): WatchPartyState {
+    return {
+      status: this.status,
+      roomCode: this.roomCode ?? undefined,
+      inviteLink: this.roomCode ? buildInviteLink(this.roomCode) : undefined,
+      isHost: this.isHost,
+      hostOnlyControl: this.hostOnlyControl,
+      clientId: this.clientId,
+      nickname: this.nickname,
+      members: Array.from(this.members.values()).sort(
+        (a, b) => Number(b.isHost) - Number(a.isHost) || a.nickname.localeCompare(b.nickname),
+      ),
+      remotePlayback: this.remotePlayback ? { ...this.remotePlayback } : null,
+      chat: [...this.chat],
+      latencyMs: this.latencyMs,
+      error: this.error,
+    };
+  }
+
+  async createRoom(options?: {
+    nickname?: string;
+    hostOnlyControl?: boolean;
+    customRelayUrl?: string;
+  }): Promise<WatchPartyState> {
+    await this.leaveRoom();
+    if (options?.customRelayUrl !== undefined) {
+      this.setRelayOrigin(options.customRelayUrl);
+    }
+    this.nickname = options?.nickname?.trim().slice(0, 24) || this.nickname || 'Host';
+    this.isHost = true;
+    this.hostOnlyControl = options?.hostOnlyControl ?? true;
+    this.roomCode = generateRoomCode();
+    this.topicId = deriveTopicId(this.roomCode);
+    this.chat = [];
+    this.remotePlayback = null;
+    this.error = undefined;
+
+    this.members.clear();
+    this.members.set(this.clientId, {
+      clientId: this.clientId,
+      nickname: this.nickname,
+      isHost: true,
+      lastSeenAt: Date.now(),
+    });
+    this.pushSystemChat(`Watch Party created · Code ${this.roomCode}`);
+
+    await this.connectRelay();
+    return this.getState();
+  }
+
+  async joinRoom(request: {
+    code: string;
+    nickname?: string;
+    customRelayUrl?: string;
+  }): Promise<WatchPartyState> {
+    const norm = normalizeRoomCode(request.code);
+    if (!norm) {
+      this.status = 'error';
+      this.error = 'Invalid Watch Party code.';
+      this.emitState();
+      return this.getState();
+    }
+
+    await this.leaveRoom();
+    if (request.customRelayUrl !== undefined) {
+      this.setRelayOrigin(request.customRelayUrl);
+    }
+    this.nickname = request.nickname?.trim().slice(0, 24) || this.nickname || 'Guest';
+    this.isHost = false;
+    this.hostOnlyControl = true;
+    this.roomCode = formatRoomCode(norm);
+    this.topicId = deriveTopicId(norm);
+    this.chat = [];
+    this.remotePlayback = null;
+    this.error = undefined;
+
+    this.members.clear();
+    this.members.set(this.clientId, {
+      clientId: this.clientId,
+      nickname: this.nickname,
+      isHost: false,
+      lastSeenAt: Date.now(),
+    });
+    this.pushSystemChat(`Joining Watch Party ${this.roomCode}...`);
+
+    await this.connectRelay();
+    return this.getState();
+  }
+
+  async leaveRoom(): Promise<WatchPartyState> {
+    if (this.roomCode && this.topicId && this.status === 'connected') {
+      void this.publishWire({
+        kind: 'leave',
+        clientId: this.clientId,
+        nickname: this.nickname,
+        isHost: this.isHost,
+        sentAt: Date.now(),
+      });
+    }
+    this.cleanupConnection();
+    this.roomCode = null;
+    this.topicId = null;
+    this.isHost = false;
+    this.status = 'idle';
+    this.error = undefined;
+    this.latencyMs = undefined;
+    this.remotePlayback = null;
+    this.lastLocalPlayback = null;
+    this.members.clear();
+    this.chat = [];
+    this.emitState();
+    return this.getState();
+  }
+
+  async setHostOnlyControl(hostOnly: boolean): Promise<WatchPartyState> {
+    if (!this.isHost || !this.roomCode) return this.getState();
+    this.hostOnlyControl = Boolean(hostOnly);
+    this.pushSystemChat(
+      this.hostOnlyControl
+        ? 'Host-only playback control enabled.'
+        : 'Shared playback control enabled (anyone can pause/seek).',
+    );
+    this.emitState();
+    await this.publishWire({
+      kind: 'policy',
+      clientId: this.clientId,
+      nickname: this.nickname,
+      hostOnlyControl: this.hostOnlyControl,
+      sentAt: Date.now(),
+    });
+    return this.getState();
+  }
+
+  async sendChat(text: string): Promise<void> {
+    const clean = text.trim().slice(0, 280);
+    if (!clean || !this.roomCode || this.status !== 'connected') return;
+
+    const msg: WatchPartyChatMessage = {
+      id: randomBytes(6).toString('hex'),
+      clientId: this.clientId,
+      nickname: this.nickname,
+      text: clean,
+      sentAt: Date.now(),
+    };
+    this.appendChat(msg);
+    this.emitState();
+
+    await this.publishWire({
+      kind: 'chat',
+      ...msg,
+    });
+  }
+
+  async publishPlaybackState(input: {
+    imdbId: string;
+    type: 'movie' | 'series';
+    videoId?: string;
+    season?: number;
+    episode?: number;
+    title?: string;
+    timeSec: number;
+    paused: boolean;
+    playbackRate?: number;
+    force?: boolean;
+  }): Promise<void> {
+    if (!this.roomCode || this.status !== 'connected') return;
+
+    const playback: WatchPartyPlaybackState = {
+      imdbId: input.imdbId,
+      type: input.type,
+      videoId: input.videoId,
+      season: input.season,
+      episode: input.episode,
+      title: input.title,
+      timeSec: Math.max(0, input.timeSec),
+      paused: input.paused,
+      playbackRate: input.playbackRate ?? 1,
+      sentAt: Date.now(),
+      senderId: this.clientId,
+      senderName: this.nickname,
+    };
+    this.lastLocalPlayback = playback;
+
+    // Enforce Host-Only Control when enabled
+    if (this.hostOnlyControl && !this.isHost) return;
+    if (!input.force && Date.now() < this.suppressBroadcastUntil) return;
+
+    const now = Date.now();
+    if (!input.force && now - this.lastPublishedAt < 900) return;
+    this.lastPublishedAt = now;
+
+    await this.publishWire({
+      kind: 'playback',
+      playback,
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.cleanupConnection();
+    this.httpsAgent.destroy();
+    this.httpAgent.destroy();
+  }
+
+  private emitState(): void {
+    this.callbacks.onStateChanged(this.getState());
+  }
+
+  private pushSystemChat(text: string): void {
+    this.appendChat({
+      id: randomBytes(5).toString('hex'),
+      clientId: 'system',
+      nickname: 'Party',
+      text,
+      sentAt: Date.now(),
+      system: true,
+    });
+  }
+
+  private appendChat(msg: WatchPartyChatMessage): void {
+    this.chat.push(msg);
+    if (this.chat.length > MAX_CHAT_HISTORY) {
+      this.chat = this.chat.slice(-MAX_CHAT_HISTORY);
+    }
+  }
+
+  private cleanupConnection(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // Ignore close errors
+      }
+      this.ws = null;
+    }
+  }
+
+  private async connectRelay(): Promise<void> {
+    if (!this.topicId || !this.roomCode || this.disposed) return;
+    this.cleanupConnection();
+
+    this.status = 'connecting';
+    this.error = undefined;
+    this.emitState();
+
+    const wsBase = this.relayOrigin.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+    const wsUrl = `${wsBase}/${this.topicId}/ws`;
+
+    await new Promise<void>((resolve) => {
+      let resolved = false;
+      const done = () => {
+        if (!resolved) {
+          resolved = true;
+          resolve();
+        }
+      };
+
+      const timeout = setTimeout(() => {
+        if (this.status === 'connecting') {
+          this.status = 'error';
+          this.error = 'Could not reach Watch Party relay.';
+          this.emitState();
+        }
+        done();
+      }, 7000);
+
+      try {
+        const ws = new WebSocket(wsUrl);
+        this.ws = ws;
+
+        ws.addEventListener('message', (event) => {
+          try {
+            const frame = JSON.parse(String(event.data)) as {
+              event?: string;
+              message?: string;
+            };
+            if (frame.event === 'open') {
+              clearTimeout(timeout);
+              this.status = 'connected';
+              this.error = undefined;
+              this.emitState();
+              void this.publishWire({
+                kind: 'hello',
+                clientId: this.clientId,
+                nickname: this.nickname,
+                isHost: this.isHost,
+                hostOnlyControl: this.hostOnlyControl,
+                sentAt: Date.now(),
+              });
+              this.startHeartbeat();
+              done();
+            } else if (frame.event === 'message' && typeof frame.message === 'string') {
+              this.handleEncryptedEnvelope(frame.message);
+            }
+          } catch {
+            // Ignore malformed relay frames
+          }
+        });
+
+        ws.addEventListener('error', () => {
+          clearTimeout(timeout);
+          if (this.roomCode && !this.disposed) {
+            this.status = 'error';
+            this.error = 'Watch Party relay connection interrupted.';
+            this.emitState();
+          }
+          done();
+        });
+
+        ws.addEventListener('close', () => {
+          clearTimeout(timeout);
+          done();
+          if (this.roomCode && !this.disposed && this.ws === ws) {
+            this.ws = null;
+            this.reconnectTimer = setTimeout(() => {
+              if (this.roomCode && !this.disposed) {
+                void this.connectRelay();
+              }
+            }, 3000);
+          }
+        });
+      } catch (err) {
+        clearTimeout(timeout);
+        this.status = 'error';
+        this.error = err instanceof Error ? err.message : 'Relay connection failed.';
+        this.emitState();
+        done();
+      }
+    });
+  }
+
+  private startHeartbeat(): void {
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(() => {
+      if (!this.roomCode || this.status !== 'connected') return;
+      const now = Date.now();
+      const self = this.members.get(this.clientId);
+      if (self) self.lastSeenAt = now;
+
+      let changed = false;
+      for (const [id, m] of this.members) {
+        if (id !== this.clientId && now - m.lastSeenAt > MEMBER_TIMEOUT_MS) {
+          this.members.delete(id);
+          this.pushSystemChat(`${m.nickname} left the party.`);
+          changed = true;
+        }
+      }
+      if (changed) this.emitState();
+
+      void this.publishWire({
+        kind: 'heartbeat',
+        clientId: this.clientId,
+        nickname: this.nickname,
+        isHost: this.isHost,
+        hostOnlyControl: this.isHost ? this.hostOnlyControl : undefined,
+        sentAt: now,
+      });
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private publishWire(payload: PartyWireMessage): Promise<boolean> {
+    if (!this.roomCode || !this.topicId) return Promise.resolve(false);
+    const envelope = encryptPartyMessage(this.roomCode, payload);
+    const url = new URL(`${this.relayOrigin}/${this.topicId}`);
+    const isHttps = url.protocol === 'https:';
+    const mod = isHttps ? https : http;
+
+    return new Promise((resolve) => {
+      const req = mod.request(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port: url.port || undefined,
+          path: url.pathname + url.search,
+          method: 'POST',
+          agent: isHttps ? this.httpsAgent : this.httpAgent,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Length': Buffer.byteLength(envelope, 'utf8'),
+            'X-Priority': '3',
+          },
+          timeout: 6000,
+        },
+        (res) => {
+          res.resume();
+          resolve((res.statusCode ?? 500) < 300);
+        },
+      );
+      req.on('error', () => resolve(false));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(false);
+      });
+      req.end(envelope);
+    });
+  }
+
+  private handleEncryptedEnvelope(envelope: string): void {
+    if (!this.roomCode) return;
+    const msg = decryptPartyMessage<PartyWireMessage>(this.roomCode, envelope);
+    if (!msg || typeof msg !== 'object') return;
+
+    const now = Date.now();
+
+    if (msg.kind === 'hello' || msg.kind === 'heartbeat') {
+      if (msg.clientId === this.clientId) {
+        this.latencyMs = Math.max(1, Math.min(5000, now - msg.sentAt));
+        return;
+      }
+
+      const wasPresent = this.members.has(msg.clientId);
+      this.members.set(msg.clientId, {
+        clientId: msg.clientId,
+        nickname: msg.nickname,
+        isHost: msg.isHost,
+        lastSeenAt: now,
+      });
+
+      if (msg.isHost && typeof msg.hostOnlyControl === 'boolean') {
+        this.hostOnlyControl = msg.hostOnlyControl;
+      }
+
+      if (!wasPresent) {
+        this.pushSystemChat(`${msg.nickname} joined the party.`);
+        this.callbacks.onRemoteAction({
+          kind: 'toast',
+          message: `${msg.nickname} joined Watch Party`,
+        });
+
+        // If we are the Host, immediately welcome the new member with our policy & active playback!
+        if (this.isHost) {
+          void this.publishWire({
+            kind: 'heartbeat',
+            clientId: this.clientId,
+            nickname: this.nickname,
+            isHost: true,
+            hostOnlyControl: this.hostOnlyControl,
+            sentAt: now,
+          });
+          if (this.lastLocalPlayback) {
+            void this.publishWire({
+              kind: 'playback',
+              playback: { ...this.lastLocalPlayback, sentAt: now },
+            });
+          }
+        }
+      }
+
+      this.emitState();
+      return;
+    }
+
+    if (msg.kind === 'leave') {
+      if (msg.clientId === this.clientId) return;
+      if (this.members.delete(msg.clientId)) {
+        this.pushSystemChat(`${msg.nickname} left the party.`);
+        this.emitState();
+      }
+      return;
+    }
+
+    if (msg.kind === 'policy') {
+      if (msg.clientId === this.clientId) return;
+      this.hostOnlyControl = Boolean(msg.hostOnlyControl);
+      this.pushSystemChat(
+        this.hostOnlyControl
+          ? `${msg.nickname} set control to Host-Only.`
+          : `${msg.nickname} enabled Shared Control.`,
+      );
+      this.emitState();
+      return;
+    }
+
+    if (msg.kind === 'chat') {
+      if (msg.clientId === this.clientId) return;
+      this.appendChat({
+        id: msg.id,
+        clientId: msg.clientId,
+        nickname: msg.nickname,
+        text: msg.text,
+        sentAt: msg.sentAt,
+      });
+      this.callbacks.onRemoteAction({
+        kind: 'toast',
+        message: `${msg.nickname}: ${msg.text.slice(0, 80)}`,
+      });
+      this.emitState();
+      return;
+    }
+
+    if (msg.kind === 'playback') {
+      const pb = msg.playback;
+      if (!pb || pb.senderId === this.clientId) return;
+
+      // Ignore guest playback commands if Host-Only Control is active
+      const senderMember = this.members.get(pb.senderId);
+      if (this.hostOnlyControl && !senderMember?.isHost && this.isHost) {
+        return;
+      }
+
+      const expectedTime = computeExpectedPartyTime(
+        pb.timeSec,
+        pb.paused,
+        pb.sentAt,
+        pb.playbackRate,
+        now,
+      );
+      this.remotePlayback = { ...pb, timeSec: expectedTime };
+      this.suppressBroadcastUntil = now + 1500;
+
+      // Check if we're on a different title/episode -> notify renderer to navigate
+      const sameVideo =
+        this.lastLocalPlayback &&
+        this.lastLocalPlayback.imdbId === pb.imdbId &&
+        (this.lastLocalPlayback.videoId || this.lastLocalPlayback.imdbId) ===
+          (pb.videoId || pb.imdbId);
+
+      if (!sameVideo && pb.imdbId) {
+        this.callbacks.onRemoteAction({
+          kind: 'navigate',
+          imdbId: pb.imdbId,
+          type: pb.type,
+          videoId: pb.videoId,
+          timeSec: expectedTime,
+          paused: pb.paused,
+          message: `${pb.senderName} is watching ${pb.title || pb.imdbId}`,
+        });
+      } else {
+        this.callbacks.onRemoteAction({
+          kind: 'sync',
+          timeSec: expectedTime,
+          paused: pb.paused,
+          message: `${pb.senderName} ${pb.paused ? 'paused' : 'synced'} at ${formatMmSs(expectedTime)}`,
+        });
+      }
+
+      this.emitState();
+    }
+  }
+}
+
+function formatMmSs(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}

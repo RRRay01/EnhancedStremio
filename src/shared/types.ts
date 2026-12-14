@@ -92,14 +92,29 @@ export interface StreamPickerSettings {
   autoProbeTopStreams: boolean;
 }
 
+export interface HomeSettings {
+  showWatchlistRow: boolean;
+  showRecommendedRow: boolean;
+  showMoreLikeThis: boolean;
+}
+
+export interface WatchPartySettings {
+  nickname: string;
+  hostOnlyControl: boolean;
+  customRelayUrl: string;
+}
+
 export interface AppSettings {
   skip: SkipSettings;
   subtitles: {
     fixOverlapsAndPosition: boolean;
     assFontSizePercent: number;
+    autoSyncExternalOnLoad: boolean;
   };
   player: PlayerSettings;
   streamPicker: StreamPickerSettings;
+  home: HomeSettings;
+  watchParty: WatchPartySettings;
   enabledPlugins: string[];
   enabledThemes: string[];
 }
@@ -298,6 +313,99 @@ export interface NextEpisodePreloadState {
   error?: string;
 }
 
+export interface RecommendationItem {
+  id: string; // IMDb ID (tt...)
+  type: 'movie' | 'series';
+  name: string;
+  poster?: string;
+  year?: string;
+  imdbRating?: string;
+  genres: string[];
+  reason: string;
+  score: number;
+  source: 'anilist' | 'cinemeta';
+}
+
+export interface RecommendationResponse {
+  items: RecommendationItem[];
+  sourceLabel: string;
+  cached: boolean;
+  fetchedAt: number;
+  error?: string;
+}
+
+export interface SubtitleSyncRequest {
+  subtitleText: string;
+  currentTimeSec: number;
+  durationSec?: number;
+  isEmbedded?: boolean;
+}
+
+export interface SubtitleSyncResult {
+  ok: boolean;
+  offsetSec: number;
+  confidence: number;
+  method: 'embedded-reference' | 'audio-silence' | 'none';
+  matchedCues: number;
+  message: string;
+}
+
+export interface WatchPartyMember {
+  clientId: string;
+  nickname: string;
+  isHost: boolean;
+  lastSeenAt: number;
+}
+
+export interface WatchPartyChatMessage {
+  id: string;
+  clientId: string;
+  nickname: string;
+  text: string;
+  sentAt: number;
+  system?: boolean;
+}
+
+export interface WatchPartyPlaybackState {
+  imdbId: string;
+  type: 'movie' | 'series';
+  videoId?: string;
+  season?: number;
+  episode?: number;
+  title?: string;
+  timeSec: number;
+  paused: boolean;
+  playbackRate: number;
+  sentAt: number;
+  senderId: string;
+  senderName: string;
+}
+
+export interface WatchPartyState {
+  status: 'idle' | 'connecting' | 'connected' | 'error';
+  roomCode?: string;
+  inviteLink?: string;
+  isHost: boolean;
+  hostOnlyControl: boolean;
+  clientId: string;
+  nickname: string;
+  members: WatchPartyMember[];
+  remotePlayback: WatchPartyPlaybackState | null;
+  chat: WatchPartyChatMessage[];
+  latencyMs?: number;
+  error?: string;
+}
+
+export interface WatchPartyRemoteAction {
+  kind: 'sync' | 'navigate' | 'toast';
+  timeSec?: number;
+  paused?: boolean;
+  imdbId?: string;
+  type?: 'movie' | 'series';
+  videoId?: string;
+  message?: string;
+}
+
 export const EMPTY_LIBRARY_SNAPSHOT: StremioLibrarySnapshot = {
   syncedAt: 0,
   source: 'none',
@@ -333,6 +441,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   subtitles: {
     fixOverlapsAndPosition: true,
     assFontSizePercent: 100,
+    autoSyncExternalOnLoad: false,
   },
   player: {
     useLibmpv: true,
@@ -345,6 +454,16 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     preferredSubLang: 'ara',
     preferCachedDebrid: true,
     autoProbeTopStreams: true,
+  },
+  home: {
+    showWatchlistRow: true,
+    showRecommendedRow: true,
+    showMoreLikeThis: true,
+  },
+  watchParty: {
+    nickname: 'Viewer',
+    hostOnlyControl: true,
+    customRelayUrl: '',
   },
   enabledPlugins: [],
   enabledThemes: [],
@@ -403,6 +522,8 @@ export interface EnhancedBridgeAPI {
   // Native libmpv player
   getMpvStatus(): Promise<MpvRuntimeStatus>;
   mpvSeek(seconds: number): Promise<void>;
+  mpvSetPaused(paused: boolean): Promise<void>;
+  mpvSetSubDelay(seconds: number): Promise<void>;
   relaunchApp(): Promise<void>;
   // Stream Recommended Picker (#4)
   getRecommendedStreams(request: StreamPickerRequest): Promise<StreamPickerResponse>;
@@ -418,6 +539,30 @@ export interface EnhancedBridgeAPI {
   }): Promise<NextEpisodePreloadState>;
   getNextEpisodeState(): Promise<NextEpisodePreloadState>;
   cancelNextEpisodePreload(): Promise<void>;
+  // Recommendations ("More Like This" & "For You")
+  getMoreLikeThis(request: { type: 'movie' | 'series'; imdbId: string }): Promise<RecommendationResponse>;
+  getPersonalizedRecommendations(): Promise<RecommendationResponse>;
+  // Auto-Sync Subtitles
+  autoSyncSubtitles(request: SubtitleSyncRequest): Promise<SubtitleSyncResult>;
+  // Watch Party (E2EE)
+  getWatchPartyState(): Promise<WatchPartyState>;
+  createWatchParty(options?: { nickname?: string; hostOnlyControl?: boolean }): Promise<WatchPartyState>;
+  joinWatchParty(request: { code: string; nickname?: string }): Promise<WatchPartyState>;
+  leaveWatchParty(): Promise<WatchPartyState>;
+  setWatchPartyHostOnly(hostOnly: boolean): Promise<WatchPartyState>;
+  sendWatchPartyChat(text: string): Promise<void>;
+  publishWatchPartyPlayback(state: {
+    imdbId: string;
+    type: 'movie' | 'series';
+    videoId?: string;
+    season?: number;
+    episode?: number;
+    title?: string;
+    timeSec: number;
+    paused: boolean;
+    playbackRate?: number;
+    force?: boolean;
+  }): Promise<void>;
   // Subscriptions
   onExtensionsChanged(listener: (list: ExtensionListResponse) => void): () => void;
   onSettingsChanged(listener: (settings: AppSettings) => void): () => void;
@@ -425,4 +570,7 @@ export interface EnhancedBridgeAPI {
   onUpdateStatusChanged(listener: (status: UpdateStatus) => void): () => void;
   onMpvPlaybackChanged(listener: (state: MpvPlaybackState) => void): () => void;
   onNextEpisodeChanged(listener: (state: NextEpisodePreloadState) => void): () => void;
+  onWatchPartyChanged(listener: (state: WatchPartyState) => void): () => void;
+  onWatchPartyAction(listener: (action: WatchPartyRemoteAction) => void): () => void;
+  onWatchPartyInvite(listener: (code: string) => void): () => void;
 }

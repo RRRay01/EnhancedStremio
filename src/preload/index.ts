@@ -10,7 +10,10 @@ import type {
   StreamPickerRequest,
   StremioLibrarySnapshot,
   StremioStreamRaw,
+  SubtitleSyncRequest,
   UpdateStatus,
+  WatchPartyRemoteAction,
+  WatchPartyState,
 } from '../shared/types';
 
 const bridge: EnhancedBridgeAPI = {
@@ -44,6 +47,8 @@ const bridge: EnhancedBridgeAPI = {
   // Native libmpv player
   getMpvStatus: () => ipcRenderer.invoke('se:mpv:getStatus'),
   mpvSeek: (seconds: number) => ipcRenderer.invoke('se:mpv:seek', seconds),
+  mpvSetPaused: (paused: boolean) => ipcRenderer.invoke('se:mpv:setPaused', paused),
+  mpvSetSubDelay: (seconds: number) => ipcRenderer.invoke('se:mpv:setSubDelay', seconds),
   relaunchApp: () => ipcRenderer.invoke('se:app:relaunch'),
 
   // Stream Recommended Picker (#4)
@@ -55,6 +60,24 @@ const bridge: EnhancedBridgeAPI = {
   preloadNextEpisode: (request) => ipcRenderer.invoke('se:nextEpisode:preload', request),
   getNextEpisodeState: () => ipcRenderer.invoke('se:nextEpisode:getState'),
   cancelNextEpisodePreload: () => ipcRenderer.invoke('se:nextEpisode:cancel'),
+
+  // Recommendations ("More Like This" & "Recommended For You")
+  getMoreLikeThis: (request) => ipcRenderer.invoke('se:recs:moreLikeThis', request),
+  getPersonalizedRecommendations: () => ipcRenderer.invoke('se:recs:forYou'),
+
+  // Auto-Sync Subtitles
+  autoSyncSubtitles: (request: SubtitleSyncRequest) =>
+    ipcRenderer.invoke('se:subtitles:autoSync', request),
+
+  // Watch Party (E2EE)
+  getWatchPartyState: () => ipcRenderer.invoke('se:watchParty:getState'),
+  createWatchParty: (options) => ipcRenderer.invoke('se:watchParty:create', options),
+  joinWatchParty: (request) => ipcRenderer.invoke('se:watchParty:join', request),
+  leaveWatchParty: () => ipcRenderer.invoke('se:watchParty:leave'),
+  setWatchPartyHostOnly: (hostOnly: boolean) =>
+    ipcRenderer.invoke('se:watchParty:setHostOnly', hostOnly),
+  sendWatchPartyChat: (text: string) => ipcRenderer.invoke('se:watchParty:sendChat', text),
+  publishWatchPartyPlayback: (state) => ipcRenderer.invoke('se:watchParty:publishPlayback', state),
 
   onExtensionsChanged: (listener: (list: ExtensionListResponse) => void) => {
     const handler = (_event: IpcRendererEvent, list: ExtensionListResponse) => listener(list);
@@ -91,6 +114,24 @@ const bridge: EnhancedBridgeAPI = {
     const handler = (_event: IpcRendererEvent, state: NextEpisodePreloadState) => listener(state);
     ipcRenderer.on('se:nextEpisode:changed', handler);
     return () => ipcRenderer.removeListener('se:nextEpisode:changed', handler);
+  },
+
+  onWatchPartyChanged: (listener: (state: WatchPartyState) => void) => {
+    const handler = (_event: IpcRendererEvent, state: WatchPartyState) => listener(state);
+    ipcRenderer.on('se:watchParty:changed', handler);
+    return () => ipcRenderer.removeListener('se:watchParty:changed', handler);
+  },
+
+  onWatchPartyAction: (listener: (action: WatchPartyRemoteAction) => void) => {
+    const handler = (_event: IpcRendererEvent, action: WatchPartyRemoteAction) => listener(action);
+    ipcRenderer.on('se:watchParty:action', handler);
+    return () => ipcRenderer.removeListener('se:watchParty:action', handler);
+  },
+
+  onWatchPartyInvite: (listener: (code: string) => void) => {
+    const handler = (_event: IpcRendererEvent, code: string) => listener(code);
+    ipcRenderer.on('se:watchParty:invite', handler);
+    return () => ipcRenderer.removeListener('se:watchParty:invite', handler);
   },
 };
 

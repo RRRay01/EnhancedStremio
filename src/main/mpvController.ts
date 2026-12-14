@@ -145,6 +145,7 @@ export class MpvController {
   private lastLoadMs: number | undefined;
   private usedDirectCdnUrl = false;
   private streamMode: MpvRuntimeStatus['streamMode'];
+  private activeMediaUrl: string | null = null;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
   private assFontSizePercent = 100;
@@ -406,6 +407,42 @@ export class MpvController {
     this.pollObservedProperties(true);
   }
 
+  setPaused(paused: boolean): void {
+    if (!this.ctx) return;
+    this.setPropString('pause', paused ? 'yes' : 'no');
+    this.pollObservedProperties(true);
+  }
+
+  setSubDelay(seconds: number): void {
+    if (!this.ctx || !Number.isFinite(seconds)) return;
+    const clamped = Math.max(-60, Math.min(60, seconds));
+    this.setPropString('sub-delay', clamped.toFixed(3));
+    this.emitShellSignal('mpv-prop-change', {
+      name: 'sub-delay',
+      data: clamped,
+    });
+  }
+
+  getActiveMediaInfo(): { mediaUrl: string | null; hasEmbeddedSubs: boolean } {
+    if (!this.ctx || !this.hasActiveFile) {
+      return { mediaUrl: null, hasEmbeddedSubs: false };
+    }
+    const url = this.activeMediaUrl || this.getPropString('path');
+    let hasEmbeddedSubs = false;
+    const rawTracks = this.lastEmittedRaw.get('track-list') ?? this.getPropString('track-list');
+    if (rawTracks) {
+      try {
+        const parsed = JSON.parse(rawTracks) as Array<{ type?: string; external?: boolean }>;
+        if (Array.isArray(parsed)) {
+          hasEmbeddedSubs = parsed.some((t) => t.type === 'sub' && !t.external);
+        }
+      } catch {
+        // Ignore malformed track list
+      }
+    }
+    return { mediaUrl: url, hasEmbeddedSubs };
+  }
+
   handleShellMessage(rawMessage: string): void {
     let msg: { id?: number; type?: number; args?: unknown[] };
     try {
@@ -553,6 +590,7 @@ export class MpvController {
               }
               this.streamMode = 'direct';
             }
+            this.activeMediaUrl = cmdArgs[1];
           }
 
           this.emitShellSignal('mpv-event-video-ready', {
@@ -561,6 +599,7 @@ export class MpvController {
           });
         } else if (cmdName === 'stop') {
           this.callbacks.onPlaybackStopped?.();
+          this.activeMediaUrl = null;
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();

@@ -83,6 +83,10 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         patch.subtitles?.assFontSizePercent,
         base.subtitles.assFontSizePercent,
       ),
+      autoSyncExternalOnLoad:
+        typeof patch.subtitles?.autoSyncExternalOnLoad === 'boolean'
+          ? patch.subtitles.autoSyncExternalOnLoad
+          : base.subtitles.autoSyncExternalOnLoad,
     },
     player: {
       useLibmpv:
@@ -116,6 +120,35 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         typeof patch.streamPicker?.autoProbeTopStreams === 'boolean'
           ? patch.streamPicker.autoProbeTopStreams
           : base.streamPicker.autoProbeTopStreams,
+    },
+    home: {
+      showWatchlistRow:
+        typeof patch.home?.showWatchlistRow === 'boolean'
+          ? patch.home.showWatchlistRow
+          : base.home.showWatchlistRow,
+      showRecommendedRow:
+        typeof patch.home?.showRecommendedRow === 'boolean'
+          ? patch.home.showRecommendedRow
+          : base.home.showRecommendedRow,
+      showMoreLikeThis:
+        typeof patch.home?.showMoreLikeThis === 'boolean'
+          ? patch.home.showMoreLikeThis
+          : base.home.showMoreLikeThis,
+    },
+    watchParty: {
+      nickname:
+        typeof patch.watchParty?.nickname === 'string' &&
+        patch.watchParty.nickname.trim().length > 0
+          ? patch.watchParty.nickname.trim().slice(0, 24)
+          : base.watchParty.nickname,
+      hostOnlyControl:
+        typeof patch.watchParty?.hostOnlyControl === 'boolean'
+          ? patch.watchParty.hostOnlyControl
+          : base.watchParty.hostOnlyControl,
+      customRelayUrl:
+        typeof patch.watchParty?.customRelayUrl === 'string'
+          ? patch.watchParty.customRelayUrl.trim().slice(0, 200)
+          : base.watchParty.customRelayUrl,
     },
     enabledPlugins:
       patch.enabledPlugins !== undefined

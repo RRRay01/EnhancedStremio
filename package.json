@@ -31,6 +31,14 @@
   "build": {
     "appId": "com.custom.stremio-enhanced",
     "productName": "Stremio Enhanced",
+    "protocols": [
+      {
+        "name": "Stremio Enhanced Watch Party",
+        "schemes": [
+          "stremio-enhanced"
+        ]
+      }
+    ],
     "directories": {
       "output": "release"
     },

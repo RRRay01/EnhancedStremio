@@ -12,12 +12,15 @@ import type {
   StreamingServerStatus,
   StremioLibraryItem,
   StremioLibrarySnapshot,
+  SubtitleSyncResult,
   UpdateStatus,
+  WatchPartyState,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
 import type { PluginRuntime } from './pluginRuntime';
+import type { SubtitleFixer } from './subtitleFixer';
 
-type PanelTab = 'now' | 'library' | 'skip' | 'plugins' | 'themes';
+type PanelTab = 'now' | 'party' | 'library' | 'skip' | 'plugins' | 'themes';
 type LibrarySubTab = 'watching' | 'watchlist' | 'watched' | 'addons';
 
 const SEGMENT_ORDER: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
@@ -34,13 +37,19 @@ export class EnhancedPanel {
   private readonly bridge: EnhancedBridgeAPI;
   private readonly tracker: PlaybackTracker;
   private readonly pluginRuntime: PluginRuntime;
+  private readonly subtitleFixer?: SubtitleFixer;
 
   private settings: AppSettings;
   private library: StremioLibrarySnapshot;
   private updateStatus: UpdateStatus;
+  private watchPartyState: WatchPartyState;
   private extensions: ExtensionListResponse | null = null;
   private serverStatus: StreamingServerStatus | null = null;
   private mpvStatus: MpvRuntimeStatus | null = null;
+  private subSyncRunning = false;
+  private lastSubSyncResult: SubtitleSyncResult | null = null;
+  private partyJoinDraftCode = '';
+  private partyCopyFeedback = '';
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -66,13 +75,26 @@ export class EnhancedPanel {
     initialSettings: AppSettings,
     initialLibrary: StremioLibrarySnapshot,
     initialUpdateStatus: UpdateStatus,
+    subtitleFixer?: SubtitleFixer,
+    initialWatchParty?: WatchPartyState,
   ) {
     this.bridge = bridge;
     this.tracker = tracker;
     this.pluginRuntime = pluginRuntime;
+    this.subtitleFixer = subtitleFixer;
     this.settings = initialSettings;
     this.library = initialLibrary;
     this.updateStatus = initialUpdateStatus;
+    this.watchPartyState = initialWatchParty ?? {
+      status: 'idle',
+      isHost: false,
+      hostOnlyControl: initialSettings.watchParty.hostOnlyControl,
+      clientId: '',
+      nickname: initialSettings.watchParty.nickname,
+      members: [],
+      remotePlayback: null,
+      chat: [],
+    };
 
     this.host = document.createElement('div');
     this.host.id = 'se-enhanced-panel-host';
@@ -187,9 +209,9 @@ export class EnhancedPanel {
         .close-btn:hover { background: rgba(255, 255, 255, 0.14); }
         .tabs {
           display: grid;
-          grid-template-columns: repeat(5, 1fr);
-          gap: 4px;
-          padding: 10px 12px;
+          grid-template-columns: repeat(6, 1fr);
+          gap: 3px;
+          padding: 10px 10px;
           border-bottom: 1px solid rgba(255, 255, 255, 0.08);
         }
         .subtabs {
@@ -583,8 +605,9 @@ export class EnhancedPanel {
 
         <div class="tabs">
           <button class="tab-btn active" data-tab="now" type="button">Now</button>
+          <button class="tab-btn" data-tab="party" type="button">Party</button>
           <button class="tab-btn" data-tab="library" type="button">Library</button>
-          <button class="tab-btn" data-tab="skip" type="button">Skip</button>
+          <button class="tab-btn" data-tab="skip" type="button">Settings</button>
           <button class="tab-btn" data-tab="plugins" type="button">Plugins</button>
           <button class="tab-btn" data-tab="themes" type="button">Themes</button>
         </div>
@@ -692,6 +715,86 @@ export class EnhancedPanel {
     this.updateStatus = status;
     if (this.isOpen && this.activeTab === 'now') {
       this.renderTab();
+    }
+  }
+
+  setWatchPartyState(state: WatchPartyState): void {
+    this.watchPartyState = state;
+    if (this.isOpen && this.activeTab === 'party') {
+      this.renderTab();
+    }
+  }
+
+  openWatchPartyTab(prefillCode?: string): void {
+    if (prefillCode) {
+      this.partyJoinDraftCode = prefillCode;
+    }
+    this.activeTab = 'party';
+    this.updateTabButtons();
+    if (!this.isOpen) {
+      this.open();
+    } else {
+      this.renderTab();
+    }
+  }
+
+  async runAutoSyncSubtitles(): Promise<SubtitleSyncResult> {
+    if (this.subSyncRunning) {
+      return (
+        this.lastSubSyncResult ?? {
+          ok: false,
+          offsetSec: 0,
+          confidence: 0,
+          method: 'none',
+          matchedCues: 0,
+          message: 'Auto-sync already running...',
+        }
+      );
+    }
+
+    const subtitleText = this.subtitleFixer?.getCapturedSubtitleText();
+    if (!subtitleText) {
+      const res: SubtitleSyncResult = {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: 'Load an external subtitle (e.g. SubSource / SubDL / OpenSubtitles) first.',
+      };
+      this.lastSubSyncResult = res;
+      if (this.isOpen && this.activeTab === 'now') this.renderTab();
+      return res;
+    }
+
+    this.subSyncRunning = true;
+    if (this.isOpen && this.activeTab === 'now') this.renderTab();
+    try {
+      const snap = this.tracker.getSnapshot();
+      const res = await this.bridge.autoSyncSubtitles({
+        subtitleText,
+        currentTimeSec: snap.currentTime,
+        durationSec: snap.duration > 0 ? snap.duration : undefined,
+      });
+      this.lastSubSyncResult = res;
+      if (res.ok) {
+        this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
+      }
+      return res;
+    } catch (err) {
+      const res: SubtitleSyncResult = {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: err instanceof Error ? err.message : 'Auto-sync failed.',
+      };
+      this.lastSubSyncResult = res;
+      return res;
+    } finally {
+      this.subSyncRunning = false;
+      if (this.isOpen && this.activeTab === 'now') this.renderTab();
     }
   }
 
@@ -809,6 +912,9 @@ export class EnhancedPanel {
     switch (this.activeTab) {
       case 'now':
         this.renderNowPlayingTab();
+        break;
+      case 'party':
+        this.renderWatchPartyTab();
         break;
       case 'library':
         this.renderLibraryTab();
@@ -1188,12 +1294,55 @@ export class EnhancedPanel {
 
       <div class="card">
         <div class="card-title">
+          <span>Auto-Sync Subtitles</span>
+          <button class="btn primary" data-action="auto-sync-subs" ${this.subSyncRunning ? 'disabled' : ''}>
+            ${this.subSyncRunning ? 'Syncing...' : 'Auto-Sync'}
+          </button>
+        </div>
+        <div style="font-size:11.5px; color:rgba(255,255,255,0.68); margin-bottom:8px;">
+          ${
+            this.lastSubSyncResult
+              ? escapeHtml(this.lastSubSyncResult.message)
+              : 'Aligns external subtitles (SubSource / SubDL / OpenSubtitles) using embedded tracks or audio speech.'
+          }
+        </div>
+        <div class="row" style="flex-wrap:wrap; gap:5px;">
+          <button class="btn" data-sub-nudge="-0.5">-0.5s</button>
+          <button class="btn" data-sub-nudge="-0.1">-0.1s</button>
+          <button class="btn" data-sub-reset>Reset (${(this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0).toFixed(2)}s)</button>
+          <button class="btn" data-sub-nudge="0.1">+0.1s</button>
+          <button class="btn" data-sub-nudge="0.5">+0.5s</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
           <span>Skip Segments</span>
           <button class="btn" data-action="refetch-segments">Refetch</button>
         </div>
         ${segmentsHtml}
       </div>
     `;
+
+    this.bodyEl.querySelector('[data-action="auto-sync-subs"]')?.addEventListener('click', () => {
+      void this.runAutoSyncSubtitles();
+    });
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-sub-nudge]'))) {
+      btn.addEventListener('click', () => {
+        const delta = Number(btn.dataset.subNudge || 0);
+        const cur = this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0;
+        const next = Math.round((cur + delta) * 100) / 100;
+        this.subtitleFixer?.setExternalSubtitleDelaySec(next);
+        void this.bridge.mpvSetSubDelay(next);
+        this.renderTab();
+      });
+    }
+    this.bodyEl.querySelector('[data-sub-reset]')?.addEventListener('click', () => {
+      this.subtitleFixer?.setExternalSubtitleDelaySec(0);
+      void this.bridge.mpvSetSubDelay(0);
+      this.lastSubSyncResult = null;
+      this.renderTab();
+    });
 
     this.bodyEl.querySelector('[data-action="probe-server"]')?.addEventListener('click', () => {
       void this.refreshServerStatus();
@@ -1229,6 +1378,209 @@ export class EnhancedPanel {
     stateEl.className = `pill ${snap.paused ? 'muted' : 'ok'}`;
     const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
     barEl.style.width = `${pct.toFixed(2)}%`;
+  }
+
+  private renderWatchPartyTab(): void {
+    const wp = this.watchPartyState;
+    const isActive = wp.status === 'connected' || wp.status === 'connecting';
+
+    if (!isActive) {
+      this.bodyEl.innerHTML = `
+        <div class="card">
+          <div class="card-title">
+            <span>Start a Watch Party</span>
+            <span class="pill ok">E2EE · Zero Setup</span>
+          </div>
+          <div style="font-size:12px; color:rgba(255,255,255,0.68); margin-bottom:10px; line-height:1.45;">
+            Generates a short 6-character code &amp; 1-click invite link. Syncs play, pause, seek, and episode without sharing your Debrid/TorBox keys.
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-bottom:10px;">
+            <input class="search-input" type="text" placeholder="Your nickname" value="${escapeHtml(this.settings.watchParty.nickname)}" data-wp-nick />
+            <div class="setting-row" style="padding:4px 0;">
+              <div>
+                <div class="setting-label">Host-Only Control</div>
+                <div class="setting-hint">Only you can pause/seek (you can toggle Shared Control live)</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-wp-host-only ${this.settings.watchParty.hostOnlyControl ? 'checked' : ''} />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+          ${wp.error ? `<div class="notice" style="margin-bottom:10px;">${escapeHtml(wp.error)}</div>` : ''}
+          <button class="btn primary" style="width:100%;" data-wp-create>Start Watch Party</button>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Join a Friend's Party</span></div>
+          <div style="display:flex; gap:8px;">
+            <input class="search-input" type="text" placeholder="Enter code (e.g. K7M-4NP) or link" value="${escapeHtml(this.partyJoinDraftCode)}" data-wp-join-code />
+            <button class="btn primary" data-wp-join>Join</button>
+          </div>
+        </div>
+      `;
+
+      const nickInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-nick]');
+      const hostOnlyInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-host-only]');
+      const codeInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-join-code]');
+
+      this.bodyEl.querySelector('[data-wp-create]')?.addEventListener('click', async () => {
+        const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
+        const hostOnlyControl = hostOnlyInput?.checked ?? true;
+        await this.saveSettingsPatch({
+          watchParty: { ...this.settings.watchParty, nickname, hostOnlyControl },
+        });
+        const next = await this.bridge.createWatchParty({ nickname, hostOnlyControl });
+        this.watchPartyState = next;
+        this.renderTab();
+      });
+
+      this.bodyEl.querySelector('[data-wp-join]')?.addEventListener('click', async () => {
+        const code = codeInput?.value.trim() || '';
+        if (!code) return;
+        const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
+        await this.saveSettingsPatch({
+          watchParty: { ...this.settings.watchParty, nickname },
+        });
+        this.partyJoinDraftCode = '';
+        const next = await this.bridge.joinWatchParty({ code, nickname });
+        this.watchPartyState = next;
+        this.renderTab();
+      });
+      return;
+    }
+
+    const membersHtml = wp.members
+      .map(
+        (m) => `
+        <div class="row" style="padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.06);">
+          <span style="font-size:12.5px; font-weight:600;">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
+          <span class="pill ${m.isHost ? 'ok' : 'muted'}">${m.isHost ? 'Host' : 'Guest'}</span>
+        </div>
+      `,
+      )
+      .join('');
+
+    const chatHtml =
+      wp.chat.length === 0
+        ? `<div class="empty">No messages yet.</div>`
+        : wp.chat
+            .slice(-25)
+            .map((m) =>
+              m.system
+                ? `<div style="font-size:11px; color:#fde68a; font-style:italic; padding:2px 0;">${escapeHtml(m.text)}</div>`
+                : `<div style="font-size:12px; color:#e5e7eb; padding:3px 0;"><b style="color:#c4b5fd;">${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
+            )
+            .join('');
+
+    this.bodyEl.innerHTML = `
+      <div class="card">
+        <div class="card-title">
+          <span>Active Watch Party</span>
+          <span class="pill ${wp.status === 'connected' ? 'ok' : 'warn'}">${wp.status === 'connected' ? `Live${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}` : 'Connecting...'}</span>
+        </div>
+        <div style="font-size:24px; font-weight:800; letter-spacing:0.14em; text-align:center; color:#fde68a; padding:8px 0; user-select:text;">
+          ${escapeHtml(wp.roomCode || '')}
+        </div>
+        ${this.partyCopyFeedback ? `<div style="text-align:center; font-size:11px; color:#86efac; margin-bottom:6px;">${escapeHtml(this.partyCopyFeedback)}</div>` : ''}
+        <div class="row" style="margin-bottom:10px;">
+          <button class="btn primary" style="flex:1;" data-wp-copy-code>Copy Code</button>
+          <button class="btn" style="flex:1;" data-wp-copy-link>Copy Invite Link</button>
+        </div>
+        ${
+          wp.isHost
+            ? `<div class="setting-row" style="padding:6px 0;">
+                <div>
+                  <div class="setting-label">Host-Only Control</div>
+                  <div class="setting-hint">${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared Control: anyone can pause/seek'}</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
+                  <span class="slider"></span>
+                </label>
+              </div>`
+            : `<div class="notice" style="margin-bottom:8px;">${wp.hostOnlyControl ? 'Host-Only Control active (synced to Host).' : 'Shared Control active (anyone can pause/seek).'}</div>`
+        }
+        ${
+          wp.remotePlayback
+            ? `<button class="btn" style="width:100%; margin-bottom:8px;" data-wp-open-remote>
+                Open Host's Episode (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
+              </button>`
+            : ''
+        }
+        <button class="btn" style="width:100%; border-color:rgba(248,113,113,0.4); color:#fca5a5;" data-wp-leave>Leave Party</button>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Members (${wp.members.length})</span></div>
+        ${membersHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Party Chat (Encrypted)</span></div>
+        <div style="max-height:180px; overflow-y:auto; margin-bottom:8px;" data-wp-chat-scroll>
+          ${chatHtml}
+        </div>
+        <form style="display:flex; gap:6px;" data-wp-chat-form>
+          <input class="search-input" type="text" placeholder="Say something..." maxlength="240" data-wp-chat-input />
+          <button class="btn primary" type="submit">Send</button>
+        </form>
+      </div>
+    `;
+
+    const setCopyFeedback = (msg: string) => {
+      this.partyCopyFeedback = msg;
+      this.renderTab();
+      window.setTimeout(() => {
+        if (this.partyCopyFeedback === msg) {
+          this.partyCopyFeedback = '';
+          if (this.isOpen && this.activeTab === 'party') this.renderTab();
+        }
+      }, 2200);
+    };
+
+    this.bodyEl.querySelector('[data-wp-copy-code]')?.addEventListener('click', async () => {
+      if (wp.roomCode) {
+        await navigator.clipboard.writeText(wp.roomCode).catch(() => {});
+        setCopyFeedback(`Copied code ${wp.roomCode}`);
+      }
+    });
+    this.bodyEl.querySelector('[data-wp-copy-link]')?.addEventListener('click', async () => {
+      if (wp.inviteLink) {
+        await navigator.clipboard.writeText(wp.inviteLink).catch(() => {});
+        setCopyFeedback('Copied 1-click invite link');
+      }
+    });
+    this.bodyEl.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]')?.addEventListener('change', async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.watchPartyState = await this.bridge.setWatchPartyHostOnly(checked);
+      this.renderTab();
+    });
+    this.bodyEl.querySelector('[data-wp-open-remote]')?.addEventListener('click', () => {
+      const rp = wp.remotePlayback;
+      if (!rp) return;
+      const hash =
+        rp.type === 'series' && rp.videoId && rp.videoId.includes(':')
+          ? `#/detail/series/${encodeURIComponent(rp.imdbId)}/${encodeURIComponent(rp.videoId)}`
+          : `#/detail/${encodeURIComponent(rp.type)}/${encodeURIComponent(rp.imdbId)}`;
+      window.location.hash = hash;
+      this.close();
+    });
+    this.bodyEl.querySelector('[data-wp-leave]')?.addEventListener('click', async () => {
+      this.watchPartyState = await this.bridge.leaveWatchParty();
+      this.renderTab();
+    });
+    const chatForm = this.bodyEl.querySelector<HTMLFormElement>('[data-wp-chat-form]');
+    chatForm?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-chat-input]');
+      const text = input?.value.trim() ?? '';
+      if (!text) return;
+      if (input) input.value = '';
+      void this.bridge.sendWatchPartyChat(text);
+    });
+    const scrollEl = this.bodyEl.querySelector<HTMLElement>('[data-wp-chat-scroll]');
+    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
 
   private renderSkipTab(): void {
@@ -1402,6 +1754,53 @@ export class EnhancedPanel {
             <button class="btn" data-action="reset-ass-size" title="Reset to 100%">100%</button>
           </div>
         </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Sync External Subtitles on Load</div>
+            <div class="setting-hint">Automatically aligns newly loaded external subtitles using embedded tracks or audio speech</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-autosync ${this.settings.subtitles.autoSyncExternalOnLoad ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Home Screen &amp; Recommendations</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Watchlist Bar Under "Continue Watching"</div>
+            <div class="setting-hint">Shows your Stremio Watchlist directly below Continue Watching on the Home screen</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-watchlist ${this.settings.home.showWatchlistRow ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">"Recommended For You" Row on Home</div>
+            <div class="setting-hint">Personalized suggestions from AniList &amp; Cinemeta based on your library</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-recs ${this.settings.home.showRecommendedRow ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">"More Like This" on Details Pages</div>
+            <div class="setting-hint">Shows similar movies, series, and anime on every title page</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-morelikethis ${this.settings.home.showMoreLikeThis ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
       </div>
 
       <div class="card">
@@ -1491,6 +1890,34 @@ export class EnhancedPanel {
       const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({
         subtitles: { ...this.settings.subtitles, fixOverlapsAndPosition: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-autosync]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, autoSyncExternalOnLoad: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-home-watchlist]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        home: { ...this.settings.home, showWatchlistRow: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-home-recs]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        home: { ...this.settings.home, showRecommendedRow: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-home-morelikethis]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        home: { ...this.settings.home, showMoreLikeThis: checked },
       });
     });
 
