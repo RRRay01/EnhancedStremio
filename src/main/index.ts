@@ -1,10 +1,19 @@
 import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { AppSettings, ExtensionKind, SkipLookupRequest } from '../shared/types';
+import type {
+  AppSettings,
+  ExtensionKind,
+  SkipLookupRequest,
+  StreamPickerRequest,
+  StremioStreamRaw,
+} from '../shared/types';
 import { ExtensionManager } from './extensionManager';
+import { MpvController } from './mpvController';
+import { NextEpisodePreloader } from './nextEpisodePreloader';
 import { SettingsStore } from './settingsStore';
 import { SkipSegmentService } from './skipSegmentService';
+import { StreamPickerService } from './streamPickerService';
 import { StremioDataService } from './stremioDataService';
 import { StreamingServerManager } from './streamingServerManager';
 import { UpdaterService } from './updaterService';
@@ -98,12 +107,16 @@ if (!gotLock) {
   app.quit();
 }
 
+let shellWindow: BrowserWindow | null = null;
 let mainWindow: BrowserWindow | null = null;
 const insertedThemeKeys = new Map<string, string>();
 const loadedPluginIds = new Set<string>();
 let stopWatchingExtensions: (() => void) | null = null;
 let streamingServerManager: StreamingServerManager | null = null;
 let updaterService: UpdaterService | null = null;
+let mpvController: MpvController | null = null;
+let streamPickerService: StreamPickerService | null = null;
+let nextEpisodePreloader: NextEpisodePreloader | null = null;
 let hasAttemptedInitialHydration = false;
 let cachedAssFallbackFont: { name: string; bytes: Uint8Array } | null | undefined;
 
@@ -358,6 +371,7 @@ function registerIpcHandlers(
   ipcMain.handle('se:settings:update', (event, patch: Partial<AppSettings>) => {
     assertMainWindowSender(event);
     const updated = settingsStore.update(patch);
+    mpvController?.setAssFontSizePercent(updated.subtitles.assFontSizePercent);
     mainWindow?.webContents.send('se:settings:changed', updated);
     return updated;
   });
@@ -501,50 +515,308 @@ function registerIpcHandlers(
     assertMainWindowSender(event);
     updater.quitAndInstall();
   });
+
+  // Native libmpv ShellTransport & controls
+  ipcMain.on('se:mpv:isShellActive', (event) => {
+    event.returnValue =
+      Boolean(mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) &&
+      Boolean(mpvController?.isInitialized());
+  });
+
+  ipcMain.on('se:mpv:shellMessage', (event, rawMessage: string) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
+    if (typeof rawMessage === 'string') {
+      mpvController?.handleShellMessage(rawMessage);
+    }
+  });
+
+  ipcMain.handle('se:mpv:getStatus', (event) => {
+    assertMainWindowSender(event);
+    return (
+      mpvController?.getStatus() ?? {
+        available: false,
+        enabled: false,
+        initialized: false,
+      }
+    );
+  });
+
+  ipcMain.handle('se:mpv:seek', (event, seconds: number) => {
+    assertMainWindowSender(event);
+    mpvController?.seekTo(seconds);
+  });
+
+  ipcMain.handle('se:app:relaunch', (event) => {
+    assertMainWindowSender(event);
+    nextEpisodePreloader?.cancel();
+    updaterService?.dispose();
+    stopWatchingExtensions?.();
+    mpvController?.dispose();
+    streamingServerManager?.stop();
+    app.relaunch();
+    app.exit(0);
+  });
+
+  // Stream Recommended Picker (#4)
+  ipcMain.handle('se:streams:recommend', async (event, request: StreamPickerRequest) => {
+    assertMainWindowSender(event);
+    if (!streamPickerService) {
+      return {
+        videoId: request.videoId,
+        preferredSubLang: settingsStore.get().streamPicker.preferredSubLang,
+        streams: [],
+        recommended: null,
+        probedCount: 0,
+        queriedAddons: 0,
+        fetchedAt: Date.now(),
+      };
+    }
+    return streamPickerService.getRecommendedStreams(request);
+  });
+
+  ipcMain.handle('se:streams:prewarm', async (event, stream: StremioStreamRaw) => {
+    assertMainWindowSender(event);
+    if (!streamPickerService) return { ok: false };
+    const res = await streamPickerService.prewarmStream(stream, undefined, 2 * 1024 * 1024);
+    return { ok: res.ok };
+  });
+
+  // Next-Episode Preloader (#3)
+  ipcMain.handle(
+    'se:nextEpisode:preload',
+    async (
+      event,
+      request: {
+        imdbId: string;
+        season: number;
+        episode: number;
+        seriesTitle?: string;
+        currentBingeGroup?: string;
+        currentAddonId?: string;
+      },
+    ) => {
+      assertMainWindowSender(event);
+      if (!nextEpisodePreloader) return { status: 'idle' as const };
+      return nextEpisodePreloader.preload(request);
+    },
+  );
+
+  ipcMain.handle('se:nextEpisode:getState', (event) => {
+    assertMainWindowSender(event);
+    return nextEpisodePreloader?.getState() ?? { status: 'idle' as const };
+  });
+
+  ipcMain.handle('se:nextEpisode:cancel', (event) => {
+    assertMainWindowSender(event);
+    nextEpisodePreloader?.cancel();
+  });
 }
 
 async function createMainWindow(
   userDataDir: string,
+  settingsStore: SettingsStore,
   extensionManager: ExtensionManager,
   stremioDataService: StremioDataService,
 ): Promise<BrowserWindow> {
   const bounds = loadWindowState(userDataDir);
-
+  const settings = settingsStore.get();
   const iconPath = join(__dirname, 'icon.png');
-  const win = new BrowserWindow({
-    title: 'Stremio Enhanced',
-    icon: existsSync(iconPath) ? iconPath : undefined,
-    width: bounds.width,
-    height: bounds.height,
-    x: bounds.x,
-    y: bounds.y,
-    minWidth: 900,
-    minHeight: 600,
-    backgroundColor: '#0c0b11',
-    autoHideMenuBar: true,
-    show: false,
-    webPreferences: {
-      preload: join(__dirname, 'preload.cjs'),
-      nodeIntegration: false,
-      contextIsolation: true,
-      sandbox: true,
-      webSecurity: true,
-      spellcheck: false,
-      backgroundThrottling: false,
-    },
-  });
 
-  if (bounds.isMaximized) {
-    win.maximize();
+  mpvController?.dispose();
+  mpvController = new MpvController(
+    {
+      sendShellMessage: (payloadJson) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('se:mpv:shellMessage', payloadJson);
+        }
+      },
+      onPlaybackStateChanged: (state) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('se:mpv:playbackChanged', state);
+        }
+      },
+      onWindowVisibilityRequest: (payload) => {
+        const targetWin = shellWindow && !shellWindow.isDestroyed() ? shellWindow : mainWindow;
+        if (!targetWin || targetWin.isDestroyed()) return;
+        if (typeof payload.fullscreen === 'boolean') {
+          targetWin.setFullScreen(payload.fullscreen);
+        }
+      },
+      onInterfaceScaleRequest: (scale) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.setZoomFactor(scale);
+        }
+      },
+      onQuitRequest: () => {
+        app.quit();
+      },
+    },
+    settings.player.useLibmpv,
+    settings.player.hardwareDecoding,
+    settings.subtitles.assFontSizePercent,
+  );
+
+  let hostWin: BrowserWindow | null = null;
+  let mpvReady = false;
+
+  if (settings.player.useLibmpv && mpvController.getStatus().available) {
+    hostWin = new BrowserWindow({
+      title: 'Stremio Enhanced',
+      icon: existsSync(iconPath) ? iconPath : undefined,
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      minWidth: 900,
+      minHeight: 600,
+      backgroundColor: '#000000',
+      autoHideMenuBar: true,
+      show: false,
+    });
+    await hostWin.loadURL('data:text/html,<body style="margin:0;background:#000"></body>');
+    mpvReady = mpvController.attachToWindowHandle(hostWin.getNativeWindowHandle());
+    if (!mpvReady) {
+      hostWin.destroy();
+      hostWin = null;
+    }
   }
 
-  win.once('ready-to-show', () => {
-    win.show();
-  });
+  shellWindow = hostWin;
 
-  win.on('close', () => {
-    saveWindowState(userDataDir, win);
-  });
+  const win = mpvReady && hostWin
+    ? new BrowserWindow({
+        title: 'Stremio Enhanced',
+        parent: hostWin,
+        frame: false,
+        transparent: true,
+        backgroundColor: '#00000000',
+        hasShadow: false,
+        resizable: false,
+        movable: false,
+        skipTaskbar: true,
+        autoHideMenuBar: true,
+        show: false,
+        ...hostWin.getContentBounds(),
+        webPreferences: {
+          preload: join(__dirname, 'preload.cjs'),
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          webSecurity: true,
+          spellcheck: false,
+          backgroundThrottling: false,
+        },
+      })
+    : new BrowserWindow({
+        title: 'Stremio Enhanced',
+        icon: existsSync(iconPath) ? iconPath : undefined,
+        width: bounds.width,
+        height: bounds.height,
+        x: bounds.x,
+        y: bounds.y,
+        minWidth: 900,
+        minHeight: 600,
+        backgroundColor: '#0c0b11',
+        autoHideMenuBar: true,
+        show: false,
+        webPreferences: {
+          preload: join(__dirname, 'preload.cjs'),
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          webSecurity: true,
+          spellcheck: false,
+          backgroundThrottling: false,
+        },
+      });
+
+  if (mpvReady && hostWin) {
+    const syncOverlayBounds = () => {
+      if (!hostWin || hostWin.isDestroyed() || win.isDestroyed()) return;
+      if (hostWin.isMinimized()) return;
+      const content = hostWin.getContentBounds();
+      if (content.width > 0 && content.height > 0) {
+        win.setBounds(content, false);
+      }
+    };
+
+    hostWin.on('move', syncOverlayBounds);
+    hostWin.on('moved', syncOverlayBounds);
+    hostWin.on('resize', syncOverlayBounds);
+    hostWin.on('resized', syncOverlayBounds);
+    hostWin.on('maximize', () => setTimeout(syncOverlayBounds, 16));
+    hostWin.on('unmaximize', () => setTimeout(syncOverlayBounds, 16));
+    hostWin.on('enter-full-screen', () => {
+      setTimeout(syncOverlayBounds, 16);
+      mpvController?.emitWindowVisibility(true, true);
+    });
+    hostWin.on('leave-full-screen', () => {
+      setTimeout(syncOverlayBounds, 16);
+      mpvController?.emitWindowVisibility(false, true);
+    });
+    win.on('enter-html-full-screen', () => {
+      if (hostWin && !hostWin.isDestroyed() && !hostWin.isFullScreen()) {
+        hostWin.setFullScreen(true);
+      }
+    });
+    win.on('leave-html-full-screen', () => {
+      if (hostWin && !hostWin.isDestroyed() && hostWin.isFullScreen()) {
+        hostWin.setFullScreen(false);
+      }
+    });
+    win.on('closed', () => {
+      if (hostWin && !hostWin.isDestroyed()) {
+        hostWin.close();
+      }
+    });
+    hostWin.on('minimize', () => {
+      if (!win.isDestroyed()) win.hide();
+    });
+    hostWin.on('restore', () => {
+      if (!win.isDestroyed()) {
+        syncOverlayBounds();
+        win.show();
+      }
+    });
+    hostWin.on('close', () => {
+      saveWindowState(userDataDir, hostWin);
+      mpvController?.dispose();
+      if (!win.isDestroyed()) {
+        win.destroy();
+      }
+    });
+    hostWin.on('closed', () => {
+      shellWindow = null;
+      mainWindow = null;
+    });
+
+    if (bounds.isMaximized) {
+      hostWin.maximize();
+    }
+
+    win.once('ready-to-show', () => {
+      if (!hostWin.isDestroyed()) {
+        hostWin.show();
+        syncOverlayBounds();
+      }
+      if (!win.isDestroyed()) {
+        win.show();
+        win.focus();
+      }
+    });
+  } else {
+    if (bounds.isMaximized) {
+      win.maximize();
+    }
+
+    win.once('ready-to-show', () => {
+      win.show();
+    });
+
+    win.on('close', () => {
+      saveWindowState(userDataDir, win);
+    });
+  }
 
   // Safe external link handling
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -563,7 +835,7 @@ async function createMainWindow(
     }
   });
 
-  // DevTools shortcut (F12 or Ctrl+Shift+I)
+  // DevTools shortcut (F12 or Ctrl+Shift+I) and F11 fullscreen for two-layer host
   win.webContents.on('before-input-event', (event, input) => {
     if (
       input.type === 'keyDown' &&
@@ -571,6 +843,11 @@ async function createMainWindow(
     ) {
       event.preventDefault();
       win.webContents.toggleDevTools();
+      return;
+    }
+    if (input.type === 'keyDown' && input.key === 'F11' && shellWindow && !shellWindow.isDestroyed()) {
+      event.preventDefault();
+      shellWindow.setFullScreen(!shellWindow.isFullScreen());
     }
   });
 
@@ -591,8 +868,12 @@ async function createMainWindow(
 }
 
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
+  const focusTarget = shellWindow && !shellWindow.isDestroyed() ? shellWindow : mainWindow;
+  if (focusTarget && !focusTarget.isDestroyed()) {
+    if (focusTarget.isMinimized()) focusTarget.restore();
+    focusTarget.focus();
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.focus();
   }
 });
@@ -604,6 +885,21 @@ app.whenReady().then(async () => {
   const skipService = new SkipSegmentService();
   const stremioDataService = new StremioDataService(userDataDir, skipService);
   streamingServerManager = new StreamingServerManager(userDataDir);
+  streamPickerService = new StreamPickerService(
+    userDataDir,
+    settingsStore,
+    stremioDataService,
+    () => Boolean(mpvController?.isInitialized()),
+  );
+  nextEpisodePreloader = new NextEpisodePreloader(
+    streamPickerService,
+    skipService,
+    (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:nextEpisode:changed', state);
+      }
+    },
+  );
   updaterService = new UpdaterService(
     (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) {
@@ -611,7 +907,9 @@ app.whenReady().then(async () => {
       }
     },
     () => {
+      nextEpisodePreloader?.cancel();
       stopWatchingExtensions?.();
+      mpvController?.dispose();
       streamingServerManager?.stop();
     },
   );
@@ -631,7 +929,12 @@ app.whenReady().then(async () => {
     streamingServerManager,
     updaterService,
   );
-  mainWindow = await createMainWindow(userDataDir, extensionManager, stremioDataService);
+  mainWindow = await createMainWindow(
+    userDataDir,
+    settingsStore,
+    extensionManager,
+    stremioDataService,
+  );
   updaterService.startBackgroundChecks();
 
   // Hot-reload themes & plugins and refresh extension list when local files change
@@ -644,19 +947,28 @@ app.whenReady().then(async () => {
 
   app.on('activate', async () => {
     if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = await createMainWindow(userDataDir, extensionManager, stremioDataService);
+      mainWindow = await createMainWindow(
+        userDataDir,
+        settingsStore,
+        extensionManager,
+        stremioDataService,
+      );
     }
   });
 });
 
 app.on('before-quit', () => {
+  nextEpisodePreloader?.cancel();
   updaterService?.dispose();
+  mpvController?.dispose();
   streamingServerManager?.stop();
 });
 
 app.on('window-all-closed', () => {
+  nextEpisodePreloader?.cancel();
   updaterService?.dispose();
   stopWatchingExtensions?.();
+  mpvController?.dispose();
   streamingServerManager?.stop();
   if (process.platform !== 'darwin') {
     app.quit();

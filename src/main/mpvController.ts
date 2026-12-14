@@ -1,0 +1,689 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import type { MpvChapter, MpvPlaybackState, MpvRuntimeStatus } from '../shared/types';
+
+export function findLocalLibmpvPath(): string | null {
+  const localAppData = process.env.LOCALAPPDATA ?? '';
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+
+  const candidates = [
+    process.env.LIBMPV_PATH ?? '',
+    localAppData ? join(localAppData, 'Programs', 'Stremio', 'libmpv-2.dll') : '',
+    join(programFiles, 'Stremio', 'libmpv-2.dll'),
+    localAppData ? join(localAppData, 'Programs', 'LNV', 'Stremio-4', 'libmpv-2.dll') : '',
+    localAppData ? join(localAppData, 'Programs', 'LNV', 'Stremio-4', 'mpv-1.dll') : '',
+  ].filter(Boolean);
+
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+const NUMERIC_PROPS = new Set([
+  'time-pos',
+  'duration',
+  'volume',
+  'speed',
+  'sub-scale',
+  'sub-pos',
+  'sub-delay',
+  'demuxer-cache-time',
+  'cache-buffering-state',
+]);
+
+const TRACK_ID_PROPS = new Set(['aid', 'vid', 'sid']);
+
+const BOOLEAN_PROPS = new Set([
+  'pause',
+  'seeking',
+  'eof-reached',
+  'paused-for-cache',
+  'sub-bold',
+  'mute',
+]);
+
+const JSON_PROPS = new Set(['track-list', 'video-params', 'metadata', 'chapter-list']);
+
+const MPV_EVENT_START_FILE = 6;
+const MPV_EVENT_END_FILE = 7;
+const MPV_EVENT_FILE_LOADED = 8;
+const MPV_EVENT_VIDEO_RECONFIG = 17;
+const MPV_EVENT_PLAYBACK_RESTART = 21;
+
+const END_FILE_REASONS: Record<number, string> = {
+  0: 'eof',
+  2: 'stop',
+  3: 'quit',
+  4: 'error',
+  5: 'redirect',
+};
+
+export function parseMpvPropertyValue(name: string, raw: string | null): unknown {
+  if (raw === null) return null;
+  if (BOOLEAN_PROPS.has(name)) {
+    return raw === 'yes' || raw === 'true' || raw === '1';
+  }
+  if (TRACK_ID_PROPS.has(name)) {
+    if (raw === 'no' || raw === 'false' || raw === '') return false;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : raw;
+  }
+  if (NUMERIC_PROPS.has(name)) {
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  }
+  if (JSON_PROPS.has(name)) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+export function formatMpvPropertyArg(value: unknown): string {
+  if (typeof value === 'boolean') return value ? 'yes' : 'no';
+  if (value === null || value === undefined) return '';
+  return String(value);
+}
+
+export interface MpvControllerCallbacks {
+  sendShellMessage(payloadJson: string): void;
+  onPlaybackStateChanged(state: MpvPlaybackState): void;
+  onWindowVisibilityRequest(payload: { fullscreen?: boolean }): void;
+  onInterfaceScaleRequest(scale: number): void;
+  onQuitRequest(): void;
+}
+
+interface KoffiMpvBindings {
+  koffi: typeof import('koffi');
+  mpv_create: () => unknown;
+  mpv_initialize: (ctx: unknown) => number;
+  mpv_set_option_string: (ctx: unknown, name: string, value: string) => number;
+  mpv_set_property_string: (ctx: unknown, name: string, value: string) => number;
+  mpv_get_property_string: (ctx: unknown, name: string) => string | null;
+  mpv_command: (ctx: unknown, args: Array<string | null>) => number;
+  mpv_wait_event: (ctx: unknown, timeout: number) => unknown;
+  mpv_terminate_destroy: (ctx: unknown) => void;
+  eventStruct: unknown;
+  endFileStruct: unknown;
+}
+
+export class MpvController {
+  private bindings: KoffiMpvBindings | null = null;
+  private ctx: unknown = null;
+  private dllPath: string | null = null;
+  private initError: string | undefined;
+  private mpvVersion: string | undefined;
+  private ffmpegVersion: string | undefined;
+  private pollTimer: NodeJS.Timeout | null = null;
+
+  private readonly observedProps = new Set<string>([
+    'time-pos',
+    'duration',
+    'pause',
+    'paused-for-cache',
+    'seeking',
+    'eof-reached',
+    'video-params',
+    'track-list',
+    'chapter-list',
+    'path',
+  ]);
+  private readonly lastEmittedRaw = new Map<string, string | null>();
+
+  private loadId = 0;
+  private videoReadyEmitted = false;
+  private hasActiveFile = false;
+  private assFontSizePercent = 100;
+  private assStylingActive = false;
+  private lastPlaybackJson = '';
+  private lastPlaybackState: MpvPlaybackState = {
+    active: false,
+    playing: false,
+    paused: true,
+    buffering: false,
+    currentTime: 0,
+    duration: 0,
+    chapters: [],
+  };
+
+  constructor(
+    private readonly callbacks: MpvControllerCallbacks,
+    private readonly enabledBySetting: boolean,
+    private readonly hardwareDecoding: boolean,
+    assFontSizePercent = 100,
+  ) {
+    this.assFontSizePercent = assFontSizePercent;
+    this.dllPath = findLocalLibmpvPath();
+  }
+
+  getStatus(): MpvRuntimeStatus {
+    return {
+      available: Boolean(this.dllPath),
+      enabled: this.enabledBySetting,
+      initialized: Boolean(this.ctx),
+      dllPath: this.dllPath ?? undefined,
+      mpvVersion: this.mpvVersion,
+      ffmpegVersion: this.ffmpegVersion,
+      hwdec: this.ctx ? this.getPropString('hwdec-current') ?? undefined : undefined,
+      error: this.initError,
+    };
+  }
+
+  getPlaybackState(): MpvPlaybackState {
+    return { ...this.lastPlaybackState };
+  }
+
+  isInitialized(): boolean {
+    return Boolean(this.ctx);
+  }
+
+  attachToWindowHandle(nativeWindowHandle: Buffer): boolean {
+    if (!this.enabledBySetting || !this.dllPath) return false;
+    if (this.ctx) return true;
+
+    try {
+      // Dynamic require so koffi stays external and unpackable from app.asar
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const koffi = require('koffi') as typeof import('koffi');
+      const lib = koffi.load(this.dllPath);
+
+      const mpv_free = lib.func('void mpv_free(void*)');
+      const MpvDisposableStr = koffi.disposable('str', mpv_free);
+
+      const eventStruct = koffi.struct('mpv_event_se', {
+        event_id: 'int',
+        error: 'int',
+        reply_userdata: 'uint64',
+        data: 'void*',
+      });
+
+      const endFileStruct = koffi.struct('mpv_event_end_file_se', {
+        reason: 'int',
+        error: 'int',
+      });
+
+      const bindings: KoffiMpvBindings = {
+        koffi,
+        mpv_create: lib.func('void* mpv_create(void)'),
+        mpv_initialize: lib.func('int mpv_initialize(void*)'),
+        mpv_set_option_string: lib.func('int mpv_set_option_string(void*, const char*, const char*)'),
+        mpv_set_property_string: lib.func(
+          'int mpv_set_property_string(void*, const char*, const char*)',
+        ),
+        mpv_get_property_string: lib.func('mpv_get_property_string', MpvDisposableStr, [
+          'void*',
+          'const char*',
+        ]),
+        mpv_command: lib.func('int mpv_command(void*, const char**)'),
+        mpv_wait_event: lib.func('void* mpv_wait_event(void*, double)'),
+        mpv_terminate_destroy: lib.func('void mpv_terminate_destroy(void*)'),
+        eventStruct,
+        endFileStruct,
+      };
+
+      const ctx = bindings.mpv_create();
+      if (!ctx) {
+        this.initError = 'mpv_create() returned null.';
+        return false;
+      }
+
+      const hwnd =
+        nativeWindowHandle.length >= 8
+          ? nativeWindowHandle.readBigUInt64LE(0)
+          : BigInt(nativeWindowHandle.readUInt32LE(0));
+
+      bindings.mpv_set_option_string(ctx, 'wid', hwnd.toString());
+      bindings.mpv_set_option_string(ctx, 'vo', 'gpu-next');
+      bindings.mpv_set_option_string(
+        ctx,
+        'hwdec',
+        this.hardwareDecoding ? 'd3d11va' : 'no',
+      );
+      bindings.mpv_set_option_string(ctx, 'idle', 'yes');
+      bindings.mpv_set_option_string(ctx, 'keep-open', 'no');
+      bindings.mpv_set_option_string(ctx, 'osc', 'no');
+      bindings.mpv_set_option_string(ctx, 'input-default-bindings', 'no');
+      bindings.mpv_set_option_string(ctx, 'input-vo-keyboard', 'no');
+      bindings.mpv_set_option_string(ctx, 'terminal', 'no');
+      bindings.mpv_set_option_string(ctx, 'cache', 'yes');
+      bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '150MiB');
+      bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '75MiB');
+      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '30');
+      bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
+      bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
+      bindings.mpv_set_option_string(ctx, 'force-window', 'no');
+
+      const rc = bindings.mpv_initialize(ctx);
+      if (rc < 0) {
+        bindings.mpv_terminate_destroy(ctx);
+        this.initError = `mpv_initialize() failed with error code ${rc}.`;
+        return false;
+      }
+
+      this.bindings = bindings;
+      this.ctx = ctx;
+      this.mpvVersion = this.getPropString('mpv-version') ?? '0.41.0';
+      this.ffmpegVersion = this.getPropString('ffmpeg-version') ?? '';
+      this.startEventLoop();
+      return true;
+    } catch (err) {
+      this.initError = err instanceof Error ? err.message : String(err);
+      return false;
+    }
+  }
+
+  private getPropString(name: string): string | null {
+    if (!this.bindings || !this.ctx) return null;
+    try {
+      return this.bindings.mpv_get_property_string(this.ctx, name) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private setPropString(name: string, value: string): number {
+    if (!this.bindings || !this.ctx) return -1;
+    try {
+      return this.bindings.mpv_set_property_string(this.ctx, name, value);
+    } catch {
+      return -1;
+    }
+  }
+
+  private runCommand(args: string[]): number {
+    if (!this.bindings || !this.ctx || args.length === 0) return -1;
+    try {
+      return this.bindings.mpv_command(this.ctx, [...args, null]);
+    } catch {
+      return -1;
+    }
+  }
+
+  private emitShellSignal(signalName: string, payload: unknown): void {
+    this.callbacks.sendShellMessage(
+      JSON.stringify({
+        id: 0,
+        type: 1, // SIGNAL
+        args: [signalName, payload],
+      }),
+    );
+  }
+
+  emitWindowVisibility(isFullscreen: boolean, visible = true): void {
+    this.emitShellSignal('win-visibility-changed', {
+      visible,
+      visibility: visible ? 1 : 0,
+      isFullscreen,
+    });
+  }
+
+  setAssFontSizePercent(percent: number): void {
+    this.assFontSizePercent = Math.max(50, Math.min(250, Math.round(percent)));
+    if (this.ctx && this.hasActiveFile && this.assStylingActive) {
+      this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
+    }
+  }
+
+  seekTo(seconds: number): void {
+    if (!this.ctx || !Number.isFinite(seconds)) return;
+    this.setPropString('time-pos', Math.max(0, seconds).toFixed(3));
+    this.pollObservedProperties(true);
+  }
+
+  handleShellMessage(rawMessage: string): void {
+    let msg: { id?: number; type?: number; args?: unknown[] };
+    try {
+      msg = JSON.parse(rawMessage) as { id?: number; type?: number; args?: unknown[] };
+    } catch {
+      return;
+    }
+
+    // Type 3: INIT handshake from Stremio Web
+    if (msg.type === 3) {
+      const properties: Array<[number, string, number, string]> = [
+        [0, 'shellVersion', 0, '5.0.0-enhanced'],
+        [1, 'streamingServerUrl', 0, 'http://127.0.0.1:11470'],
+        [2, 'nativeAssSubtitles', 0, 'true'],
+        [3, 'audioPassthrough', 0, 'true'],
+        [4, 'gpuVideoProcessing', 0, 'true'],
+      ];
+      this.callbacks.sendShellMessage(
+        JSON.stringify({
+          id: msg.id ?? 0,
+          type: 3,
+          data: {
+            transport: {
+              properties,
+            },
+          },
+        }),
+      );
+      if (this.mpvVersion) {
+        this.emitShellSignal('mpv-prop-change', {
+          name: 'mpv-version',
+          data: this.mpvVersion,
+        });
+      }
+      if (this.ffmpegVersion) {
+        this.emitShellSignal('mpv-prop-change', {
+          name: 'ffmpeg-version',
+          data: this.ffmpegVersion,
+        });
+      }
+      return;
+    }
+
+    // Type 6: INVOKE_METHOD
+    if (msg.type !== 6 || !Array.isArray(msg.args) || msg.args.length === 0) return;
+
+    const method = String(msg.args[0]);
+    const payload = msg.args[1];
+
+    switch (method) {
+      case 'mpv-observe-prop': {
+        if (typeof payload === 'string' && payload.length > 0) {
+          this.observedProps.add(payload);
+          const raw = this.getPropString(payload);
+          if (raw !== null) {
+            this.lastEmittedRaw.set(payload, raw);
+            this.emitShellSignal('mpv-prop-change', {
+              name: payload,
+              data: parseMpvPropertyValue(payload, raw),
+            });
+          }
+        }
+        break;
+      }
+
+      case 'mpv-set-prop': {
+        if (!Array.isArray(payload) || payload.length < 2) break;
+        const propName = String(payload[0]);
+        const propVal = payload[1];
+
+        // `vo` is already configured before mpv_initialize(); changing it at runtime causes errors
+        if (propName === 'vo') break;
+
+        if (propName === 'sub-ass-override') {
+          this.assStylingActive = propVal === 'no';
+        }
+
+        // Preserve user's ASS font scaling slider when Stremio resets sub-scale to 1 for ASS
+        if (propName === 'sub-scale' && this.assStylingActive && Number(propVal) === 1) {
+          this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
+        } else {
+          this.setPropString(propName, formatMpvPropertyArg(propVal));
+        }
+
+        // Immediately reflect back if observed
+        if (this.observedProps.has(propName)) {
+          const updated = this.getPropString(propName);
+          if (updated !== null && updated !== this.lastEmittedRaw.get(propName)) {
+            this.lastEmittedRaw.set(propName, updated);
+            this.emitShellSignal('mpv-prop-change', {
+              name: propName,
+              data: parseMpvPropertyValue(propName, updated),
+            });
+          }
+        }
+        break;
+      }
+
+      case 'mpv-command': {
+        if (!Array.isArray(payload) || payload.length === 0) break;
+        const cmdArgs = payload.map((item) => formatMpvPropertyArg(item));
+        const cmdName = cmdArgs[0];
+
+        if (cmdName === 'loadfile') {
+          this.loadId++;
+          this.videoReadyEmitted = false;
+          this.hasActiveFile = true;
+          this.lastEmittedRaw.clear();
+          this.emitShellSignal('mpv-event-video-ready', {
+            loadId: this.loadId,
+            ready: false,
+          });
+        } else if (cmdName === 'stop') {
+          this.hasActiveFile = false;
+          this.videoReadyEmitted = false;
+          this.lastEmittedRaw.clear();
+          this.publishPlaybackState({
+            active: false,
+            playing: false,
+            paused: true,
+            buffering: false,
+            currentTime: 0,
+            duration: 0,
+            chapters: [],
+          });
+        }
+
+        this.runCommand(cmdArgs);
+        break;
+      }
+
+      case 'mpv-set-gpu-video-processing': {
+        const useGpu = Boolean(payload) && this.hardwareDecoding;
+        this.setPropString('hwdec', useGpu ? 'd3d11va' : this.hardwareDecoding ? 'auto' : 'no');
+        break;
+      }
+
+      case 'win-set-visibility': {
+        if (payload && typeof payload === 'object') {
+          this.callbacks.onWindowVisibilityRequest(payload as { fullscreen?: boolean });
+        }
+        break;
+      }
+
+      case 'win-set-interface-scale': {
+        const scale = Number(payload);
+        if (Number.isFinite(scale) && scale > 0.25 && scale <= 4) {
+          this.callbacks.onInterfaceScaleRequest(scale);
+        }
+        break;
+      }
+
+      case 'quit': {
+        this.callbacks.onQuitRequest();
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private startEventLoop(): void {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
+      this.drainEvents();
+      this.pollObservedProperties(false);
+    }, 125);
+  }
+
+  private drainEvents(): void {
+    if (!this.bindings || !this.ctx) return;
+    const { koffi, mpv_wait_event, eventStruct, endFileStruct } = this.bindings;
+
+    for (let guard = 0; guard < 32; guard++) {
+      const evPtr = mpv_wait_event(this.ctx, 0);
+      if (!evPtr) break;
+      const ev = koffi.decode(evPtr, eventStruct as never) as {
+        event_id: number;
+        error: number;
+        data: unknown;
+      };
+      if (!ev || ev.event_id === 0) break;
+
+      if (ev.event_id === MPV_EVENT_START_FILE) {
+        this.hasActiveFile = true;
+      } else if (
+        ev.event_id === MPV_EVENT_FILE_LOADED ||
+        ev.event_id === MPV_EVENT_VIDEO_RECONFIG ||
+        ev.event_id === MPV_EVENT_PLAYBACK_RESTART
+      ) {
+        this.checkAndEmitVideoReady();
+      } else if (ev.event_id === MPV_EVENT_END_FILE) {
+        let reason = 'eof';
+        let errorCode = 0;
+        if (ev.data) {
+          try {
+            const ef = koffi.decode(ev.data, endFileStruct as never) as {
+              reason: number;
+              error: number;
+            };
+            reason = END_FILE_REASONS[ef.reason] ?? 'other';
+            errorCode = ef.error;
+          } catch {
+            // Ignore decode error
+          }
+        }
+        this.hasActiveFile = false;
+        this.videoReadyEmitted = false;
+        this.emitShellSignal('mpv-event-ended', {
+          reason,
+          error: errorCode < 0 ? `mpv error ${errorCode}` : null,
+        });
+        this.publishPlaybackState({
+          active: false,
+          playing: false,
+          paused: true,
+          buffering: false,
+          currentTime: 0,
+          duration: 0,
+          chapters: [],
+        });
+      }
+    }
+  }
+
+  private checkAndEmitVideoReady(): void {
+    if (!this.hasActiveFile || this.videoReadyEmitted) return;
+    const videoParamsRaw = this.getPropString('video-params');
+    const durationRaw = this.getPropString('duration');
+    if (videoParamsRaw && durationRaw && Number(durationRaw) > 0) {
+      this.videoReadyEmitted = true;
+      this.emitShellSignal('mpv-event-video-ready', {
+        loadId: this.loadId,
+        ready: true,
+      });
+      if (this.assStylingActive && this.assFontSizePercent !== 100) {
+        this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
+      }
+    }
+  }
+
+  private pollObservedProperties(forceEmitPlayback: boolean): void {
+    if (!this.ctx) return;
+
+    for (const prop of this.observedProps) {
+      const raw = this.getPropString(prop);
+      const prev = this.lastEmittedRaw.get(prop);
+      if (raw !== prev) {
+        this.lastEmittedRaw.set(prop, raw);
+        if (raw !== null) {
+          this.emitShellSignal('mpv-prop-change', {
+            name: prop,
+            data: parseMpvPropertyValue(prop, raw),
+          });
+        }
+      }
+    }
+
+    if (this.hasActiveFile) {
+      this.checkAndEmitVideoReady();
+      const timeRaw = this.lastEmittedRaw.get('time-pos') ?? this.getPropString('time-pos');
+      const durRaw = this.lastEmittedRaw.get('duration') ?? this.getPropString('duration');
+      const pauseRaw = this.lastEmittedRaw.get('pause') ?? this.getPropString('pause');
+      const cacheRaw =
+        this.lastEmittedRaw.get('paused-for-cache') ?? this.getPropString('paused-for-cache');
+      const chaptersRaw =
+        this.lastEmittedRaw.get('chapter-list') ?? this.getPropString('chapter-list');
+      const vpRaw = this.lastEmittedRaw.get('video-params') ?? this.getPropString('video-params');
+      const pathRaw = this.lastEmittedRaw.get('path') ?? this.getPropString('path');
+
+      const currentTime = timeRaw ? Number(timeRaw) : 0;
+      const duration = durRaw ? Number(durRaw) : 0;
+      const paused = pauseRaw === 'yes' || pauseRaw === 'true';
+      const buffering = cacheRaw === 'yes' || cacheRaw === 'true';
+
+      let chapters: MpvChapter[] = [];
+      if (chaptersRaw) {
+        try {
+          const parsed = JSON.parse(chaptersRaw) as Array<{ title?: string; time?: number }>;
+          if (Array.isArray(parsed)) {
+            chapters = parsed
+              .filter((c) => typeof c.time === 'number' && Number.isFinite(c.time))
+              .map((c) => ({ title: typeof c.title === 'string' ? c.title : '', time: c.time! }));
+          }
+        } catch {
+          // Ignore malformed chapter list
+        }
+      }
+
+      let width: number | undefined;
+      let height: number | undefined;
+      if (vpRaw) {
+        try {
+          const vp = JSON.parse(vpRaw) as { w?: number; h?: number };
+          if (typeof vp.w === 'number') width = vp.w;
+          if (typeof vp.h === 'number') height = vp.h;
+        } catch {
+          // Ignore
+        }
+      }
+
+      const nextState: MpvPlaybackState = {
+        active: true,
+        playing: !paused && !buffering && duration > 0,
+        paused,
+        buffering,
+        currentTime: Number.isFinite(currentTime) ? currentTime : 0,
+        duration: Number.isFinite(duration) ? duration : 0,
+        videoCodec: this.getPropString('video-codec') ?? undefined,
+        audioCodec: this.getPropString('audio-codec-name') ?? undefined,
+        hwdec: this.getPropString('hwdec-current') ?? undefined,
+        width,
+        height,
+        chapters,
+        path: pathRaw ?? undefined,
+      };
+      this.publishPlaybackState(nextState, forceEmitPlayback);
+    }
+  }
+
+  private publishPlaybackState(state: MpvPlaybackState, force = false): void {
+    // Round currentTime to 0.2s for diffing so we don't spam identical snapshots
+    const key = JSON.stringify({
+      ...state,
+      currentTime: Math.round(state.currentTime * 5) / 5,
+    });
+    if (!force && key === this.lastPlaybackJson) return;
+    this.lastPlaybackJson = key;
+    this.lastPlaybackState = state;
+    this.callbacks.onPlaybackStateChanged(state);
+  }
+
+  dispose(): void {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    const ctx = this.ctx;
+    const bindings = this.bindings;
+    this.ctx = null;
+    this.bindings = null;
+    this.hasActiveFile = false;
+    this.videoReadyEmitted = false;
+    if (ctx && bindings) {
+      try {
+        bindings.mpv_terminate_destroy(ctx);
+      } catch {
+        // Ignore teardown errors
+      }
+    }
+  }
+}

@@ -1,7 +1,9 @@
 import { EnhancedPanel } from './enhancedPanel';
+import { NextEpisodeCard } from './nextEpisodeCard';
 import { PlaybackTracker } from './playbackTracker';
 import { PluginRuntime } from './pluginRuntime';
 import { SkipOverlay } from './skipOverlay';
+import { StreamPickerUI } from './streamPicker';
 import { SubtitleFixer } from './subtitleFixer';
 import { UpdateBanner } from './updateBanner';
 
@@ -44,7 +46,16 @@ async function bootstrap(): Promise<void> {
     initialUpdateStatus,
   );
   const updateBanner = new UpdateBanner(bridge, tracker, initialUpdateStatus);
+  const streamPicker = new StreamPickerUI(bridge, initialSettings);
+  const nextEpisodeCard = new NextEpisodeCard(bridge, initialSettings);
   panelRef = panel;
+
+  const onPlaybackTick = () => {
+    nextEpisodeCard.onPlaybackUpdate(tracker.getSnapshot());
+  };
+  tracker.on('timeupdate', onPlaybackTick);
+  tracker.on('state', onPlaybackTick);
+  tracker.on('segment', onPlaybackTick);
 
   const mountUI = () => {
     tracker.start();
@@ -65,6 +76,8 @@ async function bootstrap(): Promise<void> {
     tracker.updateSettings(nextSettings);
     skipOverlay.updateSettings(nextSettings);
     panel.updateSettings(nextSettings);
+    streamPicker.updateSettings(nextSettings);
+    nextEpisodeCard.updateSettings(nextSettings);
   });
 
   bridge.onExtensionsChanged((list) => {

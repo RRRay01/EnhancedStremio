@@ -17,9 +17,41 @@ export interface SkipSegment {
   type: SegmentType;
   startSec: number;
   endSec: number;
-  source: 'introdb' | 'aniskip';
+  source: 'introdb' | 'aniskip' | 'chapters';
   confidence?: number;
   submissionCount?: number;
+}
+
+export interface MpvChapter {
+  title: string;
+  time: number;
+}
+
+export interface MpvPlaybackState {
+  active: boolean;
+  playing: boolean;
+  paused: boolean;
+  buffering: boolean;
+  currentTime: number;
+  duration: number;
+  videoCodec?: string;
+  audioCodec?: string;
+  hwdec?: string;
+  width?: number;
+  height?: number;
+  chapters: MpvChapter[];
+  path?: string;
+}
+
+export interface MpvRuntimeStatus {
+  available: boolean;
+  enabled: boolean;
+  initialized: boolean;
+  dllPath?: string;
+  mpvVersion?: string;
+  ffmpegVersion?: string;
+  hwdec?: string;
+  error?: string;
 }
 
 export interface PlaybackSnapshot {
@@ -31,6 +63,7 @@ export interface PlaybackSnapshot {
   media: MediaContext | null;
   segments: SkipSegment[];
   activeSegment: SkipSegment | null;
+  engine?: 'libmpv' | 'html5';
 }
 
 export interface SkipSettings {
@@ -42,12 +75,28 @@ export interface SkipSettings {
   showUndoToast: boolean;
 }
 
+export interface PlayerSettings {
+  useLibmpv: boolean;
+  hardwareDecoding: boolean;
+  preloadNextEpisode: boolean;
+  autoPlayNextEpisode: boolean;
+}
+
+export interface StreamPickerSettings {
+  enabled: boolean;
+  preferredSubLang: string;
+  preferCachedDebrid: boolean;
+  autoProbeTopStreams: boolean;
+}
+
 export interface AppSettings {
   skip: SkipSettings;
   subtitles: {
     fixOverlapsAndPosition: boolean;
     assFontSizePercent: number;
   };
+  player: PlayerSettings;
+  streamPicker: StreamPickerSettings;
   enabledPlugins: string[];
   enabledThemes: string[];
 }
@@ -156,6 +205,96 @@ export interface StremioLibrarySnapshot {
   error?: string;
 }
 
+export interface StremioStreamRaw {
+  name?: string;
+  title?: string;
+  description?: string;
+  url?: string;
+  infoHash?: string;
+  fileIdx?: number;
+  sources?: string[];
+  behaviorHints?: {
+    bingeGroup?: string;
+    filename?: string;
+    videoSize?: number;
+    notWebReady?: boolean;
+  };
+  addonName?: string;
+  addonId?: string;
+  addonTransportUrl?: string;
+}
+
+export interface ProbedSubtitleTrack {
+  language: string;
+  title?: string;
+  codec: string;
+  isAss: boolean;
+}
+
+export interface RankedStream {
+  id: string;
+  stream: StremioStreamRaw;
+  score: number;
+  displayName: string;
+  displayTitle: string;
+  addonName: string;
+  resolution: '4K' | '1080p' | '720p' | 'SD' | 'Unknown';
+  resolutionPx: number;
+  isCachedDebrid: boolean;
+  debridProvider?: string;
+  seeders: number | null;
+  sizeBytes: number | null;
+  sizeLabel?: string;
+  codec?: string;
+  isHdr: boolean;
+  hasPreferredSubHint: boolean;
+  hasMultiSubHint: boolean;
+  probedSubtitles?: ProbedSubtitleTrack[];
+  hasVerifiedPreferredSub: boolean;
+  hasVerifiedPreferredAss: boolean;
+  reasons: string[];
+  playerHashUrl?: string;
+}
+
+export interface StreamPickerRequest {
+  type: 'movie' | 'series';
+  imdbId: string;
+  videoId: string;
+  probeTop?: boolean;
+}
+
+export interface StreamPickerResponse {
+  videoId: string;
+  preferredSubLang: string;
+  streams: RankedStream[];
+  recommended: RankedStream | null;
+  probedCount: number;
+  queriedAddons: number;
+  fetchedAt: number;
+  error?: string;
+}
+
+export interface NextEpisodeInfo {
+  imdbId: string;
+  seriesTitle: string;
+  season: number;
+  episode: number;
+  videoId: string;
+  episodeTitle?: string;
+  thumbnail?: string;
+  released?: string;
+}
+
+export interface NextEpisodePreloadState {
+  status: 'idle' | 'resolving' | 'preloading' | 'ready' | 'none' | 'error';
+  forVideoId?: string;
+  nextEpisode?: NextEpisodeInfo;
+  stream?: RankedStream;
+  bytesPreloaded?: number;
+  playerHashUrl?: string;
+  error?: string;
+}
+
 export const EMPTY_LIBRARY_SNAPSHOT: StremioLibrarySnapshot = {
   syncedAt: 0,
   source: 'none',
@@ -191,6 +330,18 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   subtitles: {
     fixOverlapsAndPosition: true,
     assFontSizePercent: 100,
+  },
+  player: {
+    useLibmpv: true,
+    hardwareDecoding: true,
+    preloadNextEpisode: true,
+    autoPlayNextEpisode: false,
+  },
+  streamPicker: {
+    enabled: true,
+    preferredSubLang: 'ara',
+    preferCachedDebrid: true,
+    autoProbeTopStreams: true,
   },
   enabledPlugins: [],
   enabledThemes: [],
@@ -246,8 +397,29 @@ export interface EnhancedBridgeAPI {
   checkForUpdates(): Promise<UpdateStatus>;
   downloadAndInstallUpdate(): Promise<UpdateStatus>;
   quitAndInstallUpdate(): Promise<void>;
+  // Native libmpv player
+  getMpvStatus(): Promise<MpvRuntimeStatus>;
+  mpvSeek(seconds: number): Promise<void>;
+  relaunchApp(): Promise<void>;
+  // Stream Recommended Picker (#4)
+  getRecommendedStreams(request: StreamPickerRequest): Promise<StreamPickerResponse>;
+  prewarmStream(stream: StremioStreamRaw): Promise<{ ok: boolean }>;
+  // Next-Episode Preloader (#3)
+  preloadNextEpisode(request: {
+    imdbId: string;
+    season: number;
+    episode: number;
+    seriesTitle?: string;
+    currentBingeGroup?: string;
+    currentAddonId?: string;
+  }): Promise<NextEpisodePreloadState>;
+  getNextEpisodeState(): Promise<NextEpisodePreloadState>;
+  cancelNextEpisodePreload(): Promise<void>;
+  // Subscriptions
   onExtensionsChanged(listener: (list: ExtensionListResponse) => void): () => void;
   onSettingsChanged(listener: (settings: AppSettings) => void): () => void;
   onLibraryChanged(listener: (snapshot: StremioLibrarySnapshot) => void): () => void;
   onUpdateStatusChanged(listener: (status: UpdateStatus) => void): () => void;
+  onMpvPlaybackChanged(listener: (state: MpvPlaybackState) => void): () => void;
+  onNextEpisodeChanged(listener: (state: NextEpisodePreloadState) => void): () => void;
 }

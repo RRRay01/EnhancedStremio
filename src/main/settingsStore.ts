@@ -56,6 +56,12 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
       ? patch.skip.hotkey.trim()
       : base.skip.hotkey;
 
+  const preferredSubLang =
+    typeof patch.streamPicker?.preferredSubLang === 'string' &&
+    patch.streamPicker.preferredSubLang.trim().length > 0
+      ? patch.streamPicker.preferredSubLang.trim().toLowerCase()
+      : base.streamPicker.preferredSubLang;
+
   return {
     skip: {
       enabled: typeof patch.skip?.enabled === 'boolean' ? patch.skip.enabled : base.skip.enabled,
@@ -77,6 +83,39 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         patch.subtitles?.assFontSizePercent,
         base.subtitles.assFontSizePercent,
       ),
+    },
+    player: {
+      useLibmpv:
+        typeof patch.player?.useLibmpv === 'boolean'
+          ? patch.player.useLibmpv
+          : base.player.useLibmpv,
+      hardwareDecoding:
+        typeof patch.player?.hardwareDecoding === 'boolean'
+          ? patch.player.hardwareDecoding
+          : base.player.hardwareDecoding,
+      preloadNextEpisode:
+        typeof patch.player?.preloadNextEpisode === 'boolean'
+          ? patch.player.preloadNextEpisode
+          : base.player.preloadNextEpisode,
+      autoPlayNextEpisode:
+        typeof patch.player?.autoPlayNextEpisode === 'boolean'
+          ? patch.player.autoPlayNextEpisode
+          : base.player.autoPlayNextEpisode,
+    },
+    streamPicker: {
+      enabled:
+        typeof patch.streamPicker?.enabled === 'boolean'
+          ? patch.streamPicker.enabled
+          : base.streamPicker.enabled,
+      preferredSubLang,
+      preferCachedDebrid:
+        typeof patch.streamPicker?.preferCachedDebrid === 'boolean'
+          ? patch.streamPicker.preferCachedDebrid
+          : base.streamPicker.preferCachedDebrid,
+      autoProbeTopStreams:
+        typeof patch.streamPicker?.autoProbeTopStreams === 'boolean'
+          ? patch.streamPicker.autoProbeTopStreams
+          : base.streamPicker.autoProbeTopStreams,
     },
     enabledPlugins:
       patch.enabledPlugins !== undefined

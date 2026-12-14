@@ -1,11 +1,15 @@
-import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'electron';
 import type {
   AppSettings,
   EnhancedBridgeAPI,
   ExtensionKind,
   ExtensionListResponse,
+  MpvPlaybackState,
+  NextEpisodePreloadState,
   SkipLookupRequest,
+  StreamPickerRequest,
   StremioLibrarySnapshot,
+  StremioStreamRaw,
   UpdateStatus,
 } from '../shared/types';
 
@@ -37,6 +41,21 @@ const bridge: EnhancedBridgeAPI = {
   downloadAndInstallUpdate: () => ipcRenderer.invoke('se:updater:downloadAndInstall'),
   quitAndInstallUpdate: () => ipcRenderer.invoke('se:updater:quitAndInstall'),
 
+  // Native libmpv player
+  getMpvStatus: () => ipcRenderer.invoke('se:mpv:getStatus'),
+  mpvSeek: (seconds: number) => ipcRenderer.invoke('se:mpv:seek', seconds),
+  relaunchApp: () => ipcRenderer.invoke('se:app:relaunch'),
+
+  // Stream Recommended Picker (#4)
+  getRecommendedStreams: (request: StreamPickerRequest) =>
+    ipcRenderer.invoke('se:streams:recommend', request),
+  prewarmStream: (stream: StremioStreamRaw) => ipcRenderer.invoke('se:streams:prewarm', stream),
+
+  // Next-Episode Preloader (#3)
+  preloadNextEpisode: (request) => ipcRenderer.invoke('se:nextEpisode:preload', request),
+  getNextEpisodeState: () => ipcRenderer.invoke('se:nextEpisode:getState'),
+  cancelNextEpisodePreload: () => ipcRenderer.invoke('se:nextEpisode:cancel'),
+
   onExtensionsChanged: (listener: (list: ExtensionListResponse) => void) => {
     const handler = (_event: IpcRendererEvent, list: ExtensionListResponse) => listener(list);
     ipcRenderer.on('se:extensions:changed', handler);
@@ -61,6 +80,86 @@ const bridge: EnhancedBridgeAPI = {
     ipcRenderer.on('se:updater:changed', handler);
     return () => ipcRenderer.removeListener('se:updater:changed', handler);
   },
+
+  onMpvPlaybackChanged: (listener: (state: MpvPlaybackState) => void) => {
+    const handler = (_event: IpcRendererEvent, state: MpvPlaybackState) => listener(state);
+    ipcRenderer.on('se:mpv:playbackChanged', handler);
+    return () => ipcRenderer.removeListener('se:mpv:playbackChanged', handler);
+  },
+
+  onNextEpisodeChanged: (listener: (state: NextEpisodePreloadState) => void) => {
+    const handler = (_event: IpcRendererEvent, state: NextEpisodePreloadState) => listener(state);
+    ipcRenderer.on('se:nextEpisode:changed', handler);
+    return () => ipcRenderer.removeListener('se:nextEpisode:changed', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('__stremioEnhancedIPC', bridge);
+
+// Expose official Stremio 5 `chrome.webview` ShellTransport ONLY on Stremio Web pages
+// when native libmpv mode is active in the main process.
+const ALLOWED_SHELL_HOSTS = new Set(['web.stremio.com', '127.0.0.1', 'localhost']);
+const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+let shellActive = false;
+try {
+  if (ALLOWED_SHELL_HOSTS.has(currentHost)) {
+    shellActive = Boolean(ipcRenderer.sendSync('se:mpv:isShellActive'));
+  }
+} catch {
+  shellActive = false;
+}
+
+if (shellActive) {
+  contextBridge.exposeInMainWorld('__stremioShellTransport', {
+    postMessage: (rawMessage: string) => {
+      if (typeof rawMessage === 'string') {
+        ipcRenderer.send('se:mpv:shellMessage', rawMessage);
+      }
+    },
+    onMessage: (listener: (rawMessage: string) => void) => {
+      const handler = (_event: IpcRendererEvent, rawMessage: string) => listener(rawMessage);
+      ipcRenderer.on('se:mpv:shellMessage', handler);
+      return () => ipcRenderer.removeListener('se:mpv:shellMessage', handler);
+    },
+  });
+
+  // Install `globalThis.chrome.webview` synchronously in the main world before Stremio Web's
+  // main.js boots so Stremio Web detects Desktop Shell mode and routes playback to libmpv.
+  void webFrame.executeJavaScript(
+    `(function () {
+      if (!window.__stremioShellTransport) return;
+      const listeners = new Set();
+      window.__stremioShellTransport.onMessage(function (raw) {
+        const evt = { data: raw };
+        for (const fn of Array.from(listeners)) {
+          try { fn(evt); } catch {}
+        }
+      });
+      const webview = {
+        postMessage: function (msg) {
+          window.__stremioShellTransport.postMessage(typeof msg === 'string' ? msg : JSON.stringify(msg));
+        },
+        addEventListener: function (type, fn) {
+          if (type === 'message' && typeof fn === 'function') listeners.add(fn);
+        },
+        removeEventListener: function (type, fn) {
+          if (type === 'message' && typeof fn === 'function') listeners.delete(fn);
+        },
+      };
+      if (!window.chrome || typeof window.chrome !== 'object') {
+        window.chrome = {};
+      }
+      try {
+        Object.defineProperty(window.chrome, 'webview', {
+          value: webview,
+          configurable: true,
+          enumerable: true,
+          writable: false,
+        });
+      } catch {
+        window.chrome.webview = webview;
+      }
+    })();`,
+    true,
+  );
+}

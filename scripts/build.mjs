@@ -24,7 +24,7 @@ await Promise.all([
     platform: 'node',
     format: 'cjs',
     target: 'node22',
-    external: ['electron', 'electron-updater'],
+    external: ['electron', 'electron-updater', 'koffi'],
   }),
 
   // 2. Isolated Preload Script

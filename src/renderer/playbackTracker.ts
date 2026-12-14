@@ -1,9 +1,12 @@
+import { chaptersToSkipSegments, mergeChapterFallbackSegments } from '../shared/chapterParser';
 import { parseStremioAddonUrl, parseStremioPlayerHash } from '../shared/mediaParser';
 import { findActiveSegment } from '../shared/skipLogic';
 import type {
   AppSettings,
   EnhancedBridgeAPI,
   MediaContext,
+  MpvChapter,
+  MpvPlaybackState,
   PlaybackSnapshot,
   SkipSegment,
 } from '../shared/types';
@@ -22,11 +25,15 @@ export class PlaybackTracker {
 
   private isPlayerRoute = false;
   private media: MediaContext | null = null;
+  private remoteSegments: SkipSegment[] = [];
   private segments: SkipSegment[] = [];
   private activeSegment: SkipSegment | null = null;
   private lastSourcesQueried: string[] = [];
 
   private videoEl: HTMLVideoElement | null = null;
+  private mpvState: MpvPlaybackState | null = null;
+  private mpvChapters: MpvChapter[] = [];
+  private unsubMpv: (() => void) | null = null;
   private currentTime = 0;
   private duration = 0;
   private paused = true;
@@ -57,12 +64,62 @@ export class PlaybackTracker {
     this.installFetchObserver();
     this.installNavigationHooks();
     this.installVideoObserver();
+    this.unsubMpv = this.bridge.onMpvPlaybackChanged((state) => {
+      this.onMpvPlaybackUpdate(state);
+    });
     this.syncRouteAndVideo(true);
 
-    // 500ms lightweight heartbeat (native <video> timeupdate already fires ~4x/sec)
+    // 500ms lightweight heartbeat (native <video> timeupdate & libmpv poll fire ~4-8x/sec)
     this.pollTimer = window.setInterval(() => {
       this.tick();
     }, 500);
+  }
+
+  private onMpvPlaybackUpdate(state: MpvPlaybackState): void {
+    this.mpvState = state;
+    if (!state.active) {
+      if (!this.videoEl) {
+        this.paused = true;
+        this.mpvChapters = [];
+        this.emit('state');
+      }
+      return;
+    }
+
+    const prevTime = this.currentTime;
+    const prevDur = this.duration;
+    const prevPaused = this.paused;
+
+    this.currentTime = state.currentTime;
+    this.duration = state.duration;
+    this.paused = state.paused;
+
+    const chaptersChanged =
+      state.chapters.length !== this.mpvChapters.length ||
+      state.chapters.some((c, i) => c.time !== this.mpvChapters[i]?.time || c.title !== this.mpvChapters[i]?.title);
+    if (chaptersChanged) {
+      this.mpvChapters = state.chapters;
+      this.recomputeMergedSegments();
+    }
+
+    if (prevDur === 0 && state.duration > 0) {
+      void this.fetchSegmentsIfNeeded(false);
+    }
+
+    this.evaluateActiveSegment();
+
+    if (Math.abs(this.currentTime - prevTime) >= 0.05 || Math.abs(this.duration - prevDur) >= 0.5) {
+      this.emit('timeupdate');
+    }
+    if (this.paused !== prevPaused || chaptersChanged) {
+      this.emit('state');
+    }
+  }
+
+  private recomputeMergedSegments(): void {
+    const chSegs = chaptersToSkipSegments(this.mpvChapters, this.duration);
+    this.segments = mergeChapterFallbackSegments(this.remoteSegments, chSegs);
+    this.evaluateActiveSegment();
   }
 
   updateSettings(next: AppSettings): void {
@@ -72,15 +129,17 @@ export class PlaybackTracker {
   }
 
   getSnapshot(): PlaybackSnapshot {
+    const mpvActive = Boolean(this.mpvState?.active);
     return {
       isPlayerRoute: this.isPlayerRoute,
-      playing: this.isPlayerRoute && !this.paused && this.videoEl !== null,
+      playing: this.isPlayerRoute && !this.paused && (mpvActive || this.videoEl !== null),
       paused: this.paused,
       currentTime: this.currentTime,
       duration: this.duration,
       media: this.media ? { ...this.media } : null,
       segments: this.segments.map((s) => ({ ...s })),
       activeSegment: this.activeSegment ? { ...this.activeSegment } : null,
+      engine: mpvActive ? 'libmpv' : 'html5',
     };
   }
 
@@ -96,8 +155,21 @@ export class PlaybackTracker {
   }
 
   seek(targetSeconds: number): boolean {
+    if (!Number.isFinite(targetSeconds)) return false;
+
+    if (this.mpvState?.active) {
+      const max = this.duration > 0 ? this.duration - 0.25 : targetSeconds;
+      const clamped = Math.max(0, Math.min(targetSeconds, max));
+      this.currentTime = clamped;
+      void this.bridge.mpvSeek(clamped);
+      this.evaluateActiveSegment();
+      this.emit('timeupdate');
+      this.emit('state');
+      return true;
+    }
+
     const video = this.findActiveVideo();
-    if (!video || !Number.isFinite(targetSeconds)) return false;
+    if (!video) return false;
 
     const max = Number.isFinite(video.duration) && video.duration > 0 ? video.duration - 0.25 : targetSeconds;
     const clamped = Math.max(0, Math.min(targetSeconds, max));
@@ -353,7 +425,9 @@ export class PlaybackTracker {
       }
       if (this.media !== null || routeChanged) {
         this.media = null;
+        this.remoteSegments = [];
         this.segments = [];
+        this.mpvChapters = [];
         this.activeSegment = null;
         this.lastLookupKey = '';
         this.emit('media');
@@ -379,10 +453,12 @@ export class PlaybackTracker {
     const copy: MediaContext = { ...next };
     this.enrichMediaTitle(copy);
     this.media = copy;
+    this.remoteSegments = [];
     this.segments = [];
     this.activeSegment = null;
     this.lastLookupKey = '';
     this.lastSourcesQueried = [];
+    this.recomputeMergedSegments();
     this.emit('media');
     this.emit('segment');
     this.emit('state');
@@ -407,9 +483,9 @@ export class PlaybackTracker {
       // Ignore stale responses if the user already switched episodes
       if (seq !== this.lookupSeq) return;
 
-      this.segments = response.segments;
+      this.remoteSegments = response.segments;
       this.lastSourcesQueried = response.sourcesQueried;
-      this.evaluateActiveSegment();
+      this.recomputeMergedSegments();
       this.emit('state');
     } catch (err) {
       console.error('[StremioEnhanced] Skip segment lookup failed:', err);
@@ -470,6 +546,8 @@ export class PlaybackTracker {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.unsubMpv?.();
+    this.unsubMpv = null;
     this.mutationObserver?.disconnect();
     this.attachVideo(null);
   }

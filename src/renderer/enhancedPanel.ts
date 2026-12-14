@@ -1,10 +1,12 @@
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
+import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
 import type {
   AppSettings,
   EnhancedBridgeAPI,
   ExtensionKind,
   ExtensionListResponse,
   ExtensionMetadata,
+  MpvRuntimeStatus,
   PlaybackSnapshot,
   SegmentType,
   StreamingServerStatus,
@@ -38,6 +40,7 @@ export class EnhancedPanel {
   private updateStatus: UpdateStatus;
   private extensions: ExtensionListResponse | null = null;
   private serverStatus: StreamingServerStatus | null = null;
+  private mpvStatus: MpvRuntimeStatus | null = null;
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -783,8 +786,13 @@ export class EnhancedPanel {
 
   private async refreshServerStatus(): Promise<void> {
     try {
-      this.serverStatus = await this.bridge.probeStreamingServer();
-      if (this.isOpen && this.activeTab === 'now') {
+      const [srv, mpv] = await Promise.all([
+        this.bridge.probeStreamingServer(),
+        this.bridge.getMpvStatus().catch(() => null),
+      ]);
+      this.serverStatus = srv;
+      this.mpvStatus = mpv;
+      if (this.isOpen && (this.activeTab === 'now' || this.activeTab === 'skip')) {
         this.renderTab();
       }
     } catch {
@@ -1125,13 +1133,26 @@ export class EnhancedPanel {
       updatePillText = u.error ? u.error.slice(0, 48) : 'Check failed';
     }
 
+    const mpv = this.mpvStatus;
+    const mpvClass = mpv?.initialized ? 'ok' : mpv?.available ? 'muted' : 'warn';
+    const mpvLabel = mpv
+      ? mpv.initialized
+        ? `Native libmpv (${mpv.mpvVersion ? mpv.mpvVersion.replace(/^mpv\s+/i, '').split('-')[0] : 'active'}${mpv.hwdec ? ` · ${mpv.hwdec}` : ''})`
+        : mpv.available
+          ? 'Web HTML5 Player (libmpv available)'
+          : 'Web HTML5 Player (libmpv-2.dll not found)'
+      : 'Detecting player engine...';
+
     this.bodyEl.innerHTML = `
       <div class="card">
         <div class="card-title">
           <span>Local Streaming Server</span>
           <button class="btn" data-action="probe-server">Recheck</button>
         </div>
-        <span class="pill ${srvClass}">${escapeHtml(srvLabel)}</span>
+        <div style="display:flex; flex-direction:column; gap:6px; align-items:flex-start;">
+          <span class="pill ${srvClass}">${escapeHtml(srvLabel)}</span>
+          <span class="pill ${mpvClass}">${escapeHtml(mpvLabel)}</span>
+        </div>
       </div>
 
       <div class="card">
@@ -1263,6 +1284,88 @@ export class EnhancedPanel {
       </div>
 
       <div class="card">
+        <div class="card-title"><span>Player Engine &amp; Next Episode</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Native libmpv Player</div>
+            <div class="setting-hint">Streams raw MKVs directly via Stremio's libmpv-2.dll (native HEVC 10-bit, Dolby/DTS, ASS, MKV chapters, instant seek)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-use-libmpv ${this.settings.player.useLibmpv ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        ${
+          this.mpvStatus && this.mpvStatus.available && this.mpvStatus.enabled !== this.settings.player.useLibmpv
+            ? `<div class="setting-row">
+                <div class="setting-hint" style="color:#fde68a;">Restart required to switch player engine</div>
+                <button class="btn primary" data-action="relaunch-app">Relaunch Now</button>
+              </div>`
+            : ''
+        }
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Preload Next Episode</div>
+            <div class="setting-hint">Warms up the next episode's stream into your 5 GB cache during the outro / final 90s</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-preload-next ${this.settings.player.preloadNextEpisode ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Play Next Episode</div>
+            <div class="setting-hint">10-second countdown on the Up Next card during the outro</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-autoplay-next ${this.settings.player.autoPlayNextEpisode ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Recommended Stream Picker</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Show Recommended Stream Card</div>
+            <div class="setting-hint">Ranks streams by embedded subtitles, cached debrid, seeders, and quality</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-picker-enabled ${this.settings.streamPicker.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Preferred Embedded Subtitle</div>
+            <div class="setting-hint">Prioritizes streams with embedded subtitles in this language first</div>
+          </div>
+          <select data-picker-lang style="background:#1c1a2e; color:#f4f4f8; border:1px solid rgba(255,255,255,0.16); border-radius:7px; padding:5px 8px; font-size:12px;">
+            ${SUPPORTED_SUB_LANGUAGES.map(
+              (l) =>
+                `<option value="${escapeHtml(l.code)}" ${this.settings.streamPicker.preferredSubLang === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`,
+            ).join('')}
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Prefer Cached Debrid Streams</div>
+            <div class="setting-hint">Boosts instant [RD+]/[AD+]/[TB+]/⚡ streams for near-instant startup</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-picker-debrid ${this.settings.streamPicker.preferCachedDebrid ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
         <div class="card-title"><span>Subtitle Rendering Fix</span></div>
         <div class="setting-row">
           <div>
@@ -1322,6 +1425,52 @@ export class EnhancedPanel {
     this.bodyEl.querySelector<HTMLInputElement>('[data-undo-toast]')?.addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({ skip: { ...this.settings.skip, showUndoToast: checked } });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-use-libmpv]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, useLibmpv: checked },
+      });
+    });
+
+    this.bodyEl.querySelector('[data-action="relaunch-app"]')?.addEventListener('click', () => {
+      void this.bridge.relaunchApp();
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-preload-next]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, preloadNextEpisode: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-autoplay-next]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, autoPlayNextEpisode: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-enabled]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, enabled: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLSelectElement>('[data-picker-lang]')?.addEventListener('change', (e) => {
+      const value = (e.target as HTMLSelectElement).value;
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, preferredSubLang: value },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-debrid]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, preferCachedDebrid: checked },
+      });
     });
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-sub-fix]')?.addEventListener('change', (e) => {

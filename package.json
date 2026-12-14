@@ -17,7 +17,8 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "electron-updater": "^6.3.9"
+    "electron-updater": "^6.3.9",
+    "koffi": "^3.5.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
@@ -47,6 +48,10 @@
       "dist/**/*",
       "!dist/**/*.map",
       "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/koffi/**/*",
+      "node_modules/@koromix/**/*"
     ],
     "win": {
       "icon": "assets/icon.ico",
