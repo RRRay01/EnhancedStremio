@@ -86,6 +86,7 @@ export interface StreamingServerStatus {
   managedByApp?: boolean;
   serverDir?: string;
   transcodeProfile?: string | null;
+  keyframeSeekFixActive?: boolean;
   error?: string;
 }
 

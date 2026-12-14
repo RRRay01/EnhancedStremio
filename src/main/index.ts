@@ -603,7 +603,7 @@ app.whenReady().then(async () => {
   const extensionManager = new ExtensionManager(userDataDir, settingsStore);
   const skipService = new SkipSegmentService();
   const stremioDataService = new StremioDataService(userDataDir, skipService);
-  streamingServerManager = new StreamingServerManager();
+  streamingServerManager = new StreamingServerManager(userDataDir);
   updaterService = new UpdaterService(
     (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

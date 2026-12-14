@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { StreamingServerStatus } from '../shared/types';
+import { writeServerFfmpegHook } from './serverFfmpegHook';
 import { probeStreamingServer } from './streamingServerProbe';
 
 export interface ServerInstallPaths {
@@ -53,7 +54,10 @@ export class StreamingServerManager {
   private child: ChildProcess | null = null;
   private installPaths: ServerInstallPaths | null = null;
   private activeTranscodeProfile: string | null = null;
+  private keyframeSeekFixActive = false;
   private lastError: string | undefined;
+
+  constructor(private readonly userDataDir?: string) {}
 
   /**
    * Reads Stremio Server's transcode profile and ensures unstable `nvenc-win` (-tune ull)
@@ -103,11 +107,13 @@ export class StreamingServerManager {
     const initial = await probeStreamingServer();
     if (initial.online) {
       const profile = await this.syncSafeTranscodeProfile();
+      const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
       return {
         ...initial,
-        managedByApp: this.child !== null && !this.child.killed,
+        managedByApp: managed,
         serverDir: this.installPaths?.installDir,
         transcodeProfile: profile,
+        keyframeSeekFixActive: managed && this.keyframeSeekFixActive,
       };
     }
 
@@ -119,11 +125,14 @@ export class StreamingServerManager {
       return {
         ...initial,
         managedByApp: false,
+        keyframeSeekFixActive: false,
         error: this.lastError,
       };
     }
 
     // 3. Spawn background process hidden with stdout ignored (prevents OS pipe buffer blocking!)
+    //    Preload our keyframe-safe FFmpeg hook (-r) to strip `-seek2any 1` on MKV seeks without
+    //    modifying Stremio's installed server.js.
     if (!this.child || this.child.killed || this.child.exitCode !== null) {
       this.lastError = undefined;
       const env: NodeJS.ProcessEnv = {
@@ -132,13 +141,18 @@ export class StreamingServerManager {
         ...(install.ffprobePath ? { FFPROBE_BIN: install.ffprobePath } : {}),
       };
 
+      const hookPath = this.userDataDir ? writeServerFfmpegHook(this.userDataDir) : null;
+      const runtimeArgs = hookPath ? ['-r', hookPath, install.serverJsPath] : [install.serverJsPath];
+
       try {
-        const proc = spawn(install.runtimePath, [install.serverJsPath], {
+        const proc = spawn(install.runtimePath, runtimeArgs, {
           cwd: install.installDir,
           env,
           windowsHide: true,
           stdio: ['ignore', 'ignore', 'pipe'],
         });
+
+        this.keyframeSeekFixActive = Boolean(hookPath);
 
         proc.stderr?.on('data', (chunk: Buffer) => {
           const text = chunk.toString('utf8').trim();
@@ -148,6 +162,7 @@ export class StreamingServerManager {
         proc.on('exit', () => {
           if (this.child === proc) {
             this.child = null;
+            this.keyframeSeekFixActive = false;
           }
         });
 
@@ -155,11 +170,13 @@ export class StreamingServerManager {
           this.lastError = err.message;
           if (this.child === proc) {
             this.child = null;
+            this.keyframeSeekFixActive = false;
           }
         });
 
         this.child = proc;
       } catch (err) {
+        this.keyframeSeekFixActive = false;
         this.lastError = err instanceof Error ? err.message : String(err);
         return {
           online: false,
@@ -167,6 +184,7 @@ export class StreamingServerManager {
           checkedAt: Date.now(),
           managedByApp: false,
           serverDir: install.installDir,
+          keyframeSeekFixActive: false,
           error: this.lastError,
         };
       }
@@ -183,6 +201,7 @@ export class StreamingServerManager {
           managedByApp: true,
           serverDir: install.installDir,
           transcodeProfile: profile,
+          keyframeSeekFixActive: this.keyframeSeekFixActive,
         };
       }
       await new Promise((r) => setTimeout(r, 250));
@@ -194,6 +213,7 @@ export class StreamingServerManager {
       checkedAt: Date.now(),
       managedByApp: this.child !== null,
       serverDir: install.installDir,
+      keyframeSeekFixActive: this.keyframeSeekFixActive,
       error: this.lastError ?? 'Timed out waiting for local streaming server to start.',
     };
   }
@@ -203,11 +223,13 @@ export class StreamingServerManager {
     if (status.online) {
       await this.syncSafeTranscodeProfile();
     }
+    const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
     return {
       ...status,
-      managedByApp: this.child !== null && !this.child.killed && this.child.exitCode === null,
+      managedByApp: managed,
       serverDir: this.installPaths?.installDir,
       transcodeProfile: this.activeTranscodeProfile,
+      keyframeSeekFixActive: managed && this.keyframeSeekFixActive,
       error: status.online ? undefined : status.error ?? this.lastError,
     };
   }
@@ -215,6 +237,7 @@ export class StreamingServerManager {
   stop(): void {
     const proc = this.child;
     this.child = null;
+    this.keyframeSeekFixActive = false;
     if (!proc || proc.killed || proc.exitCode !== null) return;
     try {
       proc.kill();
