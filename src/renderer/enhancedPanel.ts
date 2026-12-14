@@ -1026,7 +1026,7 @@ export class EnhancedPanel {
     const srvClass = srv?.online ? 'ok' : 'warn';
     const srvDetails = [
       srv?.managedByApp ? 'Auto-Started' : null,
-      srv?.keyframeSeekFixActive ? 'Keyframe-Safe Decode' : null,
+      srv?.keyframeSeekFixActive ? 'Best Quality & Speed Boost' : null,
       srv?.transcodeProfile ? `GPU: ${srv.transcodeProfile}` : null,
     ]
       .filter(Boolean)

@@ -50,6 +50,94 @@ export function findLocalStremioServerInstall(): ServerInstallPaths | null {
   return null;
 }
 
+export interface StremioServerSettingsValues {
+  cacheSize?: number | null;
+  btMaxConnections?: number;
+  btHandshakeTimeout?: number;
+  btRequestTimeout?: number;
+  btDownloadSpeedSoftLimit?: number;
+  btDownloadSpeedHardLimit?: number;
+  btMinPeersForStable?: number;
+  transcodeHorsepower?: number;
+  transcodeMaxWidth?: number;
+  transcodeProfile?: string | null;
+}
+
+const TARGET_CACHE_SIZE_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB
+const MIN_CACHE_SIZE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB
+const TARGET_BT_SOFT_LIMIT_BPS = 32 * 1024 * 1024; // 32 MB/s
+const TARGET_BT_HARD_LIMIT_BPS = 75 * 1024 * 1024; // 75 MB/s
+const TARGET_BT_REQUEST_TIMEOUT_MS = 3000;
+const TARGET_BT_HANDSHAKE_TIMEOUT_MS = 12000;
+const TARGET_BT_MIN_PEERS = 15;
+const TARGET_BT_MAX_CONNECTIONS = 400;
+const TARGET_TRANSCODE_MAX_WIDTH = 3840; // 4K
+const TARGET_TRANSCODE_HORSEPOWER = 1;
+
+/**
+ * Computes minimal high-speed / best-quality settings updates for Stremio's local server:
+ * - Resets unstable `nvenc-win` (-tune ull) to `null`
+ * - Fixes Stremio's `cacheSize: null` JSON-Infinity bug (which wipes the disk cache to 0 bytes!)
+ *   by setting a real 5 GB cache
+ * - Raises BitTorrent soft speed limit (8 MB/s -> 32 MB/s), peers, and tightens dead-peer timeouts
+ * - Unlocks 100% CPU threads (`transcodeHorsepower: 1`) and 4K max width (`3840`)
+ */
+export function computeOptimalServerSettingsPatch(
+  current: StremioServerSettingsValues | undefined,
+): Partial<StremioServerSettingsValues> {
+  if (!current) return {};
+  const patch: Partial<StremioServerSettingsValues> = {};
+
+  if (current.transcodeProfile === 'nvenc-win') {
+    patch.transcodeProfile = null;
+  }
+
+  // `cacheSize: null` comes from Stremio serializing Infinity to JSON null; in server.js,
+  // `Math.min(null, ...)` evaluates to 0 and immediately deletes every cached torrent file!
+  if (
+    current.cacheSize === null ||
+    (typeof current.cacheSize === 'number' &&
+      current.cacheSize > 0 &&
+      current.cacheSize < MIN_CACHE_SIZE_BYTES)
+  ) {
+    patch.cacheSize = TARGET_CACHE_SIZE_BYTES;
+  }
+
+  if (typeof current.btDownloadSpeedSoftLimit !== 'number' || current.btDownloadSpeedSoftLimit < TARGET_BT_SOFT_LIMIT_BPS) {
+    patch.btDownloadSpeedSoftLimit = TARGET_BT_SOFT_LIMIT_BPS;
+  }
+
+  if (typeof current.btDownloadSpeedHardLimit !== 'number' || current.btDownloadSpeedHardLimit < TARGET_BT_HARD_LIMIT_BPS) {
+    patch.btDownloadSpeedHardLimit = TARGET_BT_HARD_LIMIT_BPS;
+  }
+
+  if (typeof current.btRequestTimeout !== 'number' || current.btRequestTimeout > TARGET_BT_REQUEST_TIMEOUT_MS) {
+    patch.btRequestTimeout = TARGET_BT_REQUEST_TIMEOUT_MS;
+  }
+
+  if (typeof current.btHandshakeTimeout !== 'number' || current.btHandshakeTimeout > TARGET_BT_HANDSHAKE_TIMEOUT_MS) {
+    patch.btHandshakeTimeout = TARGET_BT_HANDSHAKE_TIMEOUT_MS;
+  }
+
+  if (typeof current.btMinPeersForStable !== 'number' || current.btMinPeersForStable < TARGET_BT_MIN_PEERS) {
+    patch.btMinPeersForStable = TARGET_BT_MIN_PEERS;
+  }
+
+  if (typeof current.btMaxConnections !== 'number' || current.btMaxConnections < TARGET_BT_MAX_CONNECTIONS) {
+    patch.btMaxConnections = TARGET_BT_MAX_CONNECTIONS;
+  }
+
+  if (typeof current.transcodeHorsepower !== 'number' || current.transcodeHorsepower < TARGET_TRANSCODE_HORSEPOWER) {
+    patch.transcodeHorsepower = TARGET_TRANSCODE_HORSEPOWER;
+  }
+
+  if (typeof current.transcodeMaxWidth !== 'number' || current.transcodeMaxWidth < TARGET_TRANSCODE_MAX_WIDTH) {
+    patch.transcodeMaxWidth = TARGET_TRANSCODE_MAX_WIDTH;
+  }
+
+  return patch;
+}
+
 export class StreamingServerManager {
   private child: ChildProcess | null = null;
   private installPaths: ServerInstallPaths | null = null;
@@ -60,9 +148,9 @@ export class StreamingServerManager {
   constructor(private readonly userDataDir?: string) {}
 
   /**
-   * Reads Stremio Server's transcode profile and ensures unstable `nvenc-win` (-tune ull)
-   * is reset back to `null` (clean remux / artifact-free transcode) so 10-bit anime HLS
-   * segments never produce green-frame corruption.
+   * Reads Stremio Server settings and applies safe high-quality & high-speed defaults
+   * (resets unstable `nvenc-win`, fixes broken `cacheSize: null` disk caching, raises
+   * BitTorrent speed limits / tightens peer timeouts, and enables 4K max width).
    */
   private async syncSafeTranscodeProfile(baseUrl = 'http://127.0.0.1:11470'): Promise<string | null> {
     try {
@@ -73,25 +161,26 @@ export class StreamingServerManager {
       if (!res.ok) return this.activeTranscodeProfile;
 
       const data = (await res.json()) as {
-        values?: {
-          transcodeProfile?: string | null;
-        };
+        values?: StremioServerSettingsValues;
       };
-      const currentProfile = data?.values?.transcodeProfile ?? null;
+      const values = data?.values;
+      const currentProfile = values?.transcodeProfile ?? null;
+      const patch = computeOptimalServerSettingsPatch(values);
 
-      if (currentProfile === 'nvenc-win') {
+      if (Object.keys(patch).length > 0) {
         const postController = new AbortController();
-        const postTimer = setTimeout(() => postController.abort(), 2000);
+        const postTimer = setTimeout(() => postController.abort(), 2500);
         const postRes = await fetch(`${baseUrl}/settings`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ transcodeProfile: null }),
+          body: JSON.stringify(patch),
           signal: postController.signal,
         });
         clearTimeout(postTimer);
         if (postRes.ok) {
-          this.activeTranscodeProfile = null;
-          return null;
+          this.activeTranscodeProfile =
+            'transcodeProfile' in patch ? (patch.transcodeProfile ?? null) : currentProfile;
+          return this.activeTranscodeProfile;
         }
       }
 
