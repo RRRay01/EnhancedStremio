@@ -1,0 +1,664 @@
+import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { AppSettings, ExtensionKind, SkipLookupRequest } from '../shared/types';
+import { ExtensionManager } from './extensionManager';
+import { SettingsStore } from './settingsStore';
+import { SkipSegmentService } from './skipSegmentService';
+import { StremioDataService } from './stremioDataService';
+import { StreamingServerManager } from './streamingServerManager';
+import { UpdaterService } from './updaterService';
+
+const STREMIO_WEB_URL = 'https://web.stremio.com/';
+const ALLOWED_NAVIGATION_HOSTS = new Set([
+  'web.stremio.com',
+  'www.stremio.com',
+  'stremio.com',
+  'accounts.google.com',
+  'www.facebook.com',
+  'appleid.apple.com',
+  '127.0.0.1',
+  'localhost',
+]);
+
+interface WindowBoundsState {
+  width: number;
+  height: number;
+  x?: number;
+  y?: number;
+  isMaximized?: boolean;
+}
+
+function loadWindowState(userDataDir: string): WindowBoundsState {
+  const filePath = join(userDataDir, 'window-state.json');
+  try {
+    if (existsSync(filePath)) {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<WindowBoundsState>;
+      return {
+        width: typeof parsed.width === 'number' && parsed.width >= 800 ? parsed.width : 1360,
+        height: typeof parsed.height === 'number' && parsed.height >= 600 ? parsed.height : 860,
+        x: typeof parsed.x === 'number' ? parsed.x : undefined,
+        y: typeof parsed.y === 'number' ? parsed.y : undefined,
+        isMaximized: Boolean(parsed.isMaximized),
+      };
+    }
+  } catch {
+    // Ignore corrupt state
+  }
+  return { width: 1360, height: 860 };
+}
+
+function saveWindowState(userDataDir: string, win: BrowserWindow): void {
+  const filePath = join(userDataDir, 'window-state.json');
+  try {
+    const isMaximized = win.isMaximized();
+    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
+    const state: WindowBoundsState = {
+      width: bounds.width,
+      height: bounds.height,
+      x: bounds.x,
+      y: bounds.y,
+      isMaximized,
+    };
+    writeFileSync(filePath, JSON.stringify(state, null, 2), 'utf8');
+  } catch {
+    // Ignore write failure on shutdown
+  }
+}
+
+function isAllowedAppUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return ALLOWED_NAVIGATION_HOSTS.has(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function isStremioPageUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.hostname === 'web.stremio.com' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost'
+    );
+  } catch {
+    return false;
+  }
+}
+
+// Allow video autoplay & enable native HEVC hardware decode (keeps stable default D3D11 GPU decode)
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
+app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+}
+
+let mainWindow: BrowserWindow | null = null;
+const insertedThemeKeys = new Map<string, string>();
+const loadedPluginIds = new Set<string>();
+let stopWatchingExtensions: (() => void) | null = null;
+let streamingServerManager: StreamingServerManager | null = null;
+let updaterService: UpdaterService | null = null;
+let hasAttemptedInitialHydration = false;
+let cachedAssFallbackFont: { name: string; bytes: Uint8Array } | null | undefined;
+
+function loadSystemAssFallbackFont(): { name: string; bytes: Uint8Array } | null {
+  if (cachedAssFallbackFont !== undefined) return cachedAssFallbackFont;
+  const winDir = process.env.WINDIR || 'C:\\Windows';
+  const fontsDir = join(winDir, 'Fonts');
+  const candidates = ['arial.ttf', 'tahoma.ttf', 'segoeui.ttf', 'arialbd.ttf'];
+
+  for (const name of candidates) {
+    const fullPath = join(fontsDir, name);
+    try {
+      if (existsSync(fullPath)) {
+        const buf = readFileSync(fullPath);
+        cachedAssFallbackFont = {
+          name,
+          bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+        };
+        return cachedAssFallbackFont;
+      }
+    } catch {
+      // Try next font candidate
+    }
+  }
+
+  cachedAssFallbackFont = null;
+  return null;
+}
+
+interface ActiveWebSessionState {
+  authKey?: string;
+  user?: unknown;
+  addons?: unknown;
+  libraryRecent?: unknown;
+}
+
+async function readActiveWebSessionState(win: BrowserWindow): Promise<ActiveWebSessionState> {
+  if (win.isDestroyed() || !isStremioPageUrl(win.webContents.getURL())) return {};
+  try {
+    const result = (await win.webContents.executeJavaScript(
+      `(function () {
+        try {
+          const rawProfile = window.localStorage.getItem('profile');
+          const rawLib = window.localStorage.getItem('library_recent');
+          const profile = rawProfile ? JSON.parse(rawProfile) : null;
+          const lib = rawLib ? JSON.parse(rawLib) : null;
+          return {
+            authKey: profile && profile.auth && typeof profile.auth.key === 'string' ? profile.auth.key : undefined,
+            user: profile && profile.auth ? profile.auth.user : undefined,
+            addons: profile ? profile.addons : undefined,
+            libraryRecent: lib || undefined
+          };
+        } catch {
+          return {};
+        }
+      })();`,
+      true,
+    )) as ActiveWebSessionState;
+    return result ?? {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeStorageEntriesToWeb(
+  win: BrowserWindow,
+  entries: Record<string, string>,
+): Promise<number> {
+  if (win.isDestroyed() || !isStremioPageUrl(win.webContents.getURL())) return 0;
+  const serialized = JSON.stringify(entries);
+  try {
+    const written = (await win.webContents.executeJavaScript(
+      `(function (data) {
+        let count = 0;
+        for (const [key, value] of Object.entries(data)) {
+          if (typeof value === 'string') {
+            window.localStorage.setItem(key, value);
+            count++;
+          }
+        }
+        return count;
+      })(${serialized});`,
+      true,
+    )) as number;
+    return typeof written === 'number' ? written : 0;
+  } catch (err) {
+    console.error('[StremioEnhanced] Failed to write hydrated localStorage entries:', err);
+    return 0;
+  }
+}
+
+async function hydrateWebSessionIfEmpty(
+  win: BrowserWindow,
+  stremioDataService: StremioDataService,
+): Promise<boolean> {
+  if (hasAttemptedInitialHydration) return false;
+  if (win.isDestroyed() || !isStremioPageUrl(win.webContents.getURL())) return false;
+
+  hasAttemptedInitialHydration = true;
+  const existingSession = await readActiveWebSessionState(win);
+  if (existingSession.authKey) {
+    return false;
+  }
+
+  const localImport = stremioDataService.refreshLocalImport();
+  if (!localImport.found || !localImport.authKey) {
+    return false;
+  }
+
+  const count = await writeStorageEntriesToWeb(win, localImport.storageEntries);
+  if (count > 0) {
+    stremioDataService.markHydratedFromLocal();
+    win.webContents.reload();
+    return true;
+  }
+  return false;
+}
+
+async function syncAndBroadcastLibrary(
+  win: BrowserWindow | null,
+  stremioDataService: StremioDataService,
+) {
+  const webSession = win ? await readActiveWebSessionState(win) : {};
+  const snapshot = await stremioDataService.sync({
+    activeSessionAuthKey: webSession.authKey,
+    activeSessionUser: webSession.user,
+    activeSessionAddons: webSession.addons,
+    activeSessionLibraryRecent: webSession.libraryRecent,
+  });
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('se:library:changed', snapshot);
+  }
+  return snapshot;
+}
+
+async function syncInjectedPlugins(
+  win: BrowserWindow,
+  extensionManager: ExtensionManager,
+  reloadExisting = false,
+): Promise<void> {
+  if (win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (!isStremioPageUrl(wc.getURL())) return;
+
+  const enabledScripts = extensionManager.getEnabledPluginScripts();
+  const enabledIdSet = new Set(enabledScripts.map((s) => s.id));
+
+  // Unload plugins that were disabled or removed
+  for (const id of Array.from(loadedPluginIds)) {
+    if (!enabledIdSet.has(id) || reloadExisting) {
+      try {
+        await wc.executeJavaScript(
+          `window.__sePluginHost && window.__sePluginHost.unload(${JSON.stringify(id)});`,
+          true,
+        );
+      } catch {
+        // Ignore if page navigated
+      }
+      loadedPluginIds.delete(id);
+    }
+  }
+
+  // Load newly enabled (or reloaded) plugins via Main Process executeJavaScript (CSP-safe)
+  for (const script of enabledScripts) {
+    if (loadedPluginIds.has(script.id)) continue;
+    const wrapped = `
+      if (window.__sePluginHost) {
+        window.__sePluginHost.register(${JSON.stringify(script.id)}, function (stremioEnhanced, onCleanup) {
+          ${script.code}
+        });
+      }
+    `;
+    try {
+      await wc.executeJavaScript(wrapped, true);
+      loadedPluginIds.add(script.id);
+    } catch (err) {
+      console.error(`[StremioEnhanced] Failed to execute plugin ${script.id}:`, err);
+    }
+  }
+}
+
+async function syncInjectedThemes(
+  win: BrowserWindow,
+  extensionManager: ExtensionManager,
+): Promise<void> {
+  if (win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (!isStremioPageUrl(wc.getURL())) return;
+
+  // Remove previously injected CSS keys
+  for (const [, key] of insertedThemeKeys) {
+    try {
+      await wc.removeInsertedCSS(key);
+    } catch {
+      // Ignore if page navigated
+    }
+  }
+  insertedThemeKeys.clear();
+
+  const themes = extensionManager.getEnabledThemeSources();
+  for (const theme of themes) {
+    try {
+      const key = await wc.insertCSS(theme.css, { cssOrigin: 'user' });
+      insertedThemeKeys.set(theme.id, key);
+    } catch (err) {
+      console.error(`[StremioEnhanced] Failed to inject theme ${theme.id}:`, err);
+    }
+  }
+}
+
+async function injectRendererRuntime(win: BrowserWindow): Promise<void> {
+  if (win.isDestroyed()) return;
+  const wc = win.webContents;
+  if (!isStremioPageUrl(wc.getURL())) return;
+
+  const bundlePath = join(__dirname, 'renderer.iife.js');
+  if (!existsSync(bundlePath)) {
+    console.error('[StremioEnhanced] Missing dist/renderer.iife.js bundle!');
+    return;
+  }
+
+  try {
+    const bundleCode = readFileSync(bundlePath, 'utf8');
+    await wc.executeJavaScript(bundleCode, true);
+  } catch (err) {
+    console.error('[StremioEnhanced] Failed to inject renderer runtime:', err);
+  }
+}
+
+function assertMainWindowSender(event: IpcMainInvokeEvent): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    throw new Error('Window unavailable');
+  }
+  if (event.sender !== mainWindow.webContents) {
+    throw new Error('Unauthorized IPC sender');
+  }
+}
+
+function registerIpcHandlers(
+  settingsStore: SettingsStore,
+  extensionManager: ExtensionManager,
+  skipService: SkipSegmentService,
+  stremioDataService: StremioDataService,
+  serverManager: StreamingServerManager,
+  updater: UpdaterService,
+): void {
+  ipcMain.handle('se:settings:get', (event) => {
+    assertMainWindowSender(event);
+    return settingsStore.get();
+  });
+
+  ipcMain.handle('se:settings:update', (event, patch: Partial<AppSettings>) => {
+    assertMainWindowSender(event);
+    const updated = settingsStore.update(patch);
+    mainWindow?.webContents.send('se:settings:changed', updated);
+    return updated;
+  });
+
+  ipcMain.handle('se:skip:getSegments', async (event, request: SkipLookupRequest) => {
+    assertMainWindowSender(event);
+    return skipService.lookup(request);
+  });
+
+  ipcMain.handle('se:subtitles:getAssFallbackFont', (event) => {
+    assertMainWindowSender(event);
+    return loadSystemAssFallbackFont();
+  });
+
+  ipcMain.handle('se:extensions:list', (event) => {
+    assertMainWindowSender(event);
+    return extensionManager.listExtensions();
+  });
+
+  ipcMain.handle('se:extensions:readSource', (event, kind: ExtensionKind, id: string) => {
+    assertMainWindowSender(event);
+    return extensionManager.readSource(kind, id);
+  });
+
+  ipcMain.handle('se:extensions:getEnabledPluginScripts', (event) => {
+    assertMainWindowSender(event);
+    return extensionManager.getEnabledPluginScripts();
+  });
+
+  ipcMain.handle(
+    'se:extensions:toggle',
+    async (event, kind: ExtensionKind, id: string, enabled: boolean) => {
+      assertMainWindowSender(event);
+      const updatedList = extensionManager.toggleExtension(kind, id, Boolean(enabled));
+      if (mainWindow) {
+        if (kind === 'theme') {
+          await syncInjectedThemes(mainWindow, extensionManager);
+        } else {
+          await syncInjectedPlugins(mainWindow, extensionManager, false);
+        }
+      }
+      mainWindow?.webContents.send('se:extensions:changed', updatedList);
+      mainWindow?.webContents.send('se:settings:changed', settingsStore.get());
+      return updatedList;
+    },
+  );
+
+  ipcMain.handle('se:runtime:ready', async (event) => {
+    assertMainWindowSender(event);
+    if (mainWindow) {
+      loadedPluginIds.clear();
+      await syncInjectedPlugins(mainWindow, extensionManager, true);
+      void syncAndBroadcastLibrary(mainWindow, stremioDataService);
+    }
+  });
+
+  ipcMain.handle('se:library:getSnapshot', (event) => {
+    assertMainWindowSender(event);
+    return stremioDataService.getSnapshot();
+  });
+
+  ipcMain.handle('se:library:sync', async (event) => {
+    assertMainWindowSender(event);
+    return syncAndBroadcastLibrary(mainWindow, stremioDataService);
+  });
+
+  ipcMain.handle('se:library:reimportLocal', async (event) => {
+    assertMainWindowSender(event);
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { imported: false, keysImported: 0, message: 'Window unavailable.' };
+    }
+    const localImport = stremioDataService.refreshLocalImport();
+    if (!localImport.found) {
+      return {
+        imported: false,
+        keysImported: 0,
+        message: 'No local Stremio Desktop installation data was found.',
+      };
+    }
+    const keysImported = await writeStorageEntriesToWeb(mainWindow, localImport.storageEntries);
+    if (keysImported > 0) {
+      stremioDataService.markHydratedFromLocal();
+      mainWindow.webContents.reload();
+      return {
+        imported: true,
+        keysImported,
+        message: `Imported ${keysImported} Stremio data keys and reloaded.`,
+      };
+    }
+    return {
+      imported: false,
+      keysImported: 0,
+      message: 'Could not write Stremio data into current page.',
+    };
+  });
+
+  ipcMain.handle('se:extensions:openFolder', async (event, kind: ExtensionKind) => {
+    assertMainWindowSender(event);
+    const folder = kind === 'plugin' ? extensionManager.pluginsDir : extensionManager.themesDir;
+    await shell.openPath(folder);
+  });
+
+  ipcMain.handle('se:server:probe', async (event) => {
+    assertMainWindowSender(event);
+    const status = await serverManager.getStatus();
+    if (!status.online) {
+      return serverManager.ensureRunning(4000);
+    }
+    return status;
+  });
+
+  ipcMain.handle('se:pluginStorage:get', (event, pluginId: string, key: string) => {
+    assertMainWindowSender(event);
+    return extensionManager.pluginStorageGet(pluginId, key);
+  });
+
+  ipcMain.handle(
+    'se:pluginStorage:set',
+    (event, pluginId: string, key: string, value: unknown) => {
+      assertMainWindowSender(event);
+      extensionManager.pluginStorageSet(pluginId, key, value);
+    },
+  );
+
+  ipcMain.handle('se:updater:getStatus', (event) => {
+    assertMainWindowSender(event);
+    return updater.getStatus();
+  });
+
+  ipcMain.handle('se:updater:check', async (event) => {
+    assertMainWindowSender(event);
+    return updater.checkForUpdates();
+  });
+
+  ipcMain.handle('se:updater:downloadAndInstall', async (event) => {
+    assertMainWindowSender(event);
+    return updater.downloadAndInstall();
+  });
+
+  ipcMain.handle('se:updater:quitAndInstall', (event) => {
+    assertMainWindowSender(event);
+    updater.quitAndInstall();
+  });
+}
+
+async function createMainWindow(
+  userDataDir: string,
+  extensionManager: ExtensionManager,
+  stremioDataService: StremioDataService,
+): Promise<BrowserWindow> {
+  const bounds = loadWindowState(userDataDir);
+
+  const iconPath = join(__dirname, 'icon.png');
+  const win = new BrowserWindow({
+    title: 'Stremio Enhanced',
+    icon: existsSync(iconPath) ? iconPath : undefined,
+    width: bounds.width,
+    height: bounds.height,
+    x: bounds.x,
+    y: bounds.y,
+    minWidth: 900,
+    minHeight: 600,
+    backgroundColor: '#0c0b11',
+    autoHideMenuBar: true,
+    show: false,
+    webPreferences: {
+      preload: join(__dirname, 'preload.cjs'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      spellcheck: false,
+      backgroundThrottling: false,
+    },
+  });
+
+  if (bounds.isMaximized) {
+    win.maximize();
+  }
+
+  win.once('ready-to-show', () => {
+    win.show();
+  });
+
+  win.on('close', () => {
+    saveWindowState(userDataDir, win);
+  });
+
+  // Safe external link handling
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://') || url.startsWith('http://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedAppUrl(targetUrl)) {
+      event.preventDefault();
+      if (targetUrl.startsWith('https://')) {
+        void shell.openExternal(targetUrl);
+      }
+    }
+  });
+
+  // DevTools shortcut (F12 or Ctrl+Shift+I)
+  win.webContents.on('before-input-event', (event, input) => {
+    if (
+      input.type === 'keyDown' &&
+      (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i'))
+    ) {
+      event.preventDefault();
+      win.webContents.toggleDevTools();
+    }
+  });
+
+  win.webContents.on('did-finish-load', async () => {
+    insertedThemeKeys.clear();
+    loadedPluginIds.clear();
+    const reloaded = await hydrateWebSessionIfEmpty(win, stremioDataService);
+    if (reloaded) return;
+    await syncInjectedThemes(win, extensionManager);
+    await injectRendererRuntime(win);
+  });
+
+  const urlArg = process.argv.find((arg) => arg.startsWith('--url='));
+  const startUrl = urlArg ? urlArg.slice('--url='.length) : STREMIO_WEB_URL;
+  await win.loadURL(isAllowedAppUrl(startUrl) ? startUrl : STREMIO_WEB_URL);
+
+  return win;
+}
+
+app.on('second-instance', () => {
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+});
+
+app.whenReady().then(async () => {
+  const userDataDir = app.getPath('userData');
+  const settingsStore = new SettingsStore(userDataDir);
+  const extensionManager = new ExtensionManager(userDataDir, settingsStore);
+  const skipService = new SkipSegmentService();
+  const stremioDataService = new StremioDataService(userDataDir, skipService);
+  streamingServerManager = new StreamingServerManager();
+  updaterService = new UpdaterService(
+    (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:updater:changed', status);
+      }
+    },
+    () => {
+      stopWatchingExtensions?.();
+      streamingServerManager?.stop();
+    },
+  );
+
+  // Start local streaming server before web.stremio.com loads so it connects immediately
+  await streamingServerManager.ensureRunning(7000);
+
+  // Start local import & cloud sync immediately during initialization
+  stremioDataService.refreshLocalImport();
+  void stremioDataService.sync();
+
+  registerIpcHandlers(
+    settingsStore,
+    extensionManager,
+    skipService,
+    stremioDataService,
+    streamingServerManager,
+    updaterService,
+  );
+  mainWindow = await createMainWindow(userDataDir, extensionManager, stremioDataService);
+  updaterService.startBackgroundChecks();
+
+  // Hot-reload themes & plugins and refresh extension list when local files change
+  stopWatchingExtensions = extensionManager.watch(async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    await syncInjectedThemes(mainWindow, extensionManager);
+    await syncInjectedPlugins(mainWindow, extensionManager, true);
+    mainWindow.webContents.send('se:extensions:changed', extensionManager.listExtensions());
+  });
+
+  app.on('activate', async () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      mainWindow = await createMainWindow(userDataDir, extensionManager, stremioDataService);
+    }
+  });
+});
+
+app.on('before-quit', () => {
+  updaterService?.dispose();
+  streamingServerManager?.stop();
+});
+
+app.on('window-all-closed', () => {
+  updaterService?.dispose();
+  stopWatchingExtensions?.();
+  streamingServerManager?.stop();
+  if (process.platform !== 'darwin') {
+    app.quit();
+  }
+});

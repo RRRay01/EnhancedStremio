@@ -1,0 +1,463 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export const STREMIO_SYNC_STORAGE_KEYS = [
+  'profile',
+  'library_recent',
+  'streams',
+  'content_settings',
+  'search_history',
+  'notifications',
+  'streaming_server_urls',
+  'stream_presets',
+  'schema_version',
+  'dismissed_events',
+] as const;
+
+export interface LocalStremioProfileRaw {
+  auth?: {
+    key?: string;
+    user?: Record<string, unknown>;
+  } | null;
+  addons?: unknown[];
+  settings?: Record<string, unknown>;
+}
+
+export interface LocalStremioImportResult {
+  found: boolean;
+  sourcePath?: string;
+  storageEntries: Record<string, string>;
+  authKey?: string;
+  profile?: LocalStremioProfileRaw;
+  libraryRecent?: unknown;
+}
+
+const STREMIO_ORIGINS = new Set([
+  'https://web.stremio.com',
+  'https://app.strem.io',
+  'http://127.0.0.1:11470',
+]);
+
+/**
+ * Pure TypeScript Snappy block uncompressor (used by Chromium LevelDB SSTables).
+ */
+export function snappyUncompress(src: Buffer): Buffer {
+  let pos = 0;
+  let shift = 0;
+  let uncompressedLen = 0;
+
+  while (pos < src.length) {
+    const b = src[pos++];
+    uncompressedLen += (b & 0x7f) * Math.pow(2, shift);
+    if ((b & 0x80) === 0) break;
+    shift += 7;
+  }
+
+  if (!Number.isSafeInteger(uncompressedLen) || uncompressedLen < 0 || uncompressedLen > 64 * 1024 * 1024) {
+    throw new Error(`Invalid Snappy uncompressed length: ${uncompressedLen}`);
+  }
+
+  const out = Buffer.allocUnsafe(uncompressedLen);
+  let outPos = 0;
+
+  while (pos < src.length) {
+    const tag = src[pos++];
+    const tagType = tag & 0x03;
+
+    if (tagType === 0) {
+      let len = (tag >>> 2) + 1;
+      if (len > 60) {
+        const extra = len - 60;
+        len = 0;
+        for (let i = 0; i < extra; i++) {
+          len |= (src[pos++] ?? 0) << (i * 8);
+        }
+        len += 1;
+      }
+      src.copy(out, outPos, pos, pos + len);
+      pos += len;
+      outPos += len;
+    } else {
+      let len: number;
+      let offset: number;
+      if (tagType === 1) {
+        len = ((tag >>> 2) & 0x07) + 4;
+        offset = ((tag & 0xe0) << 3) | (src[pos++] ?? 0);
+      } else if (tagType === 2) {
+        len = (tag >>> 2) + 1;
+        offset = (src[pos] ?? 0) | ((src[pos + 1] ?? 0) << 8);
+        pos += 2;
+      } else {
+        len = (tag >>> 2) + 1;
+        offset =
+          ((src[pos] ?? 0) |
+            ((src[pos + 1] ?? 0) << 8) |
+            ((src[pos + 2] ?? 0) << 16) |
+            ((src[pos + 3] ?? 0) << 24)) >>>
+          0;
+        pos += 4;
+      }
+      if (offset <= 0 || offset > outPos) {
+        throw new Error(`Invalid Snappy back-reference offset ${offset} at ${outPos}`);
+      }
+      for (let i = 0; i < len; i++) {
+        out[outPos] = out[outPos - offset];
+        outPos++;
+      }
+    }
+  }
+
+  return out.subarray(0, outPos);
+}
+
+function readVarint(buf: Buffer, offset: number): { value: number; next: number } {
+  let result = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length) {
+    const b = buf[pos++];
+    result += (b & 0x7f) * Math.pow(2, shift);
+    if ((b & 0x80) === 0) return { value: result, next: pos };
+    shift += 7;
+  }
+  return { value: 0, next: pos };
+}
+
+function readSstableBlock(fileBuf: Buffer, offset: number, size: number): Buffer {
+  const compressionType = fileBuf[offset + size];
+  const raw = fileBuf.subarray(offset, offset + size);
+  if (compressionType === 0) return raw;
+  if (compressionType === 1) return snappyUncompress(raw);
+  throw new Error(`Unsupported LevelDB compression type: ${compressionType}`);
+}
+
+function iterBlockEntries(block: Buffer): Array<{ key: Buffer; value: Buffer }> {
+  if (block.length < 4) return [];
+  const numRestarts = block.readUInt32LE(block.length - 4);
+  const limit = block.length - 4 - numRestarts * 4;
+  if (limit < 0) return [];
+
+  let pos = 0;
+  let prevKey = Buffer.alloc(0);
+  const entries: Array<{ key: Buffer; value: Buffer }> = [];
+
+  while (pos < limit) {
+    const shared = readVarint(block, pos);
+    pos = shared.next;
+    const nonShared = readVarint(block, pos);
+    pos = nonShared.next;
+    const valLen = readVarint(block, pos);
+    pos = valLen.next;
+
+    if (pos + nonShared.value + valLen.value > limit) break;
+
+    const keyDelta = block.subarray(pos, pos + nonShared.value);
+    pos += nonShared.value;
+    const value = block.subarray(pos, pos + valLen.value);
+    pos += valLen.value;
+
+    const fullKey = Buffer.concat([prevKey.subarray(0, shared.value), keyDelta]);
+    prevKey = fullKey;
+    entries.push({ key: fullKey, value });
+  }
+
+  return entries;
+}
+
+export function decodeChromiumString(buf: Buffer): string {
+  if (buf.length === 0) return '';
+  const encoding = buf[0];
+  const payload = buf.subarray(1);
+  return encoding === 0 ? payload.toString('utf16le') : payload.toString('utf8');
+}
+
+interface ParsedLocalStorageRecord {
+  origin: string;
+  keyName: string;
+  seq: number;
+  deleted: boolean;
+  value: Buffer;
+}
+
+function parseChromiumLocalStorageKey(
+  userKey: Buffer,
+): { origin: string; keyName: string } | null {
+  if (userKey.length < 4 || userKey[0] !== 0x5f) return null; // '_' prefix
+  const nul = userKey.indexOf(0, 1);
+  if (nul <= 1 || nul + 1 >= userKey.length) return null;
+  const origin = userKey.subarray(1, nul).toString('utf8');
+  const keyName = decodeChromiumString(userKey.subarray(nul + 1));
+  if (!keyName) return null;
+  return { origin, keyName };
+}
+
+function readLdbRecords(filePath: string): ParsedLocalStorageRecord[] {
+  const buf = readFileSync(filePath);
+  if (buf.length < 48) return [];
+
+  const footer = buf.subarray(buf.length - 48);
+  const metaOff = readVarint(footer, 0);
+  const metaSize = readVarint(footer, metaOff.next);
+  const idxOff = readVarint(footer, metaSize.next);
+  const idxSize = readVarint(footer, idxOff.next);
+
+  const indexBlock = readSstableBlock(buf, idxOff.value, idxSize.value);
+  const indexEntries = iterBlockEntries(indexBlock);
+  const records: ParsedLocalStorageRecord[] = [];
+
+  for (const idxEntry of indexEntries) {
+    const dataOff = readVarint(idxEntry.value, 0);
+    const dataSize = readVarint(idxEntry.value, dataOff.next);
+    const dataBlock = readSstableBlock(buf, dataOff.value, dataSize.value);
+
+    for (const entry of iterBlockEntries(dataBlock)) {
+      if (entry.key.length < 8) continue;
+      const userKey = entry.key.subarray(0, entry.key.length - 8);
+      const valType = entry.key[entry.key.length - 8];
+      const seq =
+        entry.key.readUInt32LE(entry.key.length - 7) +
+        entry.key.readUInt16LE(entry.key.length - 3) * 0x100000000;
+
+      const parsedKey = parseChromiumLocalStorageKey(userKey);
+      if (!parsedKey) continue;
+
+      records.push({
+        origin: parsedKey.origin,
+        keyName: parsedKey.keyName,
+        seq,
+        deleted: valType === 0,
+        value: entry.value,
+      });
+    }
+  }
+
+  return records;
+}
+
+/**
+ * Parses LevelDB Write-Ahead Log (.log) files for recent unflushed writes.
+ */
+function readWalRecords(filePath: string): ParsedLocalStorageRecord[] {
+  const buf = readFileSync(filePath);
+  const BLOCK_SIZE = 32768;
+  const HEADER_SIZE = 7;
+  const logicalBatches: Buffer[] = [];
+  let fragments: Buffer[] = [];
+
+  for (let blockStart = 0; blockStart < buf.length; blockStart += BLOCK_SIZE) {
+    const blockEnd = Math.min(blockStart + BLOCK_SIZE, buf.length);
+    let pos = blockStart;
+
+    while (pos + HEADER_SIZE <= blockEnd) {
+      const length = buf.readUInt16LE(pos + 4);
+      const recordType = buf[pos + 6];
+      pos += HEADER_SIZE;
+
+      if (recordType === 0 || pos + length > blockEnd) break;
+      const chunk = buf.subarray(pos, pos + length);
+      pos += length;
+
+      if (recordType === 1) {
+        // FULL
+        logicalBatches.push(chunk);
+        fragments = [];
+      } else if (recordType === 2) {
+        // FIRST
+        fragments = [chunk];
+      } else if (recordType === 3) {
+        // MIDDLE
+        if (fragments.length > 0) fragments.push(chunk);
+      } else if (recordType === 4) {
+        // LAST
+        if (fragments.length > 0) {
+          fragments.push(chunk);
+          logicalBatches.push(Buffer.concat(fragments));
+          fragments = [];
+        }
+      }
+    }
+  }
+
+  const records: ParsedLocalStorageRecord[] = [];
+
+  for (const batch of logicalBatches) {
+    if (batch.length < 12) continue;
+    const baseSeq = Number(batch.readBigUInt64LE(0));
+    const count = batch.readUInt32LE(8);
+    let pos = 12;
+
+    for (let i = 0; i < count && pos < batch.length; i++) {
+      const opType = batch[pos++];
+      const keyLen = readVarint(batch, pos);
+      pos = keyLen.next;
+      if (pos + keyLen.value > batch.length) break;
+      const userKey = batch.subarray(pos, pos + keyLen.value);
+      pos += keyLen.value;
+
+      let value: Buffer = Buffer.alloc(0);
+      if (opType === 1) {
+        const valLen = readVarint(batch, pos);
+        pos = valLen.next;
+        if (pos + valLen.value > batch.length) break;
+        value = batch.subarray(pos, pos + valLen.value);
+        pos += valLen.value;
+      }
+
+      const parsedKey = parseChromiumLocalStorageKey(userKey);
+      if (!parsedKey) continue;
+
+      records.push({
+        origin: parsedKey.origin,
+        keyName: parsedKey.keyName,
+        seq: baseSeq + i,
+        deleted: opType === 0,
+        value,
+      });
+    }
+  }
+
+  return records;
+}
+
+export function getDefaultStremioStorageDirs(): string[] {
+  const localAppData = process.env.LOCALAPPDATA ?? '';
+  const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+  const candidates: string[] = [];
+
+  if (localAppData) {
+    // Stremio 5 (WebView2, per-user install)
+    candidates.push(
+      join(
+        localAppData,
+        'Programs',
+        'Stremio',
+        'stremio-shell-ng.exe.WebView2',
+        'EBWebView',
+        'Default',
+        'Local Storage',
+        'leveldb',
+      ),
+    );
+    // Stremio 4 (QtWebEngine)
+    candidates.push(
+      join(
+        localAppData,
+        'Smart Code ltd',
+        'Stremio',
+        'cache',
+        'QtWebEngine',
+        'Default',
+        'Local Storage',
+        'leveldb',
+      ),
+    );
+  }
+
+  // Stremio 5 (WebView2, system-wide install)
+  candidates.push(
+    join(
+      programFiles,
+      'Stremio',
+      'stremio-shell-ng.exe.WebView2',
+      'EBWebView',
+      'Default',
+      'Local Storage',
+      'leveldb',
+    ),
+  );
+
+  return candidates;
+}
+
+export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResult {
+  if (!existsSync(dir)) {
+    return { found: false, storageEntries: {} };
+  }
+
+  const latestByKey = new Map<string, ParsedLocalStorageRecord>();
+  const files = readdirSync(dir);
+
+  for (const filename of files) {
+    const fullPath = join(dir, filename);
+    let recs: ParsedLocalStorageRecord[] = [];
+    try {
+      if (filename.endsWith('.ldb') || filename.endsWith('.sst')) {
+        recs = readLdbRecords(fullPath);
+      } else if (filename.endsWith('.log')) {
+        recs = readWalRecords(fullPath);
+      } else {
+        continue;
+      }
+    } catch {
+      // Skip locked or partially flushed files gracefully
+      continue;
+    }
+
+    for (const rec of recs) {
+      if (!STREMIO_ORIGINS.has(rec.origin)) continue;
+      const existing = latestByKey.get(rec.keyName);
+      if (!existing || rec.seq > existing.seq) {
+        latestByKey.set(rec.keyName, rec);
+      }
+    }
+  }
+
+  const wantedKeys = new Set<string>(STREMIO_SYNC_STORAGE_KEYS);
+  const storageEntries: Record<string, string> = {};
+
+  for (const [keyName, rec] of latestByKey) {
+    if (rec.deleted) continue;
+    if (!wantedKeys.has(keyName)) continue;
+    storageEntries[keyName] = decodeChromiumString(rec.value);
+  }
+
+  if (Object.keys(storageEntries).length === 0) {
+    return { found: false, storageEntries: {} };
+  }
+
+  let profile: LocalStremioProfileRaw | undefined;
+  let authKey: string | undefined;
+  let libraryRecent: unknown;
+
+  if (storageEntries.profile) {
+    try {
+      const parsed = JSON.parse(storageEntries.profile) as LocalStremioProfileRaw;
+      profile = parsed;
+      if (typeof parsed?.auth?.key === 'string' && parsed.auth.key.trim().length > 0) {
+        authKey = parsed.auth.key.trim();
+      }
+    } catch {
+      // Ignore malformed profile JSON
+    }
+  }
+
+  if (storageEntries.library_recent) {
+    try {
+      libraryRecent = JSON.parse(storageEntries.library_recent);
+    } catch {
+      // Ignore malformed library_recent JSON
+    }
+  }
+
+  return {
+    found: true,
+    sourcePath: dir,
+    storageEntries,
+    authKey,
+    profile,
+    libraryRecent,
+  };
+}
+
+export function importLocalStremioData(
+  customDirs?: string[],
+): LocalStremioImportResult {
+  const dirs = customDirs ?? getDefaultStremioStorageDirs();
+  for (const dir of dirs) {
+    const result = readStremioLevelDbDirectory(dir);
+    if (result.found) {
+      return result;
+    }
+  }
+  return { found: false, storageEntries: {} };
+}

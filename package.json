@@ -1,0 +1,69 @@
+{
+  "name": "stremio-enhanced-custom",
+  "version": "1.0.0",
+  "description": "Custom, security-first Stremio Enhanced desktop wrapper built with CastLabs Electron, IntroDB + AniSkip skip overlays, <1s playback tracking, and local opt-in plugins & CSS themes.",
+  "main": "dist/main.cjs",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "icon": "node scripts/make-icon.mjs",
+    "dev": "node scripts/build.mjs && electron .",
+    "start": "electron .",
+    "dist": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --publish never",
+    "publish": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --publish always",
+    "dist:dir": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --dir",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "electron-updater": "^6.3.9"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "git+https://github.com/castlabs/electron-releases.git#v36.3.1+wvcus",
+    "electron-builder": "^26.0.12",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  },
+  "build": {
+    "appId": "com.custom.stremio-enhanced",
+    "productName": "Stremio Enhanced",
+    "directories": {
+      "output": "release"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "electronVersion": "36.3.1",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "RRRay01",
+        "repo": "EnhancedStremio",
+        "releaseType": "release"
+      }
+    ],
+    "files": [
+      "dist/**/*",
+      "!dist/**/*.map",
+      "package.json"
+    ],
+    "win": {
+      "icon": "assets/icon.ico",
+      "verifyUpdateCodeSignature": false,
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "artifactName": "Stremio-Enhanced-Setup-${version}.exe"
+    }
+  }
+}

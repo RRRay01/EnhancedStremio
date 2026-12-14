@@ -1,0 +1,551 @@
+import {
+  computeCueLayout,
+  parseAssPositionTag,
+  scaleAssFontSizes,
+  type CueAlign,
+  type OriginalCueMetadata,
+} from '../shared/subtitleLogic';
+import type {
+  AppSettings,
+  AssFallbackFontResponse,
+  EnhancedBridgeAPI,
+} from '../shared/types';
+
+/**
+ * 1. Fixes Stremio Web's `HTMLVideo` bug where `function D()` blindly runs
+ *    `cue.snapToLines = false; cue.line = 100 - offset` on every VTTCue.
+ * 2. Replaces SubtitlesOctopus (WASM libass) Latin-only `font/woff2` fallbackFont
+ *    with a full multi-script Windows system font (Arial TTF: Arabic, Hebrew,
+ *    Cyrillic, Greek, and Latin) so ASS/SSA styled subtitles render cleanly.
+ * 3. Intercepts SubtitlesOctopus's Web Worker (`init` / `set-track`) to support
+ *    live ASS font resizing and activates Stremio's disabled `Size` `- / +`
+ *    stepper inside the Subtitles Settings popup while ASS styling is active.
+ */
+export class SubtitleFixer {
+  private readonly bridge?: EnhancedBridgeAPI;
+  private settings: AppSettings;
+  private enabled: boolean;
+  private assFontSizePercent: number;
+  private installed = false;
+  private lastOffsetPercent = 5;
+  private assFallbackFont: AssFallbackFontResponse | null;
+  private readonly originalMeta = new WeakMap<VTTCue, OriginalCueMetadata>();
+
+  private origLineDesc: PropertyDescriptor | undefined;
+  private origSnapDesc: PropertyDescriptor | undefined;
+  private origPosDesc: PropertyDescriptor | undefined;
+  private origAlignDesc: PropertyDescriptor | undefined;
+  private styleEl: HTMLStyleElement | null = null;
+
+  // Active SubtitlesOctopus worker state for live ASS font resizing
+  private origWorkerPostMessage: typeof Worker.prototype.postMessage | null = null;
+  private activeAssWorker: Worker | null = null;
+  private lastRawAssContent: string | null = null;
+  private lastAssTimeSec = 0;
+
+  constructor(
+    initialSettings: AppSettings,
+    assFallbackFont: AssFallbackFontResponse | null = null,
+    bridge?: EnhancedBridgeAPI,
+  ) {
+    this.settings = initialSettings;
+    this.enabled = initialSettings.subtitles.fixOverlapsAndPosition;
+    this.assFontSizePercent = initialSettings.subtitles.assFontSizePercent;
+    this.assFallbackFont = assFallbackFont;
+    this.bridge = bridge;
+  }
+
+  install(): void {
+    if (this.installed) return;
+    if (typeof window === 'undefined') return;
+    this.installed = true;
+
+    this.installAssFontFallbackHook();
+    this.installAssWorkerSizeHook();
+    this.installNativeSizeMenuPatcher();
+
+    if (typeof window.VTTCue === 'undefined') return;
+
+    const proto = window.VTTCue.prototype;
+    this.origLineDesc = Object.getOwnPropertyDescriptor(proto, 'line');
+    this.origSnapDesc = Object.getOwnPropertyDescriptor(proto, 'snapToLines');
+    this.origPosDesc = Object.getOwnPropertyDescriptor(proto, 'position');
+    this.origAlignDesc = Object.getOwnPropertyDescriptor(proto, 'align');
+
+    if (!this.origLineDesc?.set || !this.origLineDesc.get || !this.origSnapDesc?.set || !this.origSnapDesc.get) {
+      return;
+    }
+
+    const fixer = this;
+
+    // 1. Capture pristine WebVTT cue attributes right as HLS.js adds cues to a TextTrack
+    if (typeof window.TextTrack !== 'undefined') {
+      const origAddCue = window.TextTrack.prototype.addCue;
+      window.TextTrack.prototype.addCue = function (cue: TextTrackCue) {
+        if (cue instanceof window.VTTCue) {
+          fixer.captureOriginalMetadata(cue);
+          if (fixer.enabled) {
+            fixer.applyCleanLayout(cue, fixer.lastOffsetPercent);
+          }
+        }
+        return origAddCue.call(this, cue);
+      };
+    }
+
+    // 2. Intercept Stremio's `cue.snapToLines = false` on already-attached track cues
+    const origSnapGet = this.origSnapDesc.get;
+    const origSnapSet = this.origSnapDesc.set;
+    Object.defineProperty(proto, 'snapToLines', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return origSnapGet.call(this);
+      },
+      set(val: boolean) {
+        // Allow parsers (HLS.js / VTT parser) to set initial properties before attaching to a track
+        if (!fixer.enabled || !this.track) {
+          origSnapSet.call(this, val);
+          return;
+        }
+        fixer.captureOriginalMetadata(this);
+        if (val === false) {
+          // Stremio's D() always sets snapToLines=false immediately before cue.line = 100 - offset.
+          // Keep snapToLines=true via applyCleanLayout so Chromium runs overlap avoidance.
+          fixer.applyCleanLayout(this, fixer.lastOffsetPercent);
+          return;
+        }
+        origSnapSet.call(this, val);
+      },
+    });
+
+    // 3. Intercept Stremio's `cue.line = 100 - offset` on already-attached track cues
+    const origLineGet = this.origLineDesc.get;
+    const origLineSet = this.origLineDesc.set;
+    Object.defineProperty(proto, 'line', {
+      configurable: true,
+      enumerable: true,
+      get() {
+        return origLineGet.call(this);
+      },
+      set(val: LineAndPositionSetting) {
+        if (!fixer.enabled || !this.track) {
+          origLineSet.call(this, val);
+          return;
+        }
+        fixer.captureOriginalMetadata(this);
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100) {
+          // Stremio's D() sets `line = 100 - subtitlesOffset`
+          fixer.lastOffsetPercent = Math.max(0, Math.min(100, 100 - val));
+          fixer.applyCleanLayout(this, fixer.lastOffsetPercent);
+          return;
+        }
+        origLineSet.call(this, val);
+      },
+    });
+
+    this.syncCueBidiStyle();
+    this.reapplyAllVideos();
+  }
+
+  /**
+   * Intercepts Stremio Web's `URL.createObjectURL(new Blob([defaultFont], { type: "font/woff2" }))`
+   * used to seed SubtitlesOctopus (libass WASM), substituting Windows' full-Unicode Arial TTF
+   * so Arabic/Hebrew/Cyrillic/Greek ASS glyphs render instead of tofu boxes.
+   */
+  private installAssFontFallbackHook(): void {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
+    const origCreateObjectURL = URL.createObjectURL.bind(URL);
+    const fixer = this;
+
+    URL.createObjectURL = function (obj: Blob | MediaSource): string {
+      if (
+        fixer.enabled &&
+        fixer.assFallbackFont &&
+        fixer.assFallbackFont.bytes.byteLength > 0 &&
+        obj instanceof Blob &&
+        obj.type === 'font/woff2'
+      ) {
+        const bytesCopy = new Uint8Array(fixer.assFallbackFont.bytes);
+        const replacement = new Blob([bytesCopy], { type: 'font/ttf' });
+        return origCreateObjectURL(replacement);
+      }
+      return origCreateObjectURL(obj);
+    };
+  }
+
+  /**
+   * Intercepts SubtitlesOctopus's Web Worker messages (`init`, `set-track`, `video`, `destroy`)
+   * so ASS font sizes are scaled cleanly and can be resized instantaneously on screen.
+   */
+  private installAssWorkerSizeHook(): void {
+    if (typeof window.Worker === 'undefined' || typeof window.Worker.prototype.postMessage !== 'function') {
+      return;
+    }
+
+    const origPost = window.Worker.prototype.postMessage;
+    this.origWorkerPostMessage = origPost;
+    const fixer = this;
+
+    window.Worker.prototype.postMessage = function (
+      this: Worker,
+      message: unknown,
+      ...rest: unknown[]
+    ): void {
+      const forward = (payload: unknown) => {
+        (origPost as (this: Worker, msg: unknown, ...extra: unknown[]) => void).call(
+          this,
+          payload,
+          ...rest,
+        );
+      };
+
+      if (message && typeof message === 'object') {
+        const msg = message as Record<string, unknown>;
+        const target = msg.target;
+
+        if ((target === 'worker-init' || target === 'init') && typeof msg.subContent === 'string') {
+          fixer.activeAssWorker = this;
+          fixer.lastRawAssContent = msg.subContent;
+          window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
+          if (fixer.assFontSizePercent !== 100) {
+            forward({
+              ...msg,
+              subContent: scaleAssFontSizes(msg.subContent, fixer.assFontSizePercent),
+            });
+            return;
+          }
+        } else if (target === 'set-track' && typeof msg.content === 'string') {
+          fixer.activeAssWorker = this;
+          fixer.lastRawAssContent = msg.content;
+          window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
+          if (fixer.assFontSizePercent !== 100) {
+            forward({
+              ...msg,
+              content: scaleAssFontSizes(msg.content, fixer.assFontSizePercent),
+            });
+            return;
+          }
+        } else if (target === 'video' && typeof msg.currentTime === 'number') {
+          if (fixer.activeAssWorker === null || this === fixer.activeAssWorker) {
+            fixer.lastAssTimeSec = msg.currentTime;
+          }
+        } else if ((target === 'destroy' || target === 'free-track') && this === fixer.activeAssWorker) {
+          fixer.activeAssWorker = null;
+          fixer.lastRawAssContent = null;
+          fixer.syncNativeSizeMenuOverlay();
+        }
+      }
+
+      forward(message);
+    };
+  }
+
+  private pushAssSizeToActiveWorker(): void {
+    if (!this.activeAssWorker || !this.lastRawAssContent || !this.origWorkerPostMessage) return;
+    try {
+      const scaled = scaleAssFontSizes(this.lastRawAssContent, this.assFontSizePercent);
+      this.origWorkerPostMessage.call(this.activeAssWorker, {
+        target: 'set-track',
+        content: scaled,
+      });
+      this.origWorkerPostMessage.call(this.activeAssWorker, {
+        target: 'video',
+        currentTime: this.lastAssTimeSec,
+      });
+    } catch {
+      // Worker may have been terminated
+      this.activeAssWorker = null;
+    }
+  }
+
+  private async setAssFontSizePercent(nextPercent: number): Promise<void> {
+    const clamped = Math.max(50, Math.min(250, Math.round(nextPercent)));
+    if (clamped === this.assFontSizePercent) return;
+    this.assFontSizePercent = clamped;
+    this.pushAssSizeToActiveWorker();
+    this.syncNativeSizeMenuOverlay();
+
+    if (this.bridge) {
+      try {
+        this.settings = await this.bridge.updateSettings({
+          subtitles: {
+            ...this.settings.subtitles,
+            assFontSizePercent: clamped,
+          },
+        });
+      } catch {
+        // Ignore transient IPC failure
+      }
+    }
+  }
+
+  /**
+   * When the user opens Stremio's native Subtitles Settings menu while an ASS track is active,
+   * replaces the disabled `Size` (`-  --  +`) stepper with an interactive `- 100% +` control
+   * that live-resizes the active ASS subtitles immediately.
+   */
+  private installNativeSizeMenuPatcher(): void {
+    const scheduleSync = () => {
+      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 30);
+      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 150);
+      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 350);
+    };
+    window.addEventListener('mousedown', scheduleSync, true);
+    window.addEventListener('click', scheduleSync, true);
+    window.addEventListener('keyup', scheduleSync, true);
+  }
+
+  private syncNativeSizeMenuOverlay(): void {
+    const settingsContainer = document.querySelector<HTMLElement>(
+      '[class*="subtitles-settings-container"]',
+    );
+    if (!settingsContainer) return;
+
+    const existingOverlay = settingsContainer.querySelector<HTMLElement>('.se-ass-size-stepper');
+    if (!this.activeAssWorker) {
+      if (existingOverlay) {
+        const prevHidden = settingsContainer.querySelector<HTMLElement>('[data-se-hidden-size]');
+        if (prevHidden) {
+          prevHidden.style.display = '';
+          prevHidden.removeAttribute('data-se-hidden-size');
+        }
+        existingOverlay.remove();
+      }
+      return;
+    }
+
+    if (existingOverlay) {
+      const valEl = existingOverlay.querySelector<HTMLElement>('.se-ass-size-val');
+      if (valEl) valEl.textContent = `${this.assFontSizePercent}%`;
+      return;
+    }
+
+    // Locate the disabled Size stepper inside Stremio's Subtitles Settings panel
+    const steppers = Array.from(settingsContainer.querySelectorAll<HTMLElement>('[class*="stepper"]'));
+    const sizeStepper =
+      steppers.find((el) => /\bsize\b/i.test(el.textContent || '')) ??
+      (steppers.length >= 2 ? steppers[1] : null);
+    if (!sizeStepper) return;
+
+    // Only patch if Stremio's own Size stepper is currently disabled (`--`, `—`, or disabled class/attr)
+    const text = sizeStepper.textContent || '';
+    const isDisabled =
+      text.includes('--') ||
+      text.includes('—') ||
+      text.includes('–') ||
+      sizeStepper.className.includes('disabled') ||
+      Boolean(sizeStepper.querySelector('[disabled], [class*="disabled"]'));
+    if (!isDisabled) return;
+
+    sizeStepper.setAttribute('data-se-hidden-size', '1');
+    sizeStepper.style.display = 'none';
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'se-ass-size-stepper';
+    Object.assign(wrapper.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '8px',
+      marginTop: '6px',
+      marginBottom: '10px',
+      width: '100%',
+    });
+
+    const label = document.createElement('div');
+    label.textContent = 'Size (ASS)';
+    Object.assign(label.style, {
+      fontSize: '13px',
+      fontWeight: '500',
+      color: 'rgba(255, 255, 255, 0.85)',
+    });
+
+    const bar = document.createElement('div');
+    Object.assign(bar.style, {
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      height: '44px',
+      borderRadius: '999px',
+      background: 'rgba(255, 255, 255, 0.08)',
+      border: '1px solid rgba(167, 139, 250, 0.45)',
+      padding: '0 6px',
+      userSelect: 'none',
+    });
+
+    const makeBtn = (symbol: string, title: string, delta: number): HTMLButtonElement => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = symbol;
+      btn.title = title;
+      Object.assign(btn.style, {
+        width: '34px',
+        height: '34px',
+        borderRadius: '50%',
+        border: 'none',
+        background: 'rgba(255, 255, 255, 0.1)',
+        color: '#ffffff',
+        fontSize: '18px',
+        fontWeight: '600',
+        lineHeight: '1',
+        cursor: 'pointer',
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+      });
+      btn.addEventListener('mouseenter', () => {
+        btn.style.background = 'rgba(123, 91, 245, 0.85)';
+      });
+      btn.addEventListener('mouseleave', () => {
+        btn.style.background = 'rgba(255, 255, 255, 0.1)';
+      });
+      btn.addEventListener('mousedown', (e) => e.stopPropagation());
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.setAssFontSizePercent(this.assFontSizePercent + delta);
+      });
+      return btn;
+    };
+
+    const valSpan = document.createElement('button');
+    valSpan.type = 'button';
+    valSpan.className = 'se-ass-size-val';
+    valSpan.title = 'Click to reset to 100%';
+    valSpan.textContent = `${this.assFontSizePercent}%`;
+    Object.assign(valSpan.style, {
+      border: 'none',
+      background: 'transparent',
+      color: '#ffffff',
+      fontSize: '14px',
+      fontWeight: '600',
+      cursor: 'pointer',
+      padding: '4px 10px',
+    });
+    valSpan.addEventListener('mousedown', (e) => e.stopPropagation());
+    valSpan.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void this.setAssFontSizePercent(100);
+    });
+
+    bar.appendChild(makeBtn('−', 'Decrease ASS subtitle size', -10));
+    bar.appendChild(valSpan);
+    bar.appendChild(makeBtn('+', 'Increase ASS subtitle size', 10));
+
+    wrapper.appendChild(label);
+    wrapper.appendChild(bar);
+    sizeStepper.parentElement?.insertBefore(wrapper, sizeStepper.nextSibling);
+  }
+
+  updateSettings(next: AppSettings): void {
+    this.settings = next;
+    const nextEnabled = next.subtitles.fixOverlapsAndPosition;
+    const nextSize = next.subtitles.assFontSizePercent;
+
+    if (nextEnabled !== this.enabled) {
+      this.enabled = nextEnabled;
+      this.syncCueBidiStyle();
+      this.reapplyAllVideos();
+    }
+
+    if (nextSize !== this.assFontSizePercent) {
+      this.assFontSizePercent = nextSize;
+      this.pushAssSizeToActiveWorker();
+      this.syncNativeSizeMenuOverlay();
+    }
+  }
+
+  private syncCueBidiStyle(): void {
+    if (this.enabled) {
+      if (!this.styleEl && document.head) {
+        this.styleEl = document.createElement('style');
+        this.styleEl.id = 'se-subtitle-bidi-fix';
+        // Fixes RTL (Arabic/Hebrew) punctuation direction while keeping LTR lines intact
+        this.styleEl.textContent = `
+          video::cue {
+            unicode-bidi: plaintext !important;
+            line-height: 1.32 !important;
+          }
+        `;
+        document.head.appendChild(this.styleEl);
+      }
+    } else if (this.styleEl) {
+      this.styleEl.remove();
+      this.styleEl = null;
+    }
+  }
+
+  private captureOriginalMetadata(cue: VTTCue): OriginalCueMetadata {
+    const existing = this.originalMeta.get(cue);
+    if (existing) return existing;
+
+    const origLine = (this.origLineDesc?.get?.call(cue) ?? cue.line) as number | 'auto';
+    const origSnap = Boolean(this.origSnapDesc?.get?.call(cue) ?? cue.snapToLines);
+    const origPos = (this.origPosDesc?.get?.call(cue) ?? cue.position) as number | 'auto';
+    const origAlign = (this.origAlignDesc?.get?.call(cue) ?? cue.align) as CueAlign | undefined;
+
+    const parsedAss = parseAssPositionTag(cue.text || '');
+    if (parsedAss.cleanedText !== cue.text) {
+      try {
+        cue.text = parsedAss.cleanedText;
+      } catch {
+        // Ignore read-only text errors
+      }
+    }
+
+    const meta: OriginalCueMetadata = {
+      line: origLine,
+      snapToLines: origSnap,
+      position: origPos,
+      align: origAlign,
+      assZone: parsedAss.zone,
+      assAlign: parsedAss.align,
+      assLinePercent: parsedAss.linePercent,
+      assPosPercent: parsedAss.posPercent,
+    };
+
+    this.originalMeta.set(cue, meta);
+    return meta;
+  }
+
+  private applyCleanLayout(cue: VTTCue, offsetPercent: number): void {
+    const meta = this.captureOriginalMetadata(cue);
+    const layout = computeCueLayout(meta, offsetPercent);
+
+    try {
+      this.origSnapDesc?.set?.call(cue, layout.snapToLines);
+      this.origLineDesc?.set?.call(cue, layout.line);
+      if (layout.position !== undefined && this.origPosDesc?.set) {
+        this.origPosDesc.set.call(cue, layout.position);
+      }
+      if (layout.align !== undefined && this.origAlignDesc?.set) {
+        this.origAlignDesc.set.call(cue, layout.align);
+      }
+    } catch {
+      // Ignore invalid cue state writes
+    }
+  }
+
+  private reapplyAllVideos(): void {
+    const videos = Array.from(document.querySelectorAll('video'));
+    for (const video of videos) {
+      const tracks = Array.from(video.textTracks || []);
+      for (const track of tracks) {
+        const cues = Array.from(track.cues || []);
+        for (const cue of cues) {
+          if (!(cue instanceof window.VTTCue)) continue;
+          if (this.enabled) {
+            this.applyCleanLayout(cue, this.lastOffsetPercent);
+          } else {
+            try {
+              this.origSnapDesc?.set?.call(cue, false);
+              this.origLineDesc?.set?.call(cue, 100 - this.lastOffsetPercent);
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      }
+    }
+  }
+}

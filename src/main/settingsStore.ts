@@ -1,0 +1,135 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DEFAULT_APP_SETTINGS, type AppSettings, type SegmentType } from '../shared/types';
+
+const SEGMENT_TYPES: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
+
+function clampDelay(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.min(10, Math.round(value)));
+}
+
+function clampAssSize(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(50, Math.min(250, Math.round(value)));
+}
+
+function sanitizeStringList(value: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(value)) return [...fallback];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item.trim().length > 0 && !seen.has(item)) {
+      seen.add(item);
+      clean.push(item);
+    }
+  }
+  return clean;
+}
+
+function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefined): AppSettings {
+  if (!patch || typeof patch !== 'object') {
+    return structuredClone(base);
+  }
+
+  const nextTypes = { ...base.skip.types };
+  const nextAutoSkip = { ...base.skip.autoSkip };
+
+  if (patch.skip?.types && typeof patch.skip.types === 'object') {
+    for (const key of SEGMENT_TYPES) {
+      if (typeof patch.skip.types[key] === 'boolean') {
+        nextTypes[key] = patch.skip.types[key];
+      }
+    }
+  }
+
+  if (patch.skip?.autoSkip && typeof patch.skip.autoSkip === 'object') {
+    for (const key of SEGMENT_TYPES) {
+      if (typeof patch.skip.autoSkip[key] === 'boolean') {
+        nextAutoSkip[key] = patch.skip.autoSkip[key];
+      }
+    }
+  }
+
+  const hotkey =
+    typeof patch.skip?.hotkey === 'string' && patch.skip.hotkey.trim().length > 0
+      ? patch.skip.hotkey.trim()
+      : base.skip.hotkey;
+
+  return {
+    skip: {
+      enabled: typeof patch.skip?.enabled === 'boolean' ? patch.skip.enabled : base.skip.enabled,
+      hotkey,
+      types: nextTypes,
+      autoSkip: nextAutoSkip,
+      autoSkipDelaySec: clampDelay(patch.skip?.autoSkipDelaySec, base.skip.autoSkipDelaySec),
+      showUndoToast:
+        typeof patch.skip?.showUndoToast === 'boolean'
+          ? patch.skip.showUndoToast
+          : base.skip.showUndoToast,
+    },
+    subtitles: {
+      fixOverlapsAndPosition:
+        typeof patch.subtitles?.fixOverlapsAndPosition === 'boolean'
+          ? patch.subtitles.fixOverlapsAndPosition
+          : base.subtitles.fixOverlapsAndPosition,
+      assFontSizePercent: clampAssSize(
+        patch.subtitles?.assFontSizePercent,
+        base.subtitles.assFontSizePercent,
+      ),
+    },
+    enabledPlugins:
+      patch.enabledPlugins !== undefined
+        ? sanitizeStringList(patch.enabledPlugins, base.enabledPlugins)
+        : [...base.enabledPlugins],
+    enabledThemes:
+      patch.enabledThemes !== undefined
+        ? sanitizeStringList(patch.enabledThemes, base.enabledThemes)
+        : [...base.enabledThemes],
+  };
+}
+
+export class SettingsStore {
+  private readonly filePath: string;
+  private settings: AppSettings;
+
+  constructor(baseDir: string) {
+    this.filePath = join(baseDir, 'settings.json');
+    this.settings = this.loadFromDisk();
+  }
+
+  private loadFromDisk(): AppSettings {
+    try {
+      if (!existsSync(this.filePath)) {
+        return structuredClone(DEFAULT_APP_SETTINGS);
+      }
+      const raw = readFileSync(this.filePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<AppSettings>;
+      return mergeSettings(DEFAULT_APP_SETTINGS, parsed);
+    } catch {
+      return structuredClone(DEFAULT_APP_SETTINGS);
+    }
+  }
+
+  private saveToDisk(): void {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const serialized = JSON.stringify(this.settings, null, 2);
+    const tmpPath = `${this.filePath}.tmp`;
+    try {
+      writeFileSync(tmpPath, serialized, 'utf8');
+      renameSync(tmpPath, this.filePath);
+    } catch {
+      writeFileSync(this.filePath, serialized, 'utf8');
+    }
+  }
+
+  get(): AppSettings {
+    return structuredClone(this.settings);
+  }
+
+  update(patch: Partial<AppSettings>): AppSettings {
+    this.settings = mergeSettings(this.settings, patch);
+    this.saveToDisk();
+    return this.get();
+  }
+}

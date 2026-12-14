@@ -1,0 +1,1473 @@
+import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
+import type {
+  AppSettings,
+  EnhancedBridgeAPI,
+  ExtensionKind,
+  ExtensionListResponse,
+  ExtensionMetadata,
+  PlaybackSnapshot,
+  SegmentType,
+  StreamingServerStatus,
+  StremioLibraryItem,
+  StremioLibrarySnapshot,
+  UpdateStatus,
+} from '../shared/types';
+import type { PlaybackTracker } from './playbackTracker';
+import type { PluginRuntime } from './pluginRuntime';
+
+type PanelTab = 'now' | 'library' | 'skip' | 'plugins' | 'themes';
+type LibrarySubTab = 'watching' | 'watchlist' | 'watched' | 'addons';
+
+const SEGMENT_ORDER: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+export class EnhancedPanel {
+  private readonly bridge: EnhancedBridgeAPI;
+  private readonly tracker: PlaybackTracker;
+  private readonly pluginRuntime: PluginRuntime;
+
+  private settings: AppSettings;
+  private library: StremioLibrarySnapshot;
+  private updateStatus: UpdateStatus;
+  private extensions: ExtensionListResponse | null = null;
+  private serverStatus: StreamingServerStatus | null = null;
+
+  private isOpen = false;
+  private activeTab: PanelTab = 'now';
+  private librarySubTab: LibrarySubTab = 'watching';
+  private librarySearch = '';
+  private librarySyncing = false;
+  private capturingHotkey = false;
+
+  private readonly host: HTMLDivElement;
+  private readonly shadow: ShadowRoot;
+  private readonly fabBtn: HTMLButtonElement;
+  private readonly backdrop: HTMLDivElement;
+  private readonly drawer: HTMLDivElement;
+  private readonly bodyEl: HTMLDivElement;
+  private readonly modalEl: HTMLDivElement;
+  private readonly modalTitleEl: HTMLDivElement;
+  private readonly modalCodeEl: HTMLPreElement;
+
+  constructor(
+    bridge: EnhancedBridgeAPI,
+    tracker: PlaybackTracker,
+    pluginRuntime: PluginRuntime,
+    initialSettings: AppSettings,
+    initialLibrary: StremioLibrarySnapshot,
+    initialUpdateStatus: UpdateStatus,
+  ) {
+    this.bridge = bridge;
+    this.tracker = tracker;
+    this.pluginRuntime = pluginRuntime;
+    this.settings = initialSettings;
+    this.library = initialLibrary;
+    this.updateStatus = initialUpdateStatus;
+
+    this.host = document.createElement('div');
+    this.host.id = 'se-enhanced-panel-host';
+    Object.assign(this.host.style, {
+      position: 'fixed',
+      inset: '0',
+      pointerEvents: 'none',
+      zIndex: '2147483646',
+    });
+
+    this.shadow = this.host.attachShadow({ mode: 'closed' });
+    this.shadow.innerHTML = `
+      <style>
+        :host {
+          all: initial;
+          font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
+          color: #f4f4f8;
+        }
+        * { box-sizing: border-box; }
+        .fab {
+          position: fixed;
+          top: 21px;
+          right: 146px;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 7px 12px;
+          border-radius: 999px;
+          border: 1px solid rgba(167, 139, 250, 0.42);
+          background: rgba(16, 14, 26, 0.92);
+          color: #ede9fe;
+          font-size: 12px;
+          font-weight: 700;
+          letter-spacing: 0.03em;
+          cursor: pointer;
+          pointer-events: auto;
+          box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+          transition: background 150ms ease, transform 120ms ease;
+        }
+        .fab.hidden-for-video {
+          display: none;
+        }
+        .fab:hover {
+          background: rgba(123, 91, 245, 0.94);
+          transform: translateY(-1px);
+        }
+        .fab-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 50%;
+          background: #a78bfa;
+        }
+        .backdrop {
+          position: fixed;
+          inset: 0;
+          background: rgba(5, 4, 10, 0.56);
+          display: none;
+          pointer-events: none;
+        }
+        .backdrop.open {
+          display: block;
+          pointer-events: auto;
+        }
+        .drawer {
+          position: fixed;
+          top: 0;
+          right: 0;
+          width: 440px;
+          max-width: 94vw;
+          height: 100vh;
+          background: rgba(15, 14, 23, 0.98);
+          border-left: 1px solid rgba(255, 255, 255, 0.1);
+          display: none;
+          flex-direction: column;
+          pointer-events: none;
+          box-shadow: -16px 0 48px rgba(0, 0, 0, 0.65);
+        }
+        .drawer.open {
+          display: flex;
+          pointer-events: auto;
+        }
+        .header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 16px 18px 12px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .title-group h2 {
+          margin: 0;
+          font-size: 16px;
+          font-weight: 700;
+          color: #ffffff;
+        }
+        .title-group span {
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.52);
+        }
+        .close-btn {
+          width: 30px;
+          height: 30px;
+          border-radius: 8px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          background: rgba(255, 255, 255, 0.05);
+          color: #e2e0f0;
+          font-size: 18px;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .close-btn:hover { background: rgba(255, 255, 255, 0.14); }
+        .tabs {
+          display: grid;
+          grid-template-columns: repeat(5, 1fr);
+          gap: 4px;
+          padding: 10px 12px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .subtabs {
+          display: flex;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .subtab-btn {
+          padding: 5px 10px;
+          border-radius: 999px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          background: rgba(255, 255, 255, 0.05);
+          color: rgba(255, 255, 255, 0.72);
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .subtab-btn.active {
+          background: rgba(123, 91, 245, 0.32);
+          border-color: rgba(167, 139, 250, 0.55);
+          color: #f5f3ff;
+        }
+        .search-input {
+          width: 100%;
+          padding: 8px 11px;
+          border-radius: 9px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          background: rgba(255, 255, 255, 0.05);
+          color: #fff;
+          font-size: 12px;
+          outline: none;
+        }
+        .search-input:focus {
+          border-color: rgba(167, 139, 250, 0.6);
+        }
+        .lib-item {
+          display: flex;
+          align-items: center;
+          gap: 11px;
+          padding: 9px 10px;
+          border-radius: 10px;
+          background: rgba(255, 255, 255, 0.035);
+          border: 1px solid rgba(255, 255, 255, 0.07);
+          cursor: pointer;
+          transition: background 140ms ease, border-color 140ms ease;
+        }
+        .lib-item:hover {
+          background: rgba(123, 91, 245, 0.16);
+          border-color: rgba(167, 139, 250, 0.4);
+        }
+        .lib-poster {
+          width: 36px;
+          height: 52px;
+          border-radius: 6px;
+          object-fit: cover;
+          background: rgba(255, 255, 255, 0.08);
+          flex-shrink: 0;
+        }
+        .lib-info {
+          min-width: 0;
+          flex: 1;
+        }
+        .lib-name {
+          font-size: 13px;
+          font-weight: 600;
+          color: #fff;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .lib-sub {
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.58);
+          margin-top: 2px;
+        }
+        .tab-btn {
+          padding: 7px 6px;
+          border-radius: 8px;
+          border: 1px solid transparent;
+          background: transparent;
+          color: rgba(255, 255, 255, 0.62);
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 140ms ease, color 140ms ease;
+        }
+        .tab-btn:hover {
+          background: rgba(255, 255, 255, 0.06);
+          color: #fff;
+        }
+        .tab-btn.active {
+          background: rgba(123, 91, 245, 0.25);
+          border-color: rgba(167, 139, 250, 0.45);
+          color: #ede9fe;
+        }
+        .body {
+          flex: 1;
+          overflow-y: auto;
+          padding: 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 12px;
+        }
+        .card {
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          border-radius: 12px;
+          padding: 13px 14px;
+        }
+        .card-title {
+          font-size: 11px;
+          font-weight: 700;
+          text-transform: uppercase;
+          letter-spacing: 0.07em;
+          color: rgba(255, 255, 255, 0.5);
+          margin-bottom: 8px;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+        }
+        .row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+        }
+        .pill {
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          padding: 3px 9px;
+          border-radius: 999px;
+          font-size: 11px;
+          font-weight: 600;
+        }
+        .pill.ok {
+          background: rgba(34, 197, 94, 0.16);
+          color: #86efac;
+          border: 1px solid rgba(34, 197, 94, 0.35);
+        }
+        .pill.warn {
+          background: rgba(245, 158, 11, 0.16);
+          color: #fcd34d;
+          border: 1px solid rgba(245, 158, 11, 0.35);
+        }
+        .pill.err {
+          background: rgba(239, 68, 68, 0.18);
+          color: #fca5a5;
+          border: 1px solid rgba(239, 68, 68, 0.35);
+        }
+        .pill.muted {
+          background: rgba(255, 255, 255, 0.07);
+          color: rgba(255, 255, 255, 0.65);
+          border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+        .btn {
+          padding: 6px 11px;
+          border-radius: 8px;
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          background: rgba(255, 255, 255, 0.07);
+          color: #f4f4f8;
+          font-size: 12px;
+          font-weight: 600;
+          cursor: pointer;
+          transition: background 140ms ease;
+        }
+        .btn:hover { background: rgba(255, 255, 255, 0.16); }
+        .btn.primary {
+          background: rgba(123, 91, 245, 0.35);
+          border-color: rgba(167, 139, 250, 0.55);
+          color: #f5f3ff;
+        }
+        .btn.primary:hover { background: rgba(123, 91, 245, 0.55); }
+        .media-title {
+          font-size: 15px;
+          font-weight: 700;
+          color: #fff;
+          margin-bottom: 4px;
+        }
+        .media-sub {
+          font-size: 12px;
+          color: rgba(255, 255, 255, 0.62);
+          margin-bottom: 10px;
+        }
+        .time-readout {
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+          font-size: 14px;
+          font-weight: 700;
+          color: #c4b5fd;
+        }
+        .progress-track {
+          margin-top: 8px;
+          height: 5px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.1);
+          overflow: hidden;
+        }
+        .progress-fill {
+          height: 100%;
+          background: linear-gradient(90deg, #8b5cf6, #38bdf8);
+        }
+        .seg-item {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 8px 10px;
+          border-radius: 8px;
+          background: rgba(255, 255, 255, 0.03);
+          border: 1px solid rgba(255, 255, 255, 0.07);
+          margin-top: 6px;
+        }
+        .seg-item.active {
+          border-color: rgba(167, 139, 250, 0.65);
+          background: rgba(123, 91, 245, 0.18);
+        }
+        .seg-name {
+          font-size: 13px;
+          font-weight: 600;
+        }
+        .seg-time {
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.62);
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        }
+        .switch {
+          position: relative;
+          display: inline-block;
+          width: 38px;
+          height: 21px;
+          flex-shrink: 0;
+        }
+        .switch input {
+          opacity: 0;
+          width: 0;
+          height: 0;
+        }
+        .slider {
+          position: absolute;
+          inset: 0;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.16);
+          cursor: pointer;
+          transition: background 150ms ease;
+        }
+        .slider::before {
+          content: '';
+          position: absolute;
+          width: 15px;
+          height: 15px;
+          left: 3px;
+          top: 3px;
+          border-radius: 50%;
+          background: #fff;
+          transition: transform 150ms ease;
+        }
+        .switch input:checked + .slider {
+          background: #7c5bf5;
+        }
+        .switch input:checked + .slider::before {
+          transform: translateX(17px);
+        }
+        .setting-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 9px 0;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+          gap: 12px;
+        }
+        .setting-row:last-child { border-bottom: none; }
+        .setting-label { font-size: 13px; font-weight: 600; }
+        .setting-hint { font-size: 11px; color: rgba(255, 255, 255, 0.55); margin-top: 2px; }
+        .seg-table {
+          width: 100%;
+          border-collapse: collapse;
+          font-size: 12px;
+        }
+        .seg-table th {
+          text-align: left;
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.5);
+          padding-bottom: 8px;
+          font-weight: 600;
+        }
+        .seg-table td {
+          padding: 7px 0;
+          border-top: 1px solid rgba(255, 255, 255, 0.06);
+        }
+        .seg-table th:not(:first-child),
+        .seg-table td:not(:first-child) {
+          text-align: center;
+        }
+        .ext-card {
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          border-radius: 11px;
+          padding: 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 7px;
+        }
+        .ext-desc {
+          font-size: 12px;
+          color: rgba(255, 255, 255, 0.66);
+          line-height: 1.4;
+        }
+        .ext-meta {
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.45);
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .notice {
+          font-size: 12px;
+          line-height: 1.45;
+          padding: 10px 12px;
+          border-radius: 10px;
+          background: rgba(123, 91, 245, 0.12);
+          border: 1px solid rgba(167, 139, 250, 0.28);
+          color: #ddd6fe;
+        }
+        .empty {
+          font-size: 12px;
+          color: rgba(255, 255, 255, 0.52);
+          text-align: center;
+          padding: 18px 8px;
+        }
+        .modal {
+          position: fixed;
+          inset: 0;
+          background: rgba(5, 4, 10, 0.72);
+          display: none;
+          align-items: center;
+          justify-content: center;
+          padding: 24px;
+          pointer-events: auto;
+          z-index: 20;
+        }
+        .modal.open { display: flex; }
+        .modal-card {
+          width: 720px;
+          max-width: 92vw;
+          max-height: 82vh;
+          background: #12111d;
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          border-radius: 14px;
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
+          box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+        }
+        .modal-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 12px 16px;
+          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+          font-size: 13px;
+          font-weight: 700;
+        }
+        .modal-code {
+          margin: 0;
+          padding: 14px 16px;
+          overflow: auto;
+          font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+          font-size: 12px;
+          line-height: 1.5;
+          color: #e4e4f7;
+          background: #0b0a12;
+          white-space: pre;
+        }
+      </style>
+
+      <button class="fab" type="button" title="Stremio Enhanced (Ctrl+Shift+E)">
+        <span class="fab-dot"></span>
+        <span>Enhanced</span>
+      </button>
+
+      <div class="backdrop"></div>
+
+      <aside class="drawer" role="dialog" aria-label="Stremio Enhanced Settings">
+        <div class="header">
+          <div class="title-group">
+            <h2>Stremio Enhanced</h2>
+            <span>Custom Local Edition · Ctrl+Shift+E</span>
+          </div>
+          <button class="close-btn" type="button" title="Close">&times;</button>
+        </div>
+
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="now" type="button">Now</button>
+          <button class="tab-btn" data-tab="library" type="button">Library</button>
+          <button class="tab-btn" data-tab="skip" type="button">Skip</button>
+          <button class="tab-btn" data-tab="plugins" type="button">Plugins</button>
+          <button class="tab-btn" data-tab="themes" type="button">Themes</button>
+        </div>
+
+        <div class="body"></div>
+      </aside>
+
+      <div class="modal">
+        <div class="modal-card">
+          <div class="modal-header">
+            <div class="modal-title">Source Preview</div>
+            <button class="close-btn modal-close" type="button">&times;</button>
+          </div>
+          <pre class="modal-code"></pre>
+        </div>
+      </div>
+    `;
+
+    this.fabBtn = this.shadow.querySelector('.fab')!;
+    this.backdrop = this.shadow.querySelector('.backdrop')!;
+    this.drawer = this.shadow.querySelector('.drawer')!;
+    this.bodyEl = this.shadow.querySelector('.body')!;
+    this.modalEl = this.shadow.querySelector('.modal')!;
+    this.modalTitleEl = this.shadow.querySelector('.modal-title')!;
+    this.modalCodeEl = this.shadow.querySelector('.modal-code')!;
+
+    this.fabBtn.addEventListener('click', () => this.toggle());
+    this.backdrop.addEventListener('click', () => this.close());
+    this.shadow.querySelector('.drawer .close-btn')!.addEventListener('click', () => this.close());
+    this.shadow.querySelector('.modal-close')!.addEventListener('click', () => {
+      this.modalEl.classList.remove('open');
+    });
+    this.modalEl.addEventListener('click', (e) => {
+      if (e.target === this.modalEl) this.modalEl.classList.remove('open');
+    });
+
+    for (const tabBtn of Array.from(this.shadow.querySelectorAll<HTMLButtonElement>('.tab-btn'))) {
+      tabBtn.addEventListener('click', () => {
+        const nextTab = tabBtn.dataset.tab as PanelTab;
+        if (!nextTab) return;
+        this.activeTab = nextTab;
+        this.capturingHotkey = false;
+        this.updateTabButtons();
+        this.renderTab();
+      });
+    }
+  }
+
+  mount(): void {
+    this.attachToViewport();
+    document.addEventListener('fullscreenchange', () => this.attachToViewport());
+    window.addEventListener('keydown', this.handleGlobalKeyDown, true);
+
+    this.tracker.on('timeupdate', (snapshot) => {
+      this.updateFabSubtlety(snapshot);
+      if (this.isOpen && this.activeTab === 'now') {
+        this.updateLiveNowPlayingMetrics(snapshot);
+      }
+    });
+
+    this.tracker.on('state', (snapshot) => {
+      this.updateFabSubtlety(snapshot);
+      if (this.isOpen && this.activeTab === 'now') {
+        this.renderTab();
+      }
+    });
+
+    this.pluginRuntime.onStatusChange(() => {
+      if (this.isOpen && this.activeTab === 'plugins') {
+        this.renderTab();
+      }
+    });
+
+    void this.refreshExtensions();
+    void this.refreshServerStatus();
+  }
+
+  isPanelOpen(): boolean {
+    return this.isOpen;
+  }
+
+  updateSettings(next: AppSettings): void {
+    this.settings = next;
+    if (this.isOpen) {
+      this.renderTab();
+    }
+  }
+
+  setExtensions(list: ExtensionListResponse): void {
+    this.extensions = list;
+    if (this.isOpen && (this.activeTab === 'plugins' || this.activeTab === 'themes')) {
+      this.renderTab();
+    }
+  }
+
+  setLibrary(snapshot: StremioLibrarySnapshot): void {
+    this.library = snapshot;
+    this.librarySyncing = false;
+    if (this.isOpen && (this.activeTab === 'library' || this.activeTab === 'now')) {
+      this.renderTab();
+    }
+  }
+
+  setUpdateStatus(status: UpdateStatus): void {
+    this.updateStatus = status;
+    if (this.isOpen && this.activeTab === 'now') {
+      this.renderTab();
+    }
+  }
+
+  open(): void {
+    this.isOpen = true;
+    this.backdrop.classList.add('open');
+    this.drawer.classList.add('open');
+    void this.refreshExtensions();
+    void this.refreshServerStatus();
+    this.renderTab();
+  }
+
+  close(): void {
+    this.isOpen = false;
+    this.capturingHotkey = false;
+    this.backdrop.classList.remove('open');
+    this.drawer.classList.remove('open');
+    this.modalEl.classList.remove('open');
+  }
+
+  toggle(): void {
+    if (this.isOpen) this.close();
+    else this.open();
+  }
+
+  private attachToViewport(): void {
+    const parent = document.fullscreenElement || document.documentElement;
+    if (this.host.parentElement !== parent) {
+      parent.appendChild(this.host);
+    }
+  }
+
+  private updateFabSubtlety(snapshot: PlaybackSnapshot): void {
+    // Completely hide the pill during active video playback so Chromium keeps DirectComposition hardware video overlays active
+    if (snapshot.isPlayerRoute && !snapshot.paused && !this.isOpen) {
+      this.fabBtn.classList.add('hidden-for-video');
+    } else {
+      this.fabBtn.classList.remove('hidden-for-video');
+    }
+  }
+
+  private handleGlobalKeyDown = (event: KeyboardEvent): void => {
+    if (this.capturingHotkey && this.isOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === 'Escape') {
+        this.capturingHotkey = false;
+        this.renderTab();
+        return;
+      }
+      if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return;
+      this.capturingHotkey = false;
+      void this.saveSettingsPatch({
+        skip: { ...this.settings.skip, hotkey: event.key },
+      });
+      return;
+    }
+
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'e') {
+      event.preventDefault();
+      event.stopPropagation();
+      this.toggle();
+      return;
+    }
+
+    if (event.key === 'Escape' && this.isOpen) {
+      event.preventDefault();
+      if (this.modalEl.classList.contains('open')) {
+        this.modalEl.classList.remove('open');
+      } else {
+        this.close();
+      }
+    }
+  };
+
+  private updateTabButtons(): void {
+    for (const btn of Array.from(this.shadow.querySelectorAll<HTMLButtonElement>('.tab-btn'))) {
+      btn.classList.toggle('active', btn.dataset.tab === this.activeTab);
+    }
+  }
+
+  private async refreshExtensions(): Promise<void> {
+    try {
+      this.extensions = await this.bridge.listExtensions();
+      if (this.isOpen && (this.activeTab === 'plugins' || this.activeTab === 'themes')) {
+        this.renderTab();
+      }
+    } catch {
+      // Ignore transient errors
+    }
+  }
+
+  private async refreshServerStatus(): Promise<void> {
+    try {
+      this.serverStatus = await this.bridge.probeStreamingServer();
+      if (this.isOpen && this.activeTab === 'now') {
+        this.renderTab();
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  private async saveSettingsPatch(patch: Partial<AppSettings>): Promise<void> {
+    this.settings = await this.bridge.updateSettings(patch);
+    this.renderTab();
+  }
+
+  private renderTab(): void {
+    switch (this.activeTab) {
+      case 'now':
+        this.renderNowPlayingTab();
+        break;
+      case 'library':
+        this.renderLibraryTab();
+        break;
+      case 'skip':
+        this.renderSkipTab();
+        break;
+      case 'plugins':
+        this.renderExtensionsTab('plugin');
+        break;
+      case 'themes':
+        this.renderExtensionsTab('theme');
+        break;
+    }
+  }
+
+  private renderLibraryTab(): void {
+    const lib = this.library;
+    const sourceMap: Record<StremioLibrarySnapshot['source'], { label: string; cls: string }> = {
+      cloud: { label: 'Synced (Stremio Cloud)', cls: 'ok' },
+      'local-stremio': { label: 'Local Stremio Cache', cls: 'ok' },
+      'web-session': { label: 'Web Session Cache', cls: 'warn' },
+      none: { label: 'Not Synced', cls: 'warn' },
+    };
+    const badge = sourceMap[lib.source];
+    const userLabel = lib.user?.email || lib.user?.fullname || 'Guest / Local Session';
+    const syncedTime = lib.syncedAt ? new Date(lib.syncedAt).toLocaleTimeString() : 'Never';
+    const q = this.librarySearch.trim().toLowerCase();
+
+    const renderMediaRows = (items: StremioLibraryItem[], showProgress: boolean): string => {
+      const filtered = q
+        ? items.filter(
+            (i) =>
+              i.name.toLowerCase().includes(q) ||
+              i.id.toLowerCase().includes(q) ||
+              i.type.toLowerCase().includes(q),
+          )
+        : items;
+
+      if (filtered.length === 0) {
+        return `<div class="empty">${q ? 'No matches for your search.' : 'No items in this list yet.'}</div>`;
+      }
+
+      return filtered
+        .slice(0, 60)
+        .map((item) => {
+          const ep =
+            item.state.season !== undefined && item.state.episode !== undefined
+              ? `S${String(item.state.season).padStart(2, '0')}E${String(item.state.episode).padStart(2, '0')}`
+              : '';
+          let timeText = '';
+          if (item.state.timeOffsetMs > 0 && item.state.durationMs > 0) {
+            timeText = `${formatTimestamp(item.state.timeOffsetMs / 1000)} / ${formatTimestamp(item.state.durationMs / 1000)} (${item.state.progressPercent}%)`;
+          } else if (item.state.timeOffsetMs > 0) {
+            timeText = `at ${formatTimestamp(item.state.timeOffsetMs / 1000)}`;
+          } else if (showProgress && item.state.durationMs > 0) {
+            timeText = `0:00 / ${formatTimestamp(item.state.durationMs / 1000)}`;
+          }
+          const lastWatchedStr = item.state.lastWatched
+            ? new Date(item.state.lastWatched).toLocaleDateString(undefined, {
+                month: 'short',
+                day: 'numeric',
+              })
+            : '';
+          const subLine = [ep, timeText || item.type, lastWatchedStr].filter(Boolean).join(' · ');
+          const skipBadgesHtml =
+            item.skipSegments && item.skipSegments.length > 0
+              ? `<div style="display:flex; gap:4px; flex-wrap:wrap; margin-top:4px;">${item.skipSegments
+                  .map(
+                    (s) =>
+                      `<span class="pill muted" style="font-size:10px; padding:1px 6px;">${escapeHtml(SEGMENT_LABELS[s.type])} ${formatTimestamp(s.startSec)}–${formatTimestamp(s.endSec)}</span>`,
+                  )
+                  .join('')}</div>`
+              : '';
+          const posterHtml = item.poster
+            ? `<img class="lib-poster" src="${escapeHtml(item.poster)}" alt="" loading="lazy" />`
+            : `<div class="lib-poster"></div>`;
+          const barHtml =
+            item.state.progressPercent > 0
+              ? `<div class="progress-track" style="margin-top:5px; height:3px;"><div class="progress-fill" style="width:${item.state.progressPercent}%"></div></div>`
+              : '';
+
+          return `
+            <div class="lib-item" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
+              ${posterHtml}
+              <div class="lib-info">
+                <div class="lib-name">${escapeHtml(item.name)}</div>
+                <div class="lib-sub">${escapeHtml(subLine)}</div>
+                ${barHtml}
+                ${skipBadgesHtml}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    };
+
+    let contentHtml = '';
+    if (this.librarySubTab === 'watching') {
+      contentHtml = renderMediaRows(lib.watching, true);
+    } else if (this.librarySubTab === 'watchlist') {
+      contentHtml = renderMediaRows(lib.watchlist, false);
+    } else if (this.librarySubTab === 'watched') {
+      contentHtml = renderMediaRows(lib.watched, false);
+    } else {
+      const addons = q
+        ? lib.addons.filter(
+            (a) =>
+              a.name.toLowerCase().includes(q) ||
+              a.id.toLowerCase().includes(q) ||
+              a.types.some((t) => t.toLowerCase().includes(q)),
+          )
+        : lib.addons;
+      contentHtml =
+        addons.length === 0
+          ? `<div class="empty">No addons synced yet.</div>`
+          : addons
+              .map(
+                (a) => `
+                  <div class="ext-card">
+                    <div class="row">
+                      <div style="font-size:13px; font-weight:700;">${escapeHtml(a.name)}</div>
+                      <span class="pill muted">v${escapeHtml(a.version)}</span>
+                    </div>
+                    ${a.description ? `<div class="ext-desc">${escapeHtml(a.description.slice(0, 140))}</div>` : ''}
+                    <div class="ext-meta">${escapeHtml(a.types.join(' · ') || a.id)}</div>
+                  </div>
+                `,
+              )
+              .join('');
+    }
+
+    this.bodyEl.innerHTML = `
+      <div class="card">
+        <div class="card-title">
+          <span>Stremio Account Sync</span>
+          <span class="pill ${badge.cls}">${escapeHtml(badge.label)}</span>
+        </div>
+        <div style="font-size:12px; color:rgba(255,255,255,0.78); margin-bottom:4px;">${escapeHtml(userLabel)}</div>
+        <div style="font-size:11px; color:rgba(255,255,255,0.48); margin-bottom:10px;">
+          Last synced: ${escapeHtml(syncedTime)} · ${lib.totalItems} items · ${lib.addons.length} addons
+          ${lib.hydratedFromLocal ? ' · Auto-imported from local Stremio' : ''}
+        </div>
+        ${lib.error ? `<div class="notice" style="margin-bottom:10px;">${escapeHtml(lib.error)}</div>` : ''}
+        <div class="row">
+          <button class="btn primary" data-action="sync-library" ${this.librarySyncing ? 'disabled' : ''}>
+            ${this.librarySyncing ? 'Syncing...' : 'Sync Now'}
+          </button>
+          <button class="btn" data-action="reimport-local" title="Re-import profile, addons, settings, and library from official local Stremio Desktop">
+            Import Local Stremio
+          </button>
+        </div>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab-btn ${this.librarySubTab === 'watching' ? 'active' : ''}" data-subtab="watching" type="button">
+          Watching (${lib.watching.length})
+        </button>
+        <button class="subtab-btn ${this.librarySubTab === 'watchlist' ? 'active' : ''}" data-subtab="watchlist" type="button">
+          Watchlist (${lib.watchlist.length})
+        </button>
+        <button class="subtab-btn ${this.librarySubTab === 'watched' ? 'active' : ''}" data-subtab="watched" type="button">
+          Watched (${lib.watched.length})
+        </button>
+        <button class="subtab-btn ${this.librarySubTab === 'addons' ? 'active' : ''}" data-subtab="addons" type="button">
+          Addons (${lib.addons.length})
+        </button>
+      </div>
+
+      <input class="search-input" type="search" placeholder="Filter ${this.librarySubTab}..." value="${escapeHtml(this.librarySearch)}" data-lib-search />
+
+      <div style="display:flex; flex-direction:column; gap:7px;">
+        ${contentHtml}
+      </div>
+    `;
+
+    this.bodyEl.querySelector('[data-action="sync-library"]')?.addEventListener('click', async () => {
+      this.librarySyncing = true;
+      this.renderTab();
+      try {
+        this.library = await this.bridge.syncLibrary();
+      } finally {
+        this.librarySyncing = false;
+        this.renderTab();
+      }
+    });
+
+    this.bodyEl.querySelector('[data-action="reimport-local"]')?.addEventListener('click', async () => {
+      await this.bridge.reimportLocalStremio();
+    });
+
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-subtab]'))) {
+      btn.addEventListener('click', () => {
+        this.librarySubTab = btn.dataset.subtab as LibrarySubTab;
+        this.renderTab();
+      });
+    }
+
+    const searchInput = this.bodyEl.querySelector<HTMLInputElement>('[data-lib-search]');
+    searchInput?.addEventListener('input', () => {
+      this.librarySearch = searchInput.value;
+      const cursor = searchInput.selectionStart ?? this.librarySearch.length;
+      this.renderTab();
+      const nextInput = this.bodyEl.querySelector<HTMLInputElement>('[data-lib-search]');
+      nextInput?.focus();
+      nextInput?.setSelectionRange(cursor, cursor);
+    });
+
+    for (const row of Array.from(this.bodyEl.querySelectorAll<HTMLElement>('[data-open-id]'))) {
+      row.addEventListener('click', () => {
+        const type = row.dataset.openType || 'movie';
+        const id = row.dataset.openId;
+        if (!id) return;
+        window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
+        this.close();
+      });
+    }
+  }
+
+  private renderNowPlayingTab(): void {
+    const snap = this.tracker.getSnapshot();
+    const srv = this.serverStatus;
+    const srvClass = srv?.online ? 'ok' : 'warn';
+    const srvDetails = [
+      srv?.managedByApp ? 'Auto-Started' : null,
+      srv?.transcodeProfile ? `GPU: ${srv.transcodeProfile}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const srvLabel = srv
+      ? srv.online
+        ? `Connected (127.0.0.1:11470${srvDetails ? ` · ${srvDetails}` : ''})`
+        : `Offline${srv.error ? ` (${srv.error})` : ''}`
+      : 'Checking...';
+
+    const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
+
+    let mediaHtml = `<div class="empty">Not currently in the Stremio player. Start watching a movie or series to see live &lt;1s tracking and intro timestamps.</div>`;
+    if (snap.isPlayerRoute && snap.media) {
+      const m = snap.media;
+      const epTag =
+        m.season !== undefined && m.episode !== undefined
+          ? `S${String(m.season).padStart(2, '0')}E${String(m.episode).padStart(2, '0')}`
+          : m.type === 'movie'
+            ? 'Movie'
+            : '';
+      const idText = m.imdbId ? m.imdbId : m.rawId;
+
+      mediaHtml = `
+        <div class="media-title">${escapeHtml(m.title || m.rawId)}</div>
+        <div class="media-sub">
+          ${epTag ? `${escapeHtml(epTag)}${m.episodeTitle ? ` · ${escapeHtml(m.episodeTitle)}` : ''} · ` : ''}
+          ID: <code>${escapeHtml(idText)}</code>
+        </div>
+        <div class="row">
+          <span class="time-readout" data-live-time>${formatTimestamp(snap.currentTime)} / ${formatTimestamp(snap.duration)}</span>
+          <span class="pill ${snap.paused ? 'muted' : 'ok'}" data-live-state>${snap.paused ? 'Paused' : 'Playing'}</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" data-live-bar style="width: ${pct.toFixed(2)}%"></div>
+        </div>
+      `;
+    }
+
+    const sources = this.tracker.getLastSourcesQueried();
+    let segmentsHtml = `<div class="empty">No skip segments loaded for this video${sources.length ? ` (queried: ${escapeHtml(sources.join(', '))})` : ''}.</div>`;
+    if (snap.segments.length > 0) {
+      segmentsHtml = snap.segments
+        .map((seg) => {
+          const isActive =
+            snap.activeSegment?.type === seg.type && snap.activeSegment?.startSec === seg.startSec;
+          const conf = seg.confidence !== undefined ? ` · ${Math.round(seg.confidence * 100)}%` : '';
+          return `
+            <div class="seg-item ${isActive ? 'active' : ''}">
+              <div>
+                <div class="seg-name">${escapeHtml(SEGMENT_LABELS[seg.type])}</div>
+                <div class="seg-time">${formatTimestamp(seg.startSec)} → ${formatTimestamp(seg.endSec)} · ${escapeHtml(seg.source)}${conf}</div>
+              </div>
+              <div style="display:flex; gap:6px;">
+                <button class="btn" data-jump-sec="${seg.startSec}" title="Jump to start">Start</button>
+                <button class="btn primary" data-jump-sec="${seg.endSec}" title="Skip to end">End</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    const u = this.updateStatus;
+    let updatePillClass = 'muted';
+    let updatePillText = `v${u.currentVersion}`;
+    let updateActionText = 'Check Updates';
+    let updateActionId = 'check-updates';
+    let updateActionDisabled = false;
+
+    if (u.phase === 'checking') {
+      updatePillText = 'Checking GitHub...';
+      updateActionDisabled = true;
+    } else if (u.phase === 'available') {
+      updatePillClass = 'ok';
+      updatePillText = `v${u.availableVersion} available`;
+      updateActionText = 'Update & Relaunch';
+      updateActionId = 'install-update';
+    } else if (u.phase === 'downloading') {
+      updatePillClass = 'ok';
+      updatePillText = `Downloading ${u.downloadPercent ?? 0}%`;
+      updateActionDisabled = true;
+    } else if (u.phase === 'downloaded') {
+      updatePillClass = 'ok';
+      updatePillText = `v${u.availableVersion} ready`;
+      updateActionText = 'Relaunch Now';
+      updateActionId = 'relaunch-update';
+    } else if (u.phase === 'up-to-date') {
+      updatePillClass = 'ok';
+      updatePillText = `v${u.currentVersion} · Up to date`;
+    } else if (u.phase === 'unsupported') {
+      updatePillClass = 'muted';
+      updatePillText = `v${u.currentVersion} · Dev mode`;
+    } else if (u.phase === 'error') {
+      updatePillClass = 'warn';
+      updatePillText = u.error ? u.error.slice(0, 48) : 'Check failed';
+    }
+
+    this.bodyEl.innerHTML = `
+      <div class="card">
+        <div class="card-title">
+          <span>Local Streaming Server</span>
+          <button class="btn" data-action="probe-server">Recheck</button>
+        </div>
+        <span class="pill ${srvClass}">${escapeHtml(srvLabel)}</span>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>App Updates (GitHub)</span>
+          <button class="btn ${updateActionId !== 'check-updates' ? 'primary' : ''}" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
+            ${escapeHtml(updateActionText)}
+          </button>
+        </div>
+        <span class="pill ${updatePillClass}">${escapeHtml(updatePillText)}</span>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Playback (&lt;250ms)</span>
+        </div>
+        ${mediaHtml}
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Skip Segments</span>
+          <button class="btn" data-action="refetch-segments">Refetch</button>
+        </div>
+        ${segmentsHtml}
+      </div>
+    `;
+
+    this.bodyEl.querySelector('[data-action="probe-server"]')?.addEventListener('click', () => {
+      void this.refreshServerStatus();
+    });
+    this.bodyEl.querySelector('[data-action="check-updates"]')?.addEventListener('click', () => {
+      void this.bridge.checkForUpdates();
+    });
+    this.bodyEl.querySelector('[data-action="install-update"]')?.addEventListener('click', () => {
+      void this.bridge.downloadAndInstallUpdate();
+    });
+    this.bodyEl.querySelector('[data-action="relaunch-update"]')?.addEventListener('click', () => {
+      void this.bridge.quitAndInstallUpdate();
+    });
+    this.bodyEl.querySelector('[data-action="refetch-segments"]')?.addEventListener('click', () => {
+      void this.tracker.refreshSegments();
+    });
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-jump-sec]'))) {
+      btn.addEventListener('click', () => {
+        const sec = Number(btn.dataset.jumpSec);
+        if (Number.isFinite(sec)) this.tracker.seek(sec);
+      });
+    }
+  }
+
+  private updateLiveNowPlayingMetrics(snap: PlaybackSnapshot): void {
+    const timeEl = this.bodyEl.querySelector<HTMLElement>('[data-live-time]');
+    const stateEl = this.bodyEl.querySelector<HTMLElement>('[data-live-state]');
+    const barEl = this.bodyEl.querySelector<HTMLElement>('[data-live-bar]');
+    if (!timeEl || !stateEl || !barEl) return;
+
+    timeEl.textContent = `${formatTimestamp(snap.currentTime)} / ${formatTimestamp(snap.duration)}`;
+    stateEl.textContent = snap.paused ? 'Paused' : 'Playing';
+    stateEl.className = `pill ${snap.paused ? 'muted' : 'ok'}`;
+    const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
+    barEl.style.width = `${pct.toFixed(2)}%`;
+  }
+
+  private renderSkipTab(): void {
+    const s = this.settings.skip;
+
+    const rowsHtml = SEGMENT_ORDER.map(
+      (type) => `
+        <tr>
+          <td>${escapeHtml(SEGMENT_LABELS[type])}</td>
+          <td>
+            <label class="switch">
+              <input type="checkbox" data-seg-show="${type}" ${s.types[type] ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </td>
+          <td>
+            <label class="switch">
+              <input type="checkbox" data-seg-auto="${type}" ${s.autoSkip[type] ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </td>
+        </tr>
+      `,
+    ).join('');
+
+    this.bodyEl.innerHTML = `
+      <div class="card">
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Enable Skip Overlay</div>
+            <div class="setting-hint">Uses IntroDB + AniSkip (fetched in Main Process)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-skip-master ${s.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Skip Hotkey</div>
+            <div class="setting-hint">Press while the Skip button is visible</div>
+          </div>
+          <button class="btn primary" data-action="bind-hotkey">
+            ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Skip Countdown: ${s.autoSkipDelaySec}s</div>
+            <div class="setting-hint">Delay before auto-skipping (0s = immediate)</div>
+          </div>
+          <input type="range" min="0" max="10" step="1" value="${s.autoSkipDelaySec}" data-auto-delay style="width:110px; accent-color:#7c5bf5;" />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Show Undo Toast</div>
+            <div class="setting-hint">Lets you jump back if a torrent release is offset</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-undo-toast ${s.showUndoToast ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Subtitle Rendering Fix</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Fix Overlapping &amp; Positioned Subtitles</div>
+            <div class="setting-hint">Prevents overlapping cues, preserves top/custom positions, fixes Arabic/RTL punctuation, and enables Windows Arabic fonts for ASS</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-fix ${this.settings.subtitles.fixOverlapsAndPosition ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">ASS Subtitle Size: <span data-ass-size-label>${this.settings.subtitles.assFontSizePercent}%</span></div>
+            <div class="setting-hint">Live-scales ASS/SSA text (also works via Stremio's Size − / + menu)</div>
+          </div>
+          <div style="display:flex; align-items:center; gap:6px;">
+            <input type="range" min="50" max="250" step="5" value="${this.settings.subtitles.assFontSizePercent}" data-ass-size-slider style="width:96px; accent-color:#7c5bf5;" />
+            <button class="btn" data-action="reset-ass-size" title="Reset to 100%">100%</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Segment Rules</span></div>
+        <table class="seg-table">
+          <thead>
+            <tr>
+              <th>Segment</th>
+              <th>Show Button</th>
+              <th>Auto-Skip</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rowsHtml}
+          </tbody>
+        </table>
+      </div>
+    `;
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-skip-master]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({ skip: { ...this.settings.skip, enabled: checked } });
+    });
+
+    this.bodyEl.querySelector('[data-action="bind-hotkey"]')?.addEventListener('click', () => {
+      this.capturingHotkey = true;
+      this.renderTab();
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-auto-delay]')?.addEventListener('change', (e) => {
+      const val = Number((e.target as HTMLInputElement).value);
+      void this.saveSettingsPatch({ skip: { ...this.settings.skip, autoSkipDelaySec: val } });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-undo-toast]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({ skip: { ...this.settings.skip, showUndoToast: checked } });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-fix]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, fixOverlapsAndPosition: checked },
+      });
+    });
+
+    const assSlider = this.bodyEl.querySelector<HTMLInputElement>('[data-ass-size-slider]');
+    assSlider?.addEventListener('input', () => {
+      const val = Number(assSlider.value);
+      const lbl = this.bodyEl.querySelector<HTMLElement>('[data-ass-size-label]');
+      if (lbl) lbl.textContent = `${val}%`;
+    });
+    assSlider?.addEventListener('change', () => {
+      const val = Number(assSlider.value);
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, assFontSizePercent: val },
+      });
+    });
+
+    this.bodyEl.querySelector('[data-action="reset-ass-size"]')?.addEventListener('click', () => {
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, assFontSizePercent: 100 },
+      });
+    });
+
+    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-seg-show]'))) {
+      input.addEventListener('change', () => {
+        const type = input.dataset.segShow as SegmentType;
+        void this.saveSettingsPatch({
+          skip: {
+            ...this.settings.skip,
+            types: { ...this.settings.skip.types, [type]: input.checked },
+          },
+        });
+      });
+    }
+
+    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-seg-auto]'))) {
+      input.addEventListener('change', () => {
+        const type = input.dataset.segAuto as SegmentType;
+        void this.saveSettingsPatch({
+          skip: {
+            ...this.settings.skip,
+            autoSkip: { ...this.settings.skip.autoSkip, [type]: input.checked },
+          },
+        });
+      });
+    }
+  }
+
+  private renderExtensionsTab(kind: ExtensionKind): void {
+    const items: ExtensionMetadata[] =
+      kind === 'plugin' ? (this.extensions?.plugins ?? []) : (this.extensions?.themes ?? []);
+    const dirLabel = kind === 'plugin' ? this.extensions?.pluginsDir : this.extensions?.themesDir;
+    const isPlugin = kind === 'plugin';
+
+    const noticeHtml = isPlugin
+      ? `<div class="notice"><strong>Opt-in security:</strong> Local <code>.js</code> plugins start disabled by default. Use <strong>View Source</strong> to inspect code before enabling. Plugins can access <code>window.stremioEnhanced.playback</code>.</div>`
+      : `<div class="notice"><strong>Live CSS themes:</strong> Drop any <code>.css</code> file into your Themes folder. Edits hot-reload automatically without restarting.</div>`;
+
+    const listHtml =
+      items.length === 0
+        ? `<div class="empty">No local ${isPlugin ? '.js plugins' : '.css themes'} found yet.</div>`
+        : items
+            .map((item) => {
+              let statusBadge = '';
+              if (isPlugin) {
+                const rt = this.pluginRuntime.getStatus(item.id);
+                if (rt.error) {
+                  statusBadge = `<span class="pill err" title="${escapeHtml(rt.error)}">Error</span>`;
+                } else if (item.enabled && rt.active) {
+                  statusBadge = `<span class="pill ok">Active</span>`;
+                } else {
+                  statusBadge = `<span class="pill muted">Disabled</span>`;
+                }
+              }
+
+              return `
+                <div class="ext-card">
+                  <div class="row">
+                    <div>
+                      <div style="font-size:13px; font-weight:700;">${escapeHtml(item.name)}</div>
+                      <div class="ext-meta">
+                        <span>${escapeHtml(item.id)}</span>
+                        <span>v${escapeHtml(item.version)}</span>
+                        <span>by ${escapeHtml(item.author)}</span>
+                        ${statusBadge}
+                      </div>
+                    </div>
+                    <label class="switch">
+                      <input type="checkbox" data-ext-toggle="${escapeHtml(item.id)}" ${item.enabled ? 'checked' : ''} />
+                      <span class="slider"></span>
+                    </label>
+                  </div>
+                  <div class="ext-desc">${escapeHtml(item.description)}</div>
+                  <div class="row" style="justify-content:flex-end;">
+                    <button class="btn" data-ext-source="${escapeHtml(item.id)}">View Source</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    this.bodyEl.innerHTML = `
+      ${noticeHtml}
+      <div class="row">
+        <button class="btn primary" data-action="open-folder">Open ${isPlugin ? 'Plugins' : 'Themes'} Folder</button>
+        <button class="btn" data-action="refresh-ext">Refresh</button>
+      </div>
+      ${dirLabel ? `<div style="font-size:11px; color:rgba(255,255,255,0.42); word-break:break-all;">${escapeHtml(dirLabel)}</div>` : ''}
+      ${listHtml}
+    `;
+
+    this.bodyEl.querySelector('[data-action="open-folder"]')?.addEventListener('click', () => {
+      void this.bridge.openExtensionsFolder(kind);
+    });
+    this.bodyEl.querySelector('[data-action="refresh-ext"]')?.addEventListener('click', () => {
+      void this.refreshExtensions();
+    });
+
+    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-ext-toggle]'))) {
+      input.addEventListener('change', () => {
+        const id = input.dataset.extToggle!;
+        void this.bridge.toggleExtension(kind, id, input.checked).then((updated) => {
+          this.extensions = updated;
+          this.renderTab();
+        });
+      });
+    }
+
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-ext-source]'))) {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.extSource!;
+        try {
+          const source = await this.bridge.readExtensionSource(kind, id);
+          this.modalTitleEl.textContent = `${id} (${kind})`;
+          this.modalCodeEl.textContent = source;
+          this.modalEl.classList.add('open');
+        } catch (err) {
+          this.modalTitleEl.textContent = `Error reading ${id}`;
+          this.modalCodeEl.textContent = err instanceof Error ? err.message : String(err);
+          this.modalEl.classList.add('open');
+        }
+      });
+    }
+  }
+}
