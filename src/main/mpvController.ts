@@ -146,6 +146,9 @@ export class MpvController {
   private usedDirectCdnUrl = false;
   private streamMode: MpvRuntimeStatus['streamMode'];
   private activeMediaUrl: string | null = null;
+  private activeRawUrl: string | null = null;
+  private activeLoadArgs: string[] | null = null;
+  private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
   private assFontSizePercent = 100;
@@ -569,6 +572,9 @@ export class MpvController {
           // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and 4-conn striped read-ahead)
           if (cmdArgs[1]) {
             const rawUrl = cmdArgs[1];
+            this.activeRawUrl = rawUrl;
+            this.activeLoadArgs = [...cmdArgs];
+            this.retriedDirectFallback = false;
             if (/\/hlsv2\//i.test(rawUrl)) {
               this.streamMode = 'hlsv2';
             } else if (/^http:\/\/(?:127\.0\.0\.1|localhost):11470\//i.test(rawUrl)) {
@@ -600,6 +606,9 @@ export class MpvController {
         } else if (cmdName === 'stop') {
           this.callbacks.onPlaybackStopped?.();
           this.activeMediaUrl = null;
+          this.activeRawUrl = null;
+          this.activeLoadArgs = null;
+          this.retriedDirectFallback = false;
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();
@@ -694,6 +703,27 @@ export class MpvController {
             // Ignore decode error
           }
         }
+        // Automatic safety net: if LocalStreamProxy ever fails to open a stream,
+        // transparently retry once directly against the raw URL before reporting an error!
+        if (
+          reason === 'error' &&
+          this.streamMode === 'direct-proxy' &&
+          !this.retriedDirectFallback &&
+          this.activeRawUrl &&
+          this.activeLoadArgs
+        ) {
+          this.retriedDirectFallback = true;
+          this.streamMode = 'direct';
+          this.usedDirectCdnUrl = false;
+          const retryArgs = [...this.activeLoadArgs];
+          retryArgs[1] = this.activeRawUrl;
+          this.activeMediaUrl = this.activeRawUrl;
+          this.videoReadyEmitted = false;
+          this.hasActiveFile = true;
+          this.runCommand(retryArgs);
+          continue;
+        }
+
         this.hasActiveFile = false;
         this.videoReadyEmitted = false;
         this.emitShellSignal('mpv-event-ended', {

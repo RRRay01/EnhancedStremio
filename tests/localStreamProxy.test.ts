@@ -186,4 +186,25 @@ describe('LocalStreamProxy', () => {
     expect(warmed.bytesWarmed).toBe(2 * 1024 * 1024 + 512 * 1024);
     expect(ep2Upstream.redirectHits).toBe(1);
   });
+
+  it('returns 302 redirect to rawUrl instead of 502 when upstream metadata fails', async () => {
+    const failingServer = http.createServer((_req, res) => {
+      res.writeHead(503);
+      res.end('Temporarily unavailable');
+    });
+    await new Promise<void>((resolve) => failingServer.listen(0, '127.0.0.1', resolve));
+    const addr = failingServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    disposables.push(() => new Promise<void>((resolve) => failingServer.close(() => resolve())));
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const rawUrl = `http://127.0.0.1:${port}/failing.mkv`;
+    const localUrl = proxy.registerStream(rawUrl, true);
+    const res = await fetch(localUrl, { redirect: 'manual' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(rawUrl);
+  });
 });

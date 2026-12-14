@@ -5,10 +5,11 @@ import https from 'node:https';
 const BLOCK_SIZE = 1024 * 1024; // 1 MiB aligned blocks for lower latency & finer parallelism
 const TAIL_PREFETCH_BYTES = 512 * 1024; // 512 KiB tail prefetch for Matroska Cues / Tags / MP4 moov
 const MAX_CACHE_BLOCKS = 24; // 24 x 1 MiB = 24 MiB bounded RAM cache
-const READAHEAD_BLOCKS = 6; // 6 parallel keep-alive connections ahead of read cursor
+const READAHEAD_BLOCKS = 3; // 3 parallel read-ahead blocks (max 4 concurrent connections -> avoids Debrid/CDN 429s)
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
-const UPSTREAM_TIMEOUT_MS = 12_000;
+const UPSTREAM_TIMEOUT_MS = 18_000;
+const MAX_BLOCK_RETRIES = 2;
 
 interface StreamMetadata {
   rawUrl: string;
@@ -747,64 +748,8 @@ export class LocalStreamProxy {
     };
     state.inFlightBlocks.set(blockIdx, inFlight);
 
-    void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, signal)
-      .then(({ res }) => {
-        if (res.statusCode !== 206 && res.statusCode !== 200) {
-          res.resume();
-          inFlight.failed = true;
-          inFlight.done = true;
-          state.inFlightBlocks.delete(blockIdx);
-          notifyWaiters(inFlight);
-          resolvePromise(null);
-          return;
-        }
-
-        const finishSuccess = () => {
-          if (inFlight.done) return;
-          const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
-          const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
-          this.storeBlock(state, blockIdx, trimmed);
-          inFlight.done = true;
-          state.inFlightBlocks.delete(blockIdx);
-          notifyWaiters(inFlight);
-          resolvePromise(trimmed);
-        };
-
-        const finishFail = () => {
-          if (inFlight.done) return;
-          inFlight.failed = true;
-          inFlight.done = true;
-          state.inFlightBlocks.delete(blockIdx);
-          notifyWaiters(inFlight);
-          resolvePromise(null);
-        };
-
-        res.on('data', (chunk: Buffer) => {
-          if (inFlight.done) return;
-          const needed = expectedLen - inFlight.bytesReceived;
-          const slice = chunk.byteLength > needed ? chunk.subarray(0, needed) : chunk;
-          inFlight.chunks.push(slice);
-          inFlight.bytesReceived += slice.byteLength;
-          notifyWaiters(inFlight);
-          if (inFlight.bytesReceived >= expectedLen) {
-            res.destroy();
-            finishSuccess();
-          }
-        });
-        res.on('end', () => {
-          if (!inFlight.done) {
-            if (inFlight.bytesReceived > 0) finishSuccess();
-            else finishFail();
-          }
-        });
-        res.on('error', () => {
-          if (!inFlight.done) {
-            if (inFlight.bytesReceived >= expectedLen) finishSuccess();
-            else finishFail();
-          }
-        });
-      })
-      .catch(() => {
+    const runAttempt = (attempt: number): void => {
+      if (signal.aborted || inFlight.done) {
         if (!inFlight.done) {
           inFlight.failed = true;
           inFlight.done = true;
@@ -812,8 +757,86 @@ export class LocalStreamProxy {
           notifyWaiters(inFlight);
           resolvePromise(null);
         }
-      });
+        return;
+      }
 
+      // Reset partial chunks on retry
+      inFlight.chunks = [];
+      inFlight.bytesReceived = 0;
+
+      const scheduleRetryOrFail = (statusCode?: number) => {
+        if (inFlight.done) return;
+        const canRetry = !signal.aborted && attempt < MAX_BLOCK_RETRIES;
+        if (canRetry) {
+          // If CDN link expired (403/404/410), fall back to rawUrl on retry
+          if (statusCode === 403 || statusCode === 404 || statusCode === 410) {
+            meta.finalUrl = state.rawUrl;
+          }
+          const delayMs = attempt === 0 ? 250 : 650;
+          setTimeout(() => runAttempt(attempt + 1), delayMs);
+          return;
+        }
+        inFlight.failed = true;
+        inFlight.done = true;
+        state.inFlightBlocks.delete(blockIdx);
+        notifyWaiters(inFlight);
+        resolvePromise(null);
+      };
+
+      void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, signal)
+        .then(({ res, finalUrl }) => {
+          const status = res.statusCode ?? 0;
+          if (status !== 206 && status !== 200) {
+            res.resume();
+            scheduleRetryOrFail(status);
+            return;
+          }
+          if (finalUrl && finalUrl !== meta.finalUrl) {
+            meta.finalUrl = finalUrl;
+          }
+
+          const finishSuccess = () => {
+            if (inFlight.done) return;
+            const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
+            const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
+            this.storeBlock(state, blockIdx, trimmed);
+            inFlight.done = true;
+            state.inFlightBlocks.delete(blockIdx);
+            notifyWaiters(inFlight);
+            resolvePromise(trimmed);
+          };
+
+          res.on('data', (chunk: Buffer) => {
+            if (inFlight.done) return;
+            const needed = expectedLen - inFlight.bytesReceived;
+            const slice = chunk.byteLength > needed ? chunk.subarray(0, needed) : chunk;
+            inFlight.chunks.push(slice);
+            inFlight.bytesReceived += slice.byteLength;
+            notifyWaiters(inFlight);
+            if (inFlight.bytesReceived >= expectedLen) {
+              res.destroy();
+              finishSuccess();
+            }
+          });
+          res.on('end', () => {
+            if (!inFlight.done) {
+              if (inFlight.bytesReceived > 0) finishSuccess();
+              else scheduleRetryOrFail();
+            }
+          });
+          res.on('error', () => {
+            if (!inFlight.done) {
+              if (inFlight.bytesReceived >= expectedLen) finishSuccess();
+              else scheduleRetryOrFail();
+            }
+          });
+        })
+        .catch(() => {
+          scheduleRetryOrFail();
+        });
+    };
+
+    runAttempt(0);
     return inFlight;
   }
 
@@ -867,10 +890,18 @@ export class LocalStreamProxy {
       return;
     }
 
+    if (state.abortController.signal.aborted) {
+      state.abortController = new AbortController();
+      state.inFlightBlocks.clear();
+      state.tailPromise = null;
+      state.metaPromise = null;
+    }
+
     const meta = await this.ensureMetadata(state);
     if (!meta) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' });
-      res.end('Failed to resolve upstream stream');
+      // Transparently redirect libmpv to the raw URL instead of failing with 502!
+      res.writeHead(302, { Location: state.rawUrl });
+      res.end();
       return;
     }
 
