@@ -218,6 +218,7 @@ export class StreamPickerService {
     stream: StremioStreamRaw,
     signal?: AbortSignal,
     maxBytes = 8 * 1024 * 1024,
+    options?: { allowDuringPlayback?: boolean; prefetchBlocks?: number },
   ): Promise<{ ok: boolean; bytesPreloaded: number }> {
     try {
       if (stream.infoHash) {
@@ -253,7 +254,11 @@ export class StreamPickerService {
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
         // Prefer LocalStreamProxy prewarm (single-shot 302 resolve + Head & Tail MKV Cues RAM prefetch)
         if (this.localStreamProxy?.canProxyUrl(stream.url)) {
-          const warmed = await this.localStreamProxy.prewarmUrl(stream.url, signal);
+          const warmed = await this.localStreamProxy.prewarmUrl(stream.url, {
+            signal,
+            allowDuringPlayback: options?.allowDuringPlayback,
+            prefetchBlocks: options?.prefetchBlocks,
+          });
           return { ok: warmed.ok, bytesPreloaded: warmed.bytesWarmed };
         }
         if (this.urlResolver) {

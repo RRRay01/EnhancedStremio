@@ -158,4 +158,32 @@ describe('LocalStreamProxy', () => {
     expect(body.equals(payload)).toBe(true);
     expect(upstream.redirectHits).toBe(1);
   });
+
+  it('pre-warms Next Episode (Head + Tail) during active playback when allowDuringPlayback is true', async () => {
+    const size = 3 * 1024 * 1024;
+    const payload = Buffer.alloc(size, 0xab);
+    const ep1Upstream = await createMockUpstream(payload, true);
+    const ep2Upstream = await createMockUpstream(payload, true);
+    disposables.push(() => ep1Upstream.close(), () => ep2Upstream.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    // Episode 1 is actively playing
+    proxy.registerStream(`${ep1Upstream.baseUrl}/resolve/ep1`, true);
+
+    // Passive prewarm without allowDuringPlayback is skipped while Ep 1 is active
+    const skipped = await proxy.prewarmUrl(`${ep2Upstream.baseUrl}/resolve/ep1`);
+    expect(skipped.ok).toBe(false);
+
+    // Next Episode prewarm with allowDuringPlayback=true + prefetchBlocks=2 succeeds
+    const warmed = await proxy.prewarmUrl(`${ep2Upstream.baseUrl}/resolve/ep1`, {
+      allowDuringPlayback: true,
+      prefetchBlocks: 2,
+    });
+    expect(warmed.ok).toBe(true);
+    expect(warmed.bytesWarmed).toBe(2 * 1024 * 1024 + 512 * 1024);
+    expect(ep2Upstream.redirectHits).toBe(1);
+  });
 });

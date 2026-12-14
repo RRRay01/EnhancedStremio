@@ -223,11 +223,12 @@ export class NextEpisodePreloader {
         playerHashUrl: best.playerHashUrl,
       });
 
-      // Warm up the next episode's torrent/HTTP stream into our 5 GB disk cache
+      // Warm up the next episode's torrent/HTTP stream directly into LocalStreamProxy RAM (2 MiB Head + 512 KiB Tail)
       const warm = await this.streamPickerService.prewarmStream(
         best.stream,
         controller.signal,
         8 * 1024 * 1024,
+        { allowDuringPlayback: true, prefetchBlocks: 2 },
       );
       if (controller.signal.aborted) return this.getState();
 

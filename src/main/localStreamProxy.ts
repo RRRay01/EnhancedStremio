@@ -2,10 +2,10 @@ import { randomBytes } from 'node:crypto';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import https from 'node:https';
 
-const BLOCK_SIZE = 2 * 1024 * 1024; // 2 MiB aligned blocks for striped read-ahead
+const BLOCK_SIZE = 1024 * 1024; // 1 MiB aligned blocks for lower latency & finer parallelism
 const TAIL_PREFETCH_BYTES = 512 * 1024; // 512 KiB tail prefetch for Matroska Cues / Tags / MP4 moov
-const MAX_CACHE_BLOCKS = 12; // 12 x 2 MiB = 24 MiB bounded RAM cache
-const READAHEAD_BLOCKS = 4; // 4 parallel keep-alive connections ahead of read cursor
+const MAX_CACHE_BLOCKS = 24; // 24 x 1 MiB = 24 MiB bounded RAM cache
+const READAHEAD_BLOCKS = 6; // 6 parallel keep-alive connections ahead of read cursor
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
 const UPSTREAM_TIMEOUT_MS = 12_000;
@@ -20,17 +20,32 @@ interface StreamMetadata {
   resolvedAt: number;
 }
 
+interface InFlightBlock {
+  chunks: Buffer[];
+  bytesReceived: number;
+  done: boolean;
+  failed: boolean;
+  waiters: Set<() => void>;
+  promise: Promise<Buffer | null>;
+}
+
 interface ActiveStreamState {
   id: string;
   rawUrl: string;
   meta: StreamMetadata | null;
   metaPromise: Promise<StreamMetadata | null> | null;
-  blocks: Map<number, Buffer>; // blockIndex -> Buffer
-  inFlightBlocks: Map<number, Promise<Buffer | null>>;
+  blocks: Map<number, Buffer>; // blockIndex -> completed Buffer
+  inFlightBlocks: Map<number, InFlightBlock>;
   tailStart: number;
   tailBuffer: Buffer | null;
   tailPromise: Promise<Buffer | null> | null;
   abortController: AbortController;
+}
+
+export interface PrewarmOptions {
+  signal?: AbortSignal;
+  allowDuringPlayback?: boolean;
+  prefetchBlocks?: number;
 }
 
 function isHttpUrl(url: string): boolean {
@@ -71,7 +86,6 @@ function parseRangeHeader(
   let start: number;
   let end: number;
   if (m[1] === '' && m[2] !== '') {
-    // Suffix range: bytes=-500
     const suffix = Number(m[2]);
     if (!Number.isFinite(suffix) || suffix <= 0) return null;
     start = Math.max(0, totalSize - suffix);
@@ -89,13 +103,42 @@ function parseRangeHeader(
   return { start, end, isRange: true };
 }
 
+function notifyWaiters(inFlight: InFlightBlock): void {
+  if (inFlight.waiters.size === 0) return;
+  const fns = Array.from(inFlight.waiters);
+  inFlight.waiters.clear();
+  for (const fn of fns) fn();
+}
+
+function sliceInFlight(inFlight: InFlightBlock, startOffset: number, maxLen: number): Buffer {
+  const available = Math.min(inFlight.bytesReceived - startOffset, maxLen);
+  if (available <= 0) return Buffer.alloc(0);
+
+  const out = Buffer.allocUnsafe(available);
+  let written = 0;
+  let pos = 0;
+  for (const chunk of inFlight.chunks) {
+    const chunkEnd = pos + chunk.byteLength;
+    if (chunkEnd > startOffset) {
+      const srcStart = Math.max(0, startOffset - pos);
+      const toCopy = Math.min(chunk.byteLength - srcStart, available - written);
+      chunk.copy(out, written, srcStart, srcStart + toCopy);
+      written += toCopy;
+      if (written >= available) break;
+    }
+    pos = chunkEnd;
+  }
+  return written === available ? out : out.subarray(0, written);
+}
+
 /**
  * Local IPv4-forced, keep-alive Fast Stream Proxy bound strictly to 127.0.0.1.
  *
- * Solves 3 real-world bottlenecks for libmpv on Debrid/TorBox streams:
+ * Solves 4 real-world bottlenecks for libmpv on Debrid/TorBox streams:
  * 1. Single-shot 302 redirect resolution: addon/TorBox `requestdl` runs ONCE instead of on every MKV seek.
- * 2. Parallel Head (2 MiB) + Tail (512 KiB) prefetch: MKV Cues seek & rewind hit RAM in <1 ms.
- * 3. IPv4 keep-alive + 4-connection striped read-ahead: bypasses broken ISP IPv6 and boosts single-connection CDN throughput.
+ * 2. Zero-wait live streaming of in-flight blocks (including Block 0): first bytes reach libmpv immediately.
+ * 3. Parallel Head + Tail (512 KiB) prefetch: MKV Cues seek & rewind hit RAM in <1 ms.
+ * 4. IPv4 keep-alive + 6-connection striped 1 MiB read-ahead: bypasses broken ISP IPv6 and speeds up anime font/cluster loading.
  */
 export class LocalStreamProxy {
   private readonly sessionToken = randomBytes(24).toString('hex');
@@ -103,13 +146,13 @@ export class LocalStreamProxy {
     family: 4,
     keepAlive: true,
     keepAliveMsecs: 15_000,
-    maxSockets: 16,
+    maxSockets: 24,
   });
   private readonly httpsAgent = new https.Agent({
     family: 4,
     keepAlive: true,
     keepAliveMsecs: 15_000,
-    maxSockets: 16,
+    maxSockets: 24,
   });
 
   private server: Server | null = null;
@@ -127,7 +170,6 @@ export class LocalStreamProxy {
     const srv = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
-    // Allow long-lived playback connections without premature idle timeouts
     srv.keepAliveTimeout = 60_000;
     srv.headersTimeout = 65_000;
 
@@ -154,9 +196,6 @@ export class LocalStreamProxy {
     return this.port;
   }
 
-  /**
-   * Returns true if the URL is a remote non-playlist HTTP(S) media URL eligible for local fast-proxying.
-   */
   canProxyUrl(rawUrl: string): boolean {
     return (
       Boolean(this.server && this.port > 0) &&
@@ -166,10 +205,6 @@ export class LocalStreamProxy {
     );
   }
 
-  /**
-   * Registers a remote URL and returns its local `http://127.0.0.1:<port>/s/<token>/<id>` URL.
-   * Immediately kicks off single-shot redirect resolution + Head/Tail prefetch in the background.
-   */
   registerStream(rawUrl: string, markAsActive = true): string {
     if (!this.canProxyUrl(rawUrl)) return rawUrl;
 
@@ -207,21 +242,28 @@ export class LocalStreamProxy {
       this.activeStreamId = id;
     }
 
-    // Kick off resolution + Head/Tail prefetch immediately
     void this.ensureMetadata(state);
 
     return `http://127.0.0.1:${this.port}/s/${this.sessionToken}/${id}`;
   }
 
   /**
-   * Pre-resolves a remote URL (e.g. Continue Watching #1, Details #1, or Hover) and prefetches
-   * its opening block + trailing 512 KiB MKV Cues into RAM before the user clicks Play.
+   * Pre-resolves a remote URL (Continue Watching, Details #1, or Next Episode) and prefetches
+   * its opening block(s) + trailing 512 KiB MKV Cues into RAM before the user clicks Play.
    */
-  async prewarmUrl(rawUrl: string, signal?: AbortSignal): Promise<{ ok: boolean; finalUrl?: string; bytesWarmed: number }> {
+  async prewarmUrl(
+    rawUrl: string,
+    opts?: AbortSignal | PrewarmOptions,
+  ): Promise<{ ok: boolean; finalUrl?: string; bytesWarmed: number }> {
     if (!this.canProxyUrl(rawUrl)) return { ok: false, bytesWarmed: 0 };
 
-    // Do not compete with an actively playing stream
-    if (this.activeStreamId) {
+    const normalized: PrewarmOptions =
+      opts && typeof (opts as AbortSignal).aborted === 'boolean'
+        ? { signal: opts as AbortSignal }
+        : ((opts as PrewarmOptions | undefined) ?? {});
+
+    // Avoid competing with active playback unless explicitly allowed (e.g. Next Episode during outro)
+    if (this.activeStreamId && !normalized.allowDuringPlayback) {
       const existingId = this.urlToId.get(rawUrl);
       if (existingId !== this.activeStreamId) {
         return { ok: false, bytesWarmed: 0 };
@@ -238,25 +280,44 @@ export class LocalStreamProxy {
         state.abortController.abort();
       }
     };
-    signal?.addEventListener('abort', onExternalAbort, { once: true });
+    normalized.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     try {
       const meta = await this.ensureMetadata(state);
       if (!meta) return { ok: false, bytesWarmed: 0 };
+
+      // Await Block 0 completion (or existing cached block 0)
+      const inFlight0 = state.inFlightBlocks.get(0);
+      if (inFlight0) await inFlight0.promise;
       let bytesWarmed = state.blocks.get(0)?.byteLength ?? 0;
+
+      // Optionally prefetch extra opening blocks (e.g. 2 MiB for Next Episode binge start)
+      const extraBlocks = Math.max(0, Math.min(4, (normalized.prefetchBlocks ?? 1) - 1));
+      if (extraBlocks > 0 && meta.acceptRanges && meta.totalSize) {
+        const extraPromises: Array<Promise<Buffer | null>> = [];
+        for (let b = 1; b <= extraBlocks; b++) {
+          if (b * BLOCK_SIZE < meta.totalSize) {
+            const inf = this.startBlockFetch(state, meta, b);
+            if (inf) extraPromises.push(inf.promise);
+          }
+        }
+        const results = await Promise.all(extraPromises);
+        for (const buf of results) {
+          if (buf) bytesWarmed += buf.byteLength;
+        }
+      }
+
       if (meta.acceptRanges && meta.totalSize && meta.totalSize > TAIL_PREFETCH_BYTES) {
         const tail = await this.ensureTail(state, meta);
         bytesWarmed += tail?.byteLength ?? 0;
       }
+
       return { ok: true, finalUrl: meta.finalUrl, bytesWarmed };
     } finally {
-      signal?.removeEventListener('abort', onExternalAbort);
+      normalized.signal?.removeEventListener('abort', onExternalAbort);
     }
   }
 
-  /**
-   * Aborts any background/active upstream sockets (called on `mpv-command stop` or before a new stream).
-   */
   abortActiveStream(): void {
     if (this.activeStreamId) {
       this.abortStreamById(this.activeStreamId);
@@ -264,9 +325,6 @@ export class LocalStreamProxy {
     }
   }
 
-  /**
-   * Aborts all background prewarm streams except the currently active playback stream.
-   */
   abortBackgroundPrewarms(): void {
     for (const [id] of this.streams) {
       if (id !== this.activeStreamId) {
@@ -299,13 +357,17 @@ export class LocalStreamProxy {
     const state = this.streams.get(id);
     if (!state) return;
     state.abortController.abort();
+    for (const inf of state.inFlightBlocks.values()) {
+      inf.failed = true;
+      inf.done = true;
+      notifyWaiters(inf);
+    }
     state.inFlightBlocks.clear();
     state.tailPromise = null;
     state.metaPromise = null;
   }
 
   private evictOldStreams(keepId: string): void {
-    // Keep at most 4 recent streams in metadata/RAM cache so memory stays strictly bounded
     const maxStreams = 4;
     if (this.streams.size <= maxStreams) return;
     for (const [id, st] of this.streams) {
@@ -319,10 +381,6 @@ export class LocalStreamProxy {
     }
   }
 
-  /**
-   * Low-level IPv4-forced HTTP(S) GET that manually follows redirects up to MAX_REDIRECTS
-   * so we capture the exact final CDN URL on the very first request.
-   */
   private openUpstreamRange(
     startUrl: string,
     rangeHeader: string | undefined,
@@ -426,7 +484,6 @@ export class LocalStreamProxy {
       });
       res.on('end', () => resolve(Buffer.concat(chunks, total)));
       res.on('error', (err) => {
-        // Ignore expected premature destroy when maxBytes reached
         if (maxBytes !== undefined && total >= maxBytes) {
           resolve(Buffer.concat(chunks, total).subarray(0, maxBytes));
         } else {
@@ -434,6 +491,88 @@ export class LocalStreamProxy {
         }
       });
     });
+  }
+
+  /**
+   * Attaches a live IncomingMessage to an InFlightBlock so handleRequest can stream chunks
+   * to libmpv immediately as they arrive (zero store-and-forward wait!) while filling the RAM cache.
+   */
+  private attachLiveBlock(
+    state: ActiveStreamState,
+    blockIdx: number,
+    res: IncomingMessage,
+    expectedLen: number,
+  ): InFlightBlock {
+    let resolvePromise!: (buf: Buffer | null) => void;
+    const promise = new Promise<Buffer | null>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    const inFlight: InFlightBlock = {
+      chunks: [],
+      bytesReceived: 0,
+      done: false,
+      failed: false,
+      waiters: new Set(),
+      promise,
+    };
+    state.inFlightBlocks.set(blockIdx, inFlight);
+
+    const finishSuccess = () => {
+      if (inFlight.done) return;
+      const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
+      const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
+      this.storeBlock(state, blockIdx, trimmed);
+      inFlight.done = true;
+      state.inFlightBlocks.delete(blockIdx);
+      notifyWaiters(inFlight);
+      resolvePromise(trimmed);
+    };
+
+    const finishFail = () => {
+      if (inFlight.done) return;
+      inFlight.failed = true;
+      inFlight.done = true;
+      state.inFlightBlocks.delete(blockIdx);
+      notifyWaiters(inFlight);
+      resolvePromise(null);
+    };
+
+    res.on('data', (chunk: Buffer) => {
+      if (inFlight.done) return;
+      const needed = expectedLen - inFlight.bytesReceived;
+      const slice = chunk.byteLength > needed ? chunk.subarray(0, needed) : chunk;
+      inFlight.chunks.push(slice);
+      inFlight.bytesReceived += slice.byteLength;
+      notifyWaiters(inFlight);
+
+      if (inFlight.bytesReceived >= expectedLen) {
+        res.destroy();
+        finishSuccess();
+      }
+    });
+
+    res.on('end', () => {
+      if (!inFlight.done) {
+        if (inFlight.bytesReceived > 0) {
+          finishSuccess();
+        } else {
+          finishFail();
+        }
+      }
+    });
+
+    res.on('error', () => {
+      if (!inFlight.done) {
+        if (inFlight.bytesReceived >= expectedLen) {
+          finishSuccess();
+        } else {
+          finishFail();
+        }
+      }
+    });
+
+    return inFlight;
   }
 
   private async ensureMetadata(state: ActiveStreamState): Promise<StreamMetadata | null> {
@@ -445,7 +584,6 @@ export class LocalStreamProxy {
     const signal = state.abortController.signal;
     const task = (async (): Promise<StreamMetadata | null> => {
       try {
-        // Probe with Range: bytes=0-(BLOCK_SIZE-1) so we resolve 302 redirects AND populate Block 0 in ONE RTT!
         const { res, finalUrl } = await this.openUpstreamRange(
           state.rawUrl,
           `bytes=0-${BLOCK_SIZE - 1}`,
@@ -486,26 +624,22 @@ export class LocalStreamProxy {
         state.meta = meta;
 
         if (acceptRanges && totalSize !== null) {
-          // Immediately start parallel tail prefetch for MKV Cues while reading Block 0!
+          // Immediately start parallel tail prefetch for MKV Cues
           if (totalSize > BLOCK_SIZE) {
             void this.ensureTail(state, meta);
           }
 
+          // Stream Block 0 live as chunks arrive (zero store-and-forward wait!)
           if (status === 206) {
-            // Read Block 0 directly from this response (zero wasted bytes!)
-            const block0Promise = this.readStreamToBuffer(res, Math.min(BLOCK_SIZE, totalSize))
-              .then((buf) => {
-                this.storeBlock(state, 0, buf);
-                return buf;
-              })
-              .catch(() => null)
-              .finally(() => {
-                state.inFlightBlocks.delete(0);
-              });
-            state.inFlightBlocks.set(0, block0Promise);
+            this.attachLiveBlock(state, 0, res, Math.min(BLOCK_SIZE, totalSize));
           } else {
-            // Upstream returned 200 instead of 206; drain/abort so we don't download entire file
             res.destroy();
+          }
+
+          // If this is the active playback stream, immediately kick off 6-connection parallel read-ahead
+          // for Blocks 1..6 so embedded anime fonts & opening video clusters arrive concurrently!
+          if (this.activeStreamId === state.id) {
+            this.triggerReadahead(state, meta, 0);
           }
         } else {
           res.destroy();
@@ -524,11 +658,9 @@ export class LocalStreamProxy {
   }
 
   private storeBlock(state: ActiveStreamState, blockIdx: number, buf: Buffer): void {
-    // Refresh LRU order
     state.blocks.delete(blockIdx);
     state.blocks.set(blockIdx, buf);
     while (state.blocks.size > MAX_CACHE_BLOCKS) {
-      // Keep block 0 (MKV header) if possible when evicting
       let evictKey: number | undefined;
       for (const k of state.blocks.keys()) {
         if (k !== 0) {
@@ -584,52 +716,105 @@ export class LocalStreamProxy {
     return task;
   }
 
-  private fetchBlock(
+  private startBlockFetch(
     state: ActiveStreamState,
     meta: StreamMetadata,
     blockIdx: number,
-  ): Promise<Buffer | null> {
-    const cached = state.blocks.get(blockIdx);
-    if (cached) {
-      // Refresh LRU position
-      state.blocks.delete(blockIdx);
-      state.blocks.set(blockIdx, cached);
-      return Promise.resolve(cached);
-    }
-
+  ): InFlightBlock | null {
+    if (state.blocks.has(blockIdx)) return null;
     const existing = state.inFlightBlocks.get(blockIdx);
     if (existing) return existing;
 
     const totalSize = meta.totalSize!;
     const start = blockIdx * BLOCK_SIZE;
-    if (start >= totalSize) return Promise.resolve(null);
+    if (start >= totalSize) return null;
     const end = Math.min(start + BLOCK_SIZE - 1, totalSize - 1);
     const expectedLen = end - start + 1;
     const signal = state.abortController.signal;
 
-    const task = (async (): Promise<Buffer | null> => {
-      try {
-        const { res } = await this.openUpstreamRange(
-          meta.finalUrl,
-          `bytes=${start}-${end}`,
-          signal,
-        );
+    let resolvePromise!: (buf: Buffer | null) => void;
+    const promise = new Promise<Buffer | null>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    const inFlight: InFlightBlock = {
+      chunks: [],
+      bytesReceived: 0,
+      done: false,
+      failed: false,
+      waiters: new Set(),
+      promise,
+    };
+    state.inFlightBlocks.set(blockIdx, inFlight);
+
+    void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, signal)
+      .then(({ res }) => {
         if (res.statusCode !== 206 && res.statusCode !== 200) {
           res.resume();
-          return null;
+          inFlight.failed = true;
+          inFlight.done = true;
+          state.inFlightBlocks.delete(blockIdx);
+          notifyWaiters(inFlight);
+          resolvePromise(null);
+          return;
         }
-        const buf = await this.readStreamToBuffer(res, expectedLen);
-        this.storeBlock(state, blockIdx, buf);
-        return buf;
-      } catch {
-        return null;
-      } finally {
-        state.inFlightBlocks.delete(blockIdx);
-      }
-    })();
 
-    state.inFlightBlocks.set(blockIdx, task);
-    return task;
+        const finishSuccess = () => {
+          if (inFlight.done) return;
+          const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
+          const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
+          this.storeBlock(state, blockIdx, trimmed);
+          inFlight.done = true;
+          state.inFlightBlocks.delete(blockIdx);
+          notifyWaiters(inFlight);
+          resolvePromise(trimmed);
+        };
+
+        const finishFail = () => {
+          if (inFlight.done) return;
+          inFlight.failed = true;
+          inFlight.done = true;
+          state.inFlightBlocks.delete(blockIdx);
+          notifyWaiters(inFlight);
+          resolvePromise(null);
+        };
+
+        res.on('data', (chunk: Buffer) => {
+          if (inFlight.done) return;
+          const needed = expectedLen - inFlight.bytesReceived;
+          const slice = chunk.byteLength > needed ? chunk.subarray(0, needed) : chunk;
+          inFlight.chunks.push(slice);
+          inFlight.bytesReceived += slice.byteLength;
+          notifyWaiters(inFlight);
+          if (inFlight.bytesReceived >= expectedLen) {
+            res.destroy();
+            finishSuccess();
+          }
+        });
+        res.on('end', () => {
+          if (!inFlight.done) {
+            if (inFlight.bytesReceived > 0) finishSuccess();
+            else finishFail();
+          }
+        });
+        res.on('error', () => {
+          if (!inFlight.done) {
+            if (inFlight.bytesReceived >= expectedLen) finishSuccess();
+            else finishFail();
+          }
+        });
+      })
+      .catch(() => {
+        if (!inFlight.done) {
+          inFlight.failed = true;
+          inFlight.done = true;
+          state.inFlightBlocks.delete(blockIdx);
+          notifyWaiters(inFlight);
+          resolvePromise(null);
+        }
+      });
+
+    return inFlight;
   }
 
   private triggerReadahead(state: ActiveStreamState, meta: StreamMetadata, fromBlock: number): void {
@@ -639,9 +824,31 @@ export class LocalStreamProxy {
       const idx = fromBlock + offset;
       if (idx >= totalBlocks) break;
       if (!state.blocks.has(idx) && !state.inFlightBlocks.has(idx)) {
-        void this.fetchBlock(state, meta, idx);
+        this.startBlockFetch(state, meta, idx);
       }
     }
+  }
+
+  private async writeChunkWithBackpressure(
+    res: ServerResponse,
+    chunk: Buffer,
+    isClientClosed: () => boolean,
+  ): Promise<boolean> {
+    if (isClientClosed() || res.destroyed) return false;
+    const ok = res.write(chunk);
+    if (ok) return true;
+    return await new Promise<boolean>((resolve) => {
+      const onDrain = () => {
+        res.removeListener('close', onClose);
+        resolve(!isClientClosed() && !res.destroyed);
+      };
+      const onClose = () => {
+        res.removeListener('drain', onDrain);
+        resolve(false);
+      };
+      res.once('drain', onDrain);
+      res.once('close', onClose);
+    });
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -667,7 +874,6 @@ export class LocalStreamProxy {
       return;
     }
 
-    // Fallback: non-Range or playlist stream -> pipe directly from resolved finalUrl
     if (!meta.acceptRanges || meta.totalSize === null) {
       await this.pipeDirect(meta.finalUrl, req, res);
       return;
@@ -702,7 +908,7 @@ export class LocalStreamProxy {
       ...(isRange ? { 'Content-Range': `bytes ${start}-${end}/${totalSize}` } : {}),
     });
 
-    // Fast path: serve MKV Cues / Tail seeks directly from our prefetched 512 KiB tail buffer in <1 ms!
+    // Fast path: serve MKV Cues / Tail seeks directly from prefetched 512 KiB tail buffer in <1 ms!
     if (
       state.tailBuffer &&
       state.tailStart >= 0 &&
@@ -710,12 +916,10 @@ export class LocalStreamProxy {
       end < state.tailStart + state.tailBuffer.byteLength
     ) {
       const sliceStart = start - state.tailStart;
-      const sliceEnd = sliceStart + length;
-      res.end(state.tailBuffer.subarray(sliceStart, sliceEnd));
+      res.end(state.tailBuffer.subarray(sliceStart, sliceStart + length));
       return;
     }
 
-    // If tail prefetch is still in-flight and this request falls inside the tail window, await it!
     if (
       state.tailPromise &&
       totalSize > TAIL_PREFETCH_BYTES &&
@@ -733,46 +937,96 @@ export class LocalStreamProxy {
     req.on('close', () => {
       clientClosed = true;
     });
+    const isClosed = () => clientClosed || res.destroyed;
 
     let cursor = start;
-    while (cursor <= end && !clientClosed && !res.destroyed) {
+    while (cursor <= end && !isClosed()) {
       const blockIdx = Math.floor(cursor / BLOCK_SIZE);
       const blockOffset = cursor - blockIdx * BLOCK_SIZE;
+      const blockLen = Math.min(BLOCK_SIZE, totalSize - blockIdx * BLOCK_SIZE);
+      const wantFromBlock = Math.min(end - cursor + 1, blockLen - blockOffset);
 
-      // Kick off 4-connection parallel striped read-ahead behind the read cursor
+      // Keep 6 parallel 1 MiB blocks racing ahead of the read cursor
       this.triggerReadahead(state, meta, blockIdx);
 
-      const block = await this.fetchBlock(state, meta, blockIdx);
-      if (!block || clientClosed || res.destroyed) {
-        if (!res.writableEnded) res.destroy();
-        return;
+      // 1) Completed block in RAM cache -> write immediately
+      const cached = state.blocks.get(blockIdx);
+      if (cached) {
+        state.blocks.delete(blockIdx);
+        state.blocks.set(blockIdx, cached);
+        const take = Math.min(wantFromBlock, cached.byteLength - blockOffset);
+        if (take <= 0) {
+          if (!res.writableEnded) res.destroy();
+          return;
+        }
+        const ok = await this.writeChunkWithBackpressure(
+          res,
+          cached.subarray(blockOffset, blockOffset + take),
+          isClosed,
+        );
+        if (!ok) return;
+        cursor += take;
+        continue;
       }
 
-      const remaining = end - cursor + 1;
-      const available = block.byteLength - blockOffset;
-      if (available <= 0) {
-        if (!res.writableEnded) res.destroy();
-        return;
+      // 2) Live in-flight block -> stream chunks straight to libmpv as they arrive!
+      const inFlight = this.startBlockFetch(state, meta, blockIdx);
+      if (!inFlight) {
+        // Race: block finished between cache check and startBlockFetch; loop will hit cache
+        continue;
       }
 
-      const take = Math.min(remaining, available);
-      const chunk = block.subarray(blockOffset, blockOffset + take);
-      const ok = res.write(chunk);
-      cursor += take;
+      let localOff = blockOffset;
+      const targetEndOff = blockOffset + wantFromBlock;
+      while (localOff < targetEndOff && !isClosed()) {
+        if (inFlight.bytesReceived > localOff) {
+          const chunk = sliceInFlight(inFlight, localOff, targetEndOff - localOff);
+          if (chunk.byteLength > 0) {
+            const ok = await this.writeChunkWithBackpressure(res, chunk, isClosed);
+            if (!ok) return;
+            localOff += chunk.byteLength;
+            cursor += chunk.byteLength;
+            continue;
+          }
+        }
 
-      if (!ok && cursor <= end && !clientClosed && !res.destroyed) {
+        if (inFlight.done) {
+          if (inFlight.failed) {
+            if (!res.writableEnded) res.destroy();
+            return;
+          }
+          // Block finished; check if remaining bytes are now in completed cache
+          const doneBuf = state.blocks.get(blockIdx);
+          if (doneBuf && doneBuf.byteLength > localOff) {
+            const take = Math.min(targetEndOff - localOff, doneBuf.byteLength - localOff);
+            const ok = await this.writeChunkWithBackpressure(
+              res,
+              doneBuf.subarray(localOff, localOff + take),
+              isClosed,
+            );
+            if (!ok) return;
+            localOff += take;
+            cursor += take;
+          } else {
+            if (!res.writableEnded) res.destroy();
+            return;
+          }
+          break;
+        }
+
+        // Wait for the very next network chunk (or client close)
         await new Promise<void>((resolve) => {
-          const onDrain = () => {
-            res.removeListener('close', onClose);
+          const onWake = () => {
+            req.removeListener('close', onClose);
             resolve();
           };
           const onClose = () => {
-            res.removeListener('drain', onDrain);
+            inFlight.waiters.delete(onWake);
             clientClosed = true;
             resolve();
           };
-          res.once('drain', onDrain);
-          res.once('close', onClose);
+          inFlight.waiters.add(onWake);
+          req.once('close', onClose);
         });
       }
     }
