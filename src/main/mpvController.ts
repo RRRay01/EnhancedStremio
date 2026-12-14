@@ -284,7 +284,9 @@ export class MpvController {
 
       this.bindings = bindings;
       this.ctx = ctx;
-      this.mpvVersion = this.getPropString('mpv-version') ?? '0.41.0';
+      const rawMpvVersion = this.getPropString('mpv-version') ?? '0.41.0';
+      const semverMatch = /(\d+\.\d+\.\d+)/.exec(rawMpvVersion);
+      this.mpvVersion = semverMatch ? semverMatch[1] : rawMpvVersion;
       this.ffmpegVersion = this.getPropString('ffmpeg-version') ?? '';
       this.startEventLoop();
       return true;
@@ -405,6 +407,14 @@ export class MpvController {
       case 'mpv-observe-prop': {
         if (typeof payload === 'string' && payload.length > 0) {
           this.observedProps.add(payload);
+          if (payload === 'mpv-version' && this.mpvVersion) {
+            this.lastEmittedRaw.set(payload, this.mpvVersion);
+            this.emitShellSignal('mpv-prop-change', {
+              name: 'mpv-version',
+              data: this.mpvVersion,
+            });
+            break;
+          }
           const raw = this.getPropString(payload);
           if (raw !== null) {
             this.lastEmittedRaw.set(payload, raw);
@@ -616,6 +626,7 @@ export class MpvController {
     if (!this.ctx) return;
 
     for (const prop of this.observedProps) {
+      if (prop === 'mpv-version') continue;
       const raw = this.getPropString(prop);
       const prev = this.lastEmittedRaw.get(prop);
       if (raw !== prev) {

@@ -737,6 +737,10 @@ async function createMainWindow(
         },
       });
 
+  // Assign mainWindow BEFORE win.loadURL() so preload's synchronous `se:mpv:isShellActive`
+  // check and ShellTransport IPC messages match mainWindow.webContents immediately!
+  mainWindow = win;
+
   if (mpvReady && hostWin) {
     const syncOverlayBounds = () => {
       if (!hostWin || hostWin.isDestroyed() || win.isDestroyed()) return;
