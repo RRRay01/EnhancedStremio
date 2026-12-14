@@ -757,6 +757,7 @@ async function createMainWindow(
     const syncOverlayBounds = () => {
       if (!hostWin || hostWin.isDestroyed() || win.isDestroyed()) return;
       if (hostWin.isMinimized()) return;
+      mpvController?.hideHostOccluders();
       const content = hostWin.getContentBounds();
       if (content.width > 0 && content.height > 0) {
         win.setBounds(content, false);

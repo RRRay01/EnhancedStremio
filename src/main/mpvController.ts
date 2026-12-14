@@ -118,6 +118,8 @@ interface KoffiMpvBindings {
 export class MpvController {
   private bindings: KoffiMpvBindings | null = null;
   private ctx: unknown = null;
+  private hostHwnd: bigint | null = null;
+  private hideOccludersFn: ((hwnd: bigint) => void) | null = null;
   private dllPath: string | null = null;
   private initError: string | undefined;
   private mpvVersion: string | undefined;
@@ -192,6 +194,21 @@ export class MpvController {
     return Boolean(this.ctx);
   }
 
+  /**
+   * Hides Chromium's internal `Chrome_RenderWidgetHostHWND` and `Intermediate D3D Window`
+   * child HWNDs inside the Electron host BrowserWindow so they never paint solid `#000000`
+   * over libmpv's DXGI flip-model swapchain (safe to re-call on resize/fullscreen/restore).
+   */
+  hideHostOccluders(): void {
+    if (this.hostHwnd !== null && this.hideOccludersFn) {
+      try {
+        this.hideOccludersFn(this.hostHwnd);
+      } catch {
+        // Ignore Win32 call failures on teardown
+      }
+    }
+  }
+
   attachToWindowHandle(nativeWindowHandle: Buffer): boolean {
     if (!this.enabledBySetting || !this.dllPath) return false;
     if (this.ctx) return true;
@@ -246,6 +263,39 @@ export class MpvController {
         nativeWindowHandle.length >= 8
           ? nativeWindowHandle.readBigUInt64LE(0)
           : BigInt(nativeWindowHandle.readUInt32LE(0));
+
+      // Prepare Win32 helper to hide Chromium's child HWNDs inside hostWin so libmpv's
+      // gpu-next D3D11 swapchain is never occluded by Chromium's solid black D3D surface.
+      try {
+        const user32 = koffi.load('user32.dll');
+        const FindWindowExW = user32.func(
+          'void* __stdcall FindWindowExW(void*, void*, const char16*, const char16*)',
+        );
+        const GetClassNameW = user32.func('int __stdcall GetClassNameW(void*, uint16*, int)');
+        const ShowWindow = user32.func('bool __stdcall ShowWindow(void*, int)');
+        this.hostHwnd = hwnd;
+        this.hideOccludersFn = (parentHwnd: bigint) => {
+          let child: unknown = null;
+          for (let i = 0; i < 16; i++) {
+            child = FindWindowExW(parentHwnd, child, null, null);
+            if (!child) break;
+            const clsBuf = new Uint16Array(128);
+            const len = GetClassNameW(child, clsBuf, 128);
+            if (len > 0) {
+              const clsName = Buffer.from(clsBuf.buffer, 0, len * 2).toString('utf16le');
+              if (
+                clsName.includes('Intermediate D3D') ||
+                clsName.includes('Chrome_RenderWidgetHostHWND')
+              ) {
+                ShowWindow(child, 0); // SW_HIDE
+              }
+            }
+          }
+        };
+        this.hideHostOccluders();
+      } catch {
+        // Non-fatal fallback
+      }
 
       bindings.mpv_set_option_string(ctx, 'wid', hwnd.toString());
       bindings.mpv_set_option_string(ctx, 'vo', 'gpu-next,gpu');
@@ -630,6 +680,7 @@ export class MpvController {
     const durationRaw = this.getPropString('duration');
     if (videoParamsRaw && durationRaw && Number(durationRaw) > 0) {
       this.videoReadyEmitted = true;
+      this.hideHostOccluders();
       if (this.loadStartedAt > 0) {
         this.lastLoadMs = Date.now() - this.loadStartedAt;
       }
