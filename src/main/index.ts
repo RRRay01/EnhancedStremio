@@ -14,6 +14,7 @@ import { NextEpisodePreloader } from './nextEpisodePreloader';
 import { SettingsStore } from './settingsStore';
 import { SkipSegmentService } from './skipSegmentService';
 import { StreamPickerService } from './streamPickerService';
+import { StreamUrlResolver } from './streamUrlResolver';
 import { StremioDataService } from './stremioDataService';
 import { StreamingServerManager } from './streamingServerManager';
 import { UpdaterService } from './updaterService';
@@ -115,6 +116,7 @@ let stopWatchingExtensions: (() => void) | null = null;
 let streamingServerManager: StreamingServerManager | null = null;
 let updaterService: UpdaterService | null = null;
 let mpvController: MpvController | null = null;
+let streamUrlResolver: StreamUrlResolver | null = null;
 let streamPickerService: StreamPickerService | null = null;
 let nextEpisodePreloader: NextEpisodePreloader | null = null;
 let hasAttemptedInitialHydration = false;
@@ -249,6 +251,7 @@ async function syncAndBroadcastLibrary(
   if (win && !win.isDestroyed()) {
     win.webContents.send('se:library:changed', snapshot);
   }
+  void streamPickerService?.prewarmContinueWatching(snapshot);
   return snapshot;
 }
 
@@ -650,6 +653,10 @@ async function createMainWindow(
       onQuitRequest: () => {
         app.quit();
       },
+      onPlaybackStarting: () => {
+        streamPickerService?.abortBackgroundProbes();
+      },
+      resolveCachedUrl: (rawUrl) => streamUrlResolver?.getCachedFinalUrl(rawUrl) ?? null,
     },
     settings.player.useLibmpv,
     settings.player.hardwareDecoding,
@@ -885,11 +892,13 @@ app.whenReady().then(async () => {
   const skipService = new SkipSegmentService();
   const stremioDataService = new StremioDataService(userDataDir, skipService);
   streamingServerManager = new StreamingServerManager(userDataDir);
+  streamUrlResolver = new StreamUrlResolver();
   streamPickerService = new StreamPickerService(
     userDataDir,
     settingsStore,
     stremioDataService,
     () => Boolean(mpvController?.isInitialized()),
+    streamUrlResolver,
   );
   nextEpisodePreloader = new NextEpisodePreloader(
     streamPickerService,
@@ -919,7 +928,9 @@ app.whenReady().then(async () => {
 
   // Start local import & cloud sync immediately during initialization
   stremioDataService.refreshLocalImport();
-  void stremioDataService.sync();
+  void stremioDataService.sync().then((snapshot) => {
+    void streamPickerService?.prewarmContinueWatching(snapshot);
+  });
 
   registerIpcHandlers(
     settingsStore,

@@ -51,6 +51,8 @@ export interface MpvRuntimeStatus {
   mpvVersion?: string;
   ffmpegVersion?: string;
   hwdec?: string;
+  lastLoadMs?: number;
+  usedDirectCdnUrl?: boolean;
   error?: string;
 }
 

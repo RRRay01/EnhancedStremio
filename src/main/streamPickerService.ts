@@ -10,10 +10,12 @@ import type {
   RankedStream,
   StreamPickerRequest,
   StreamPickerResponse,
+  StremioLibrarySnapshot,
   StremioStreamRaw,
 } from '../shared/types';
 import type { SettingsStore } from './settingsStore';
 import type { StreamAddonEndpoint, StremioDataService } from './stremioDataService';
+import type { StreamUrlResolver } from './streamUrlResolver';
 
 interface CachedAddonStreams {
   fetchedAt: number;
@@ -29,8 +31,14 @@ function addonBaseUrl(transportUrl: string): string {
   return transportUrl.replace(/\/manifest\.json(?:\?.*)?$/i, '').replace(/\/+$/, '');
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<T | null> {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<T | null> {
   const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
@@ -43,6 +51,7 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<
     return null;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -50,15 +59,28 @@ export class StreamPickerService {
   private readonly probeCachePath: string;
   private readonly probedSubtitles = new Map<string, ProbedSubtitleTrack[]>();
   private readonly streamListCache = new Map<string, CachedAddonStreams>();
+  private probeAbort = new AbortController();
+  private lastContinueWatchingPrewarmKey = '';
 
   constructor(
     userDataDir: string,
     private readonly settingsStore: SettingsStore,
     private readonly stremioDataService: StremioDataService,
     private readonly isUsingLibmpv: () => boolean,
+    private readonly urlResolver?: StreamUrlResolver,
   ) {
     this.probeCachePath = join(userDataDir, 'probed-subtitles-cache.json');
     this.loadProbeCache();
+  }
+
+  /**
+   * Immediately cancels any background subtitle probes and redirect warmups
+   * the instant the user starts playback.
+   */
+  abortBackgroundProbes(): void {
+    this.probeAbort.abort();
+    this.probeAbort = new AbortController();
+    this.urlResolver?.abortBackgroundWork();
   }
 
   private loadProbeCache(): void {
@@ -146,17 +168,19 @@ export class StreamPickerService {
     const existing = this.probedSubtitles.get(streamId);
     if (existing) return existing;
 
+    const probeSignal = this.probeAbort.signal;
     let mediaUrl: string | null = null;
     if (stream.url && /^https?:\/\//i.test(stream.url)) {
-      mediaUrl = stream.url;
+      // Reuse pre-resolved direct CDN URL if available so we don't hit Debrid requestdl twice
+      mediaUrl = this.urlResolver?.getCachedFinalUrl(stream.url) ?? stream.url;
     } else if (stream.infoHash && allowTorrentStart) {
       const hash = stream.infoHash.toLowerCase();
       const idx = typeof stream.fileIdx === 'number' ? stream.fileIdx : 0;
-      await fetchJsonWithTimeout(`${SERVER_BASE_URL}/${hash}/create`, 3000);
+      await fetchJsonWithTimeout(`${SERVER_BASE_URL}/${hash}/create`, 3000, probeSignal);
       mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
     }
 
-    if (!mediaUrl) return null;
+    if (!mediaUrl || probeSignal.aborted) return null;
 
     const probeUrl = `${SERVER_BASE_URL}/hlsv2/probe?${new URLSearchParams([['mediaURL', mediaUrl]]).toString()}`;
     const probed = await fetchJsonWithTimeout<{
@@ -166,7 +190,7 @@ export class StreamPickerService {
         language?: string | null;
         title?: string | null;
       }>;
-    }>(probeUrl, allowTorrentStart ? 5500 : 3500);
+    }>(probeUrl, allowTorrentStart ? 5500 : 3500, probeSignal);
 
     if (!probed || !Array.isArray(probed.streams)) return null;
 
@@ -224,7 +248,14 @@ export class StreamPickerService {
       }
 
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
-        // Lightweight DNS/TLS/CDN warm-up for direct HTTP / debrid streams
+        // Resolve Debrid/TorBox 302 redirects and warm DNS/TLS/CDN edge (cached for instant libmpv loadfile)
+        if (this.urlResolver) {
+          const resolved = await this.urlResolver.resolveAndWarm(stream.url, {
+            maxBytes: Math.min(maxBytes, 256 * 1024),
+            signal,
+          });
+          return { ok: Boolean(resolved), bytesPreloaded: resolved?.bytesWarmed ?? 0 };
+        }
         const res = await fetch(stream.url, {
           headers: { Range: 'bytes=0-262143' },
           signal,
@@ -274,10 +305,13 @@ export class StreamPickerService {
       preferredAddonId: extraRankHints?.preferredAddonId,
     });
 
-    // Pass 2: Probe embedded subtitle tracks on top direct HTTP/Debrid candidates (fast)
-    // and optionally top 3 P2P torrents when explicitly requested (`probeTop: true`)
+    // Pass 2: Probe embedded subtitle tracks without saturating Debrid/TorBox rate limits.
+    // On passive Details-page load, probe at most 1 direct HTTP stream (instead of 3 parallel)
+    // and pre-resolve the #1 recommended stream's 302 redirect URL in the background.
+    // When the user explicitly clicks "Probe Subs" (`probeTop: true`), probe up to 3 streams.
     let probedCount = 0;
     const candidatesToProbe: Array<{ item: RankedStream; allowTorrent: boolean }> = [];
+    const maxPassiveDirectProbes = request.probeTop ? 3 : 1;
 
     for (const item of ranked.slice(0, 6)) {
       if (this.probedSubtitles.has(item.id)) {
@@ -285,7 +319,7 @@ export class StreamPickerService {
         continue;
       }
       if (item.stream.url && /^https?:\/\//i.test(item.stream.url) && autoProbeTopStreams) {
-        if (candidatesToProbe.length < 3) {
+        if (candidatesToProbe.length < maxPassiveDirectProbes) {
           candidatesToProbe.push({ item, allowTorrent: false });
         }
       } else if (request.probeTop && item.stream.infoHash) {
@@ -293,6 +327,13 @@ export class StreamPickerService {
           candidatesToProbe.push({ item, allowTorrent: true });
         }
       }
+    }
+
+    // Fire-and-forget pre-resolve of the top recommended direct HTTP/Debrid stream
+    // so TorBox's 302 redirect & CDN TLS handshake are already done when the user clicks Play.
+    const topDirect = ranked[0];
+    if (topDirect?.stream.url && /^https?:\/\//i.test(topDirect.stream.url) && this.urlResolver) {
+      void this.urlResolver.resolveAndWarm(topDirect.stream.url);
     }
 
     if (candidatesToProbe.length > 0) {
@@ -343,5 +384,45 @@ export class StreamPickerService {
       queriedAddons,
       fetchedAt: Date.now(),
     };
+  }
+
+  /**
+   * Silently pre-resolves the top cached HTTP/Debrid stream for the #1 "Continue Watching" item
+   * right after library sync, so clicking Continue Watching skips the TorBox 302 cold start.
+   */
+  async prewarmContinueWatching(snapshot: StremioLibrarySnapshot): Promise<void> {
+    if (!this.urlResolver) return;
+    const topItem = snapshot.watching[0];
+    if (!topItem) return;
+
+    const type = topItem.type === 'movie' ? 'movie' : topItem.type === 'series' ? 'series' : null;
+    if (!type) return;
+
+    const videoId = topItem.state.videoId || topItem.id;
+    if (!videoId || !videoId.startsWith('tt')) return;
+
+    const prewarmKey = `${type}:${videoId}`;
+    if (this.lastContinueWatchingPrewarmKey === prewarmKey) return;
+    this.lastContinueWatchingPrewarmKey = prewarmKey;
+
+    try {
+      const { streams } = await this.fetchRawStreams(type, videoId);
+      if (streams.length === 0) return;
+
+      const settings = this.settingsStore.get();
+      const ranked = rankStreams(streams, {
+        preferredSubLang: settings.streamPicker.preferredSubLang,
+        preferCachedDebrid: settings.streamPicker.preferCachedDebrid,
+        usingLibmpv: this.isUsingLibmpv(),
+        probedSubtitlesById: this.probedSubtitles,
+      });
+
+      const bestDirect = ranked.find((r) => r.stream.url && /^https?:\/\//i.test(r.stream.url));
+      if (bestDirect?.stream.url) {
+        await this.urlResolver.resolveAndWarm(bestDirect.stream.url, { maxBytes: 128 * 1024 });
+      }
+    } catch {
+      // Non-fatal background warmup
+    }
   }
 }

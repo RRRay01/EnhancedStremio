@@ -1135,9 +1135,13 @@ export class EnhancedPanel {
 
     const mpv = this.mpvStatus;
     const mpvClass = mpv?.initialized ? 'ok' : mpv?.available ? 'muted' : 'warn';
+    const loadTiming =
+      typeof mpv?.lastLoadMs === 'number' && mpv.lastLoadMs > 0
+        ? ` · Start: ${(mpv.lastLoadMs / 1000).toFixed(1)}s${mpv.usedDirectCdnUrl ? ' (Direct CDN)' : ''}`
+        : '';
     const mpvLabel = mpv
       ? mpv.initialized
-        ? `Native libmpv (${mpv.mpvVersion ? mpv.mpvVersion.replace(/^mpv\s+/i, '').split('-')[0] : 'active'}${mpv.hwdec ? ` · ${mpv.hwdec}` : ''})`
+        ? `Native libmpv (${mpv.mpvVersion ? mpv.mpvVersion.replace(/^mpv\s+/i, '').split('-')[0] : 'active'}${mpv.hwdec ? ` · ${mpv.hwdec}` : ''}${loadTiming})`
         : mpv.available
           ? 'Web HTML5 Player (libmpv available)'
           : 'Web HTML5 Player (libmpv-2.dll not found)'

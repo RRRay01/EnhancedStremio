@@ -95,6 +95,8 @@ export interface MpvControllerCallbacks {
   onWindowVisibilityRequest(payload: { fullscreen?: boolean }): void;
   onInterfaceScaleRequest(scale: number): void;
   onQuitRequest(): void;
+  onPlaybackStarting?: () => void;
+  resolveCachedUrl?: (rawUrl: string) => string | null;
 }
 
 interface KoffiMpvBindings {
@@ -135,6 +137,9 @@ export class MpvController {
   private readonly lastEmittedRaw = new Map<string, string | null>();
 
   private loadId = 0;
+  private loadStartedAt = 0;
+  private lastLoadMs: number | undefined;
+  private usedDirectCdnUrl = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
   private assFontSizePercent = 100;
@@ -169,6 +174,8 @@ export class MpvController {
       mpvVersion: this.mpvVersion,
       ffmpegVersion: this.ffmpegVersion,
       hwdec: this.ctx ? this.getPropString('hwdec-current') ?? undefined : undefined,
+      lastLoadMs: this.lastLoadMs,
+      usedDirectCdnUrl: this.usedDirectCdnUrl,
       error: this.initError,
     };
   }
@@ -249,10 +256,21 @@ export class MpvController {
       bindings.mpv_set_option_string(ctx, 'input-default-bindings', 'no');
       bindings.mpv_set_option_string(ctx, 'input-vo-keyboard', 'no');
       bindings.mpv_set_option_string(ctx, 'terminal', 'no');
+      bindings.mpv_set_option_string(ctx, 'ytdl', 'no');
+      bindings.mpv_set_option_string(ctx, 'network-timeout', '15');
       bindings.mpv_set_option_string(ctx, 'cache', 'yes');
+      bindings.mpv_set_option_string(ctx, 'cache-pause-initial', 'yes');
+      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.5');
       bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '150MiB');
       bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '75MiB');
       bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '30');
+      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-analyzeduration', '1.5');
+      bindings.mpv_set_option_string(
+        ctx,
+        'demuxer-lavf-o',
+        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,multiple_requests=1',
+      );
+      bindings.mpv_set_option_string(ctx, 'stream-lavf-o', 'http_persistent=1');
       bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
       bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
       bindings.mpv_set_option_string(ctx, 'force-window', 'no');
@@ -438,10 +456,25 @@ export class MpvController {
         const cmdName = cmdArgs[0];
 
         if (cmdName === 'loadfile') {
+          // Immediately abort any background subtitle probes / pre-warms so TorBox & bandwidth go 100% to playback
+          this.callbacks.onPlaybackStarting?.();
+
           this.loadId++;
+          this.loadStartedAt = Date.now();
+          this.usedDirectCdnUrl = false;
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
           this.lastEmittedRaw.clear();
+
+          // If we already pre-resolved a Debrid/TorBox 302 redirect to its final CDN URL, use it directly
+          if (cmdArgs[1]) {
+            const directUrl = this.callbacks.resolveCachedUrl?.(cmdArgs[1]);
+            if (directUrl && directUrl !== cmdArgs[1]) {
+              cmdArgs[1] = directUrl;
+              this.usedDirectCdnUrl = true;
+            }
+          }
+
           this.emitShellSignal('mpv-event-video-ready', {
             loadId: this.loadId,
             ready: false,
@@ -566,6 +599,9 @@ export class MpvController {
     const durationRaw = this.getPropString('duration');
     if (videoParamsRaw && durationRaw && Number(durationRaw) > 0) {
       this.videoReadyEmitted = true;
+      if (this.loadStartedAt > 0) {
+        this.lastLoadMs = Date.now() - this.loadStartedAt;
+      }
       this.emitShellSignal('mpv-event-video-ready', {
         loadId: this.loadId,
         ready: true,

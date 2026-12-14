@@ -467,7 +467,26 @@ export class StreamPickerUI {
     });
 
     for (const el of Array.from(this.cardEl.querySelectorAll<HTMLElement>('[data-play-idx]'))) {
+      let hoverTimer: number | null = null;
+      el.addEventListener('mouseenter', () => {
+        const idx = Number(el.dataset.playIdx);
+        const item = this.response?.streams?.[idx];
+        if (!item?.stream.url) return;
+        hoverTimer = window.setTimeout(() => {
+          void this.bridge.prewarmStream(item.stream);
+        }, 150);
+      });
+      el.addEventListener('mouseleave', () => {
+        if (hoverTimer !== null) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
+      });
       el.addEventListener('click', (e) => {
+        if (hoverTimer !== null) {
+          window.clearTimeout(hoverTimer);
+          hoverTimer = null;
+        }
         e.stopPropagation();
         const idx = Number(el.dataset.playIdx);
         const item = this.response?.streams?.[idx];
