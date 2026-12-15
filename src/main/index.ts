@@ -858,7 +858,7 @@ async function createMainWindow(
 
   const win = mpvReady && hostWin
     ? new BrowserWindow({
-        title: 'Stremio Enhanced',
+        title: '',
         parent: hostWin,
         frame: false,
         transparent: true,
@@ -908,6 +908,13 @@ async function createMainWindow(
   mainWindow = win;
 
   if (mpvReady && hostWin) {
+    // Prevent Windows DefWindowProc(WM_SETTEXT) from painting a classic grey titlebar
+    // on top of the frameless transparent overlay BrowserWindow when web.stremio.com
+    // updates document.title (e.g. "Stremio - Freedom to Stream").
+    win.on('page-title-updated', (event) => {
+      event.preventDefault();
+    });
+
     const syncOverlayBounds = () => {
       if (!hostWin || hostWin.isDestroyed() || win.isDestroyed()) return;
       if (hostWin.isMinimized()) return;
