@@ -823,9 +823,17 @@ export class EnhancedPanel {
       });
       this.lastSubSyncResult = res;
       if (res.ok) {
-        const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
-        if (!appliedViaStremio) {
-          void this.bridge.mpvSetSubDelay(res.offsetSec);
+        if (res.retimedVttUrl) {
+          const loaded = await this.bridge.mpvLoadRetimedSub(res.retimedVttUrl, 'Enhanced Synced');
+          if (loaded.ok) {
+            this.subtitleFixer?.disableExternalStremioSubtitle();
+          }
+        } else {
+          void this.bridge.mpvClearRetimedSub();
+          const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
+          if (!appliedViaStremio) {
+            void this.bridge.mpvSetSubDelay(res.offsetSec);
+          }
         }
       }
       return res;
@@ -2168,6 +2176,17 @@ export class EnhancedPanel {
 
         <div class="setting-row">
           <div>
+            <div class="setting-label">Auto-Verify Top 10 External Subtitles</div>
+            <div class="setting-hint">Batch-checks, deduplicates, fixes CP1256 &amp; FPS drift, and picks the best synced Arabic track automatically</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-auto-verify ${this.settings.subtitles.autoVerifyExternalBatch ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
             <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
             <div class="setting-hint">Auto-selects the best preferred-language track on play; press V to cycle next</div>
           </div>
@@ -2355,6 +2374,13 @@ export class EnhancedPanel {
       const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({
         subtitles: { ...this.settings.subtitles, smartAutoPick: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-auto-verify]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, autoVerifyExternalBatch: checked },
       });
     });
 

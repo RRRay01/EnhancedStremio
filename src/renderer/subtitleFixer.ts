@@ -55,6 +55,8 @@ export class SubtitleFixer {
   private onExternalSubtitleCaptured?: (text: string) => void;
   private onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
   private onRequestCycleNextSub?: () => void;
+  private onToggleTop5Picker?: () => void;
+  private onToggleTapToSync?: () => void;
   private onSubtitleMenuRendered?: (menuRoot: Element) => void;
   private lastSyncStatusLabel = '';
   private sizeMenuSyncTimer: number | null = null;
@@ -330,10 +332,14 @@ export class SubtitleFixer {
   setSubtitleMenuCallbacks(callbacks: {
     onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
     onRequestCycleNextSub?: () => void;
+    onToggleTop5Picker?: () => void;
+    onToggleTapToSync?: () => void;
     onSubtitleMenuRendered?: (menuRoot: Element) => void;
   }): void {
     this.onRequestAutoSync = callbacks.onRequestAutoSync;
     this.onRequestCycleNextSub = callbacks.onRequestCycleNextSub;
+    this.onToggleTop5Picker = callbacks.onToggleTop5Picker;
+    this.onToggleTapToSync = callbacks.onToggleTapToSync;
     this.onSubtitleMenuRendered = callbacks.onSubtitleMenuRendered;
   }
 
@@ -469,8 +475,11 @@ export class SubtitleFixer {
         return btn;
       };
 
+      const top5Btn = makeActionBtn('★ Top 5');
       const syncBtn = makeActionBtn('⚡ Auto-Sync', true);
-      const nextBtn = makeActionBtn('Next Sub (V)');
+      const tapBtn = makeActionBtn('🎯 Spoken Now');
+      tapBtn.title = 'Tap-to-Sync (Shift+S)';
+      const nextBtn = makeActionBtn('Next (V)');
 
       const select = document.createElement('select');
       select.className = 'se-preset-select';
@@ -534,13 +543,25 @@ export class SubtitleFixer {
           });
       });
 
+      top5Btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onToggleTop5Picker?.();
+      });
+
+      tapBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onToggleTapToSync?.();
+      });
+
       nextBtn.addEventListener('click', (e) => {
         e.preventDefault();
         e.stopPropagation();
         this.onRequestCycleNextSub?.();
       });
 
-      controls.append(syncBtn, nextBtn, select);
+      controls.append(top5Btn, syncBtn, tapBtn, nextBtn, select);
       row.append(title, controls);
       bar.append(row, statusEl);
       mountRoot.appendChild(bar);
@@ -861,6 +882,31 @@ export class SubtitleFixer {
     if (kind === 'external' && ctrl.setSelectedExtraSubtitlesTrack) {
       try {
         ctrl.setSelectedExtraSubtitlesTrack(trackId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  disableExternalStremioSubtitle(): boolean {
+    const ctrl = this.findStremioVideoController();
+    if (ctrl.dispatch) {
+      try {
+        ctrl.dispatch({
+          type: 'setProp',
+          propName: 'selectedExtraSubtitlesTrackId',
+          propValue: null,
+        });
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (ctrl.setSelectedExtraSubtitlesTrack) {
+      try {
+        ctrl.setSelectedExtraSubtitlesTrack(null);
         return true;
       } catch {
         return false;

@@ -10,6 +10,7 @@ import type {
   SkipLookupRequest,
   StreamPickerRequest,
   StremioStreamRaw,
+  SubtitleBatchVerifyRequest,
   SubtitleStylePresetId,
   SubtitleSyncRequest,
 } from '../shared/types';
@@ -816,7 +817,7 @@ function registerIpcHandlers(
     return recommendationService.getPersonalizedRecommendations(stremioDataService.getSnapshot());
   });
 
-  // Auto-Sync Subtitles
+  // Auto-Sync Subtitles & Batch Verification
   ipcMain.handle('se:subtitles:autoSync', async (event, request: SubtitleSyncRequest) => {
     assertMainWindowSender(event);
     if (!subtitleSyncService) {
@@ -830,6 +831,41 @@ function registerIpcHandlers(
       };
     }
     return subtitleSyncService.autoSync(request);
+  });
+
+  ipcMain.handle('se:subtitles:verifyBatch', async (event, request: SubtitleBatchVerifyRequest) => {
+    assertMainWindowSender(event);
+    if (!subtitleSyncService) {
+      return {
+        ok: false,
+        method: 'none' as const,
+        verified: [],
+        duplicatesCollapsed: 0,
+        filteredOut: 0,
+        totalChecked: 0,
+        message: 'Subtitle sync service unavailable.',
+      };
+    }
+    return subtitleSyncService.verifyBatch(request);
+  });
+
+  ipcMain.handle(
+    'se:subtitles:getCueList',
+    async (event, request: { subtitleUrl?: string; subtitleText?: string }) => {
+      assertMainWindowSender(event);
+      if (!subtitleSyncService) return [];
+      return subtitleSyncService.getCueList(request);
+    },
+  );
+
+  ipcMain.handle('se:mpv:loadRetimedSub', (event, vttUrl: string, title?: string) => {
+    assertMainWindowSender(event);
+    return mpvController?.loadRetimedSubtitle(vttUrl, title) ?? { ok: false };
+  });
+
+  ipcMain.handle('se:mpv:clearRetimedSub', (event) => {
+    assertMainWindowSender(event);
+    mpvController?.clearRetimedSubtitle();
   });
 
   // Watch Party (E2EE)

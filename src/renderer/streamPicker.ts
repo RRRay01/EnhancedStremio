@@ -485,6 +485,52 @@ export class StreamPickerUI {
       nextList.scrollTop = prevListScrollTop;
     }
     this.bindHandlers();
+    this.annotateNativeStreamRows();
+    window.setTimeout(() => this.annotateNativeStreamRows(), 350);
+  }
+
+  private annotateNativeStreamRows(): void {
+    if (!this.currentRoute || !this.response || !this.settings.streamPicker.enabled) return;
+    const verifiedStreams = this.response.streams.filter((s) => s.hasVerifiedPreferredSub);
+    if (verifiedStreams.length === 0) return;
+
+    const candidates = Array.from(
+      document.querySelectorAll<HTMLElement>(
+        'a[class*="stream-container"], [class*="stream-container-"][tabindex], a[href^="#/player/"]',
+      ),
+    ).filter((el) => !el.querySelector('[class*="stream-container-"]'));
+    if (candidates.length === 0) return;
+
+    const langCode = (this.settings.streamPicker.preferredSubLang || 'ara').toUpperCase();
+
+    for (const item of verifiedStreams) {
+      const rawDesc = (item.stream.title ?? item.stream.description ?? '').trim();
+      const firstLine = rawDesc.split('\n')[0]?.trim();
+      if (!firstLine || firstLine.length < 6) continue;
+
+      const match = candidates.find((el) => (el.textContent ?? '').includes(firstLine));
+      if (!match || match.querySelector('.se-native-sub-badge')) continue;
+
+      const badge = document.createElement('span');
+      badge.className = 'se-native-sub-badge';
+      badge.textContent = item.hasVerifiedPreferredAss
+        ? `✓ ${langCode} (ASS)`
+        : `✓ ${langCode} Embedded`;
+      Object.assign(badge.style, {
+        display: 'inline-block',
+        marginLeft: '8px',
+        padding: '2px 7px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        fontWeight: '700',
+        background: 'rgba(34, 197, 94, 0.22)',
+        color: '#86efac',
+        border: '1px solid rgba(34, 197, 94, 0.45)',
+        verticalAlign: 'middle',
+        whiteSpace: 'nowrap',
+      });
+      match.appendChild(badge);
+    }
   }
 
   private bindHandlers(): void {

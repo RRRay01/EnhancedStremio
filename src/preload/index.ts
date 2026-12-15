@@ -14,6 +14,7 @@ import type {
   StreamPickerResponse,
   StremioLibrarySnapshot,
   StremioStreamRaw,
+  SubtitleBatchVerifyRequest,
   SubtitleStylePresetId,
   SubtitleSyncRequest,
   UpdateStatus,
@@ -87,9 +88,16 @@ const bridge: EnhancedBridgeAPI = {
   getMoreLikeThis: (request) => ipcRenderer.invoke('se:recs:moreLikeThis', request),
   getPersonalizedRecommendations: () => ipcRenderer.invoke('se:recs:forYou'),
 
-  // Auto-Sync Subtitles
+  // Auto-Sync Subtitles & Batch Verification
   autoSyncSubtitles: (request: SubtitleSyncRequest) =>
     ipcRenderer.invoke('se:subtitles:autoSync', request),
+  verifySubtitlesBatch: (request: SubtitleBatchVerifyRequest) =>
+    ipcRenderer.invoke('se:subtitles:verifyBatch', request),
+  getSubtitleCueList: (request: { subtitleUrl?: string; subtitleText?: string }) =>
+    ipcRenderer.invoke('se:subtitles:getCueList', request),
+  mpvLoadRetimedSub: (vttUrl: string, title?: string) =>
+    ipcRenderer.invoke('se:mpv:loadRetimedSub', vttUrl, title),
+  mpvClearRetimedSub: () => ipcRenderer.invoke('se:mpv:clearRetimedSub'),
 
   // Watch Party (E2EE)
   getWatchPartyState: () => ipcRenderer.invoke('se:watchParty:getState'),

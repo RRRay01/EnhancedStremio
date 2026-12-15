@@ -130,6 +130,7 @@ export interface AppSettings {
     autoSyncExternalOnLoad: boolean;
     stylePreset: SubtitleStylePresetId;
     smartAutoPick: boolean;
+    autoVerifyExternalBatch: boolean;
   };
   player: PlayerSettings;
   streamPicker: StreamPickerSettings;
@@ -364,13 +365,74 @@ export interface SubtitleSyncRequest {
   isEmbedded?: boolean;
 }
 
+export interface SubtitleCueItem {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+export type SubtitleSyncMode = 'in-sync' | 'shifted' | 'fps-fixed' | 'piecewise' | 'unverified';
+
+export type SubtitleTransform =
+  | { mode: 'in-sync'; offsetSec: number }
+  | { mode: 'shifted'; offsetSec: number }
+  | { mode: 'fps-fixed'; scale: number; offsetSec: number; fpsLabel: string }
+  | { mode: 'piecewise'; splitSec: number; offsetBefore: number; offsetAfter: number };
+
+export interface SubtitleBatchCandidateInput {
+  id: string;
+  url: string;
+  lang: string;
+  origin?: string;
+  label?: string;
+}
+
+export interface SubtitleBatchVerifyRequest {
+  candidates: SubtitleBatchCandidateInput[];
+  currentTimeSec: number;
+  durationSec?: number;
+  preferredLang: string;
+}
+
+export interface VerifiedSubtitleCandidate {
+  trackId: string;
+  url: string;
+  origin: string;
+  label?: string;
+  confidence: number;
+  syncMode: SubtitleSyncMode;
+  offsetSec: number;
+  scale?: number;
+  fpsLabel?: string;
+  encodingRepaired: boolean;
+  cueCount: number;
+  previewLine?: string;
+  retimedVttUrl?: string;
+  needsRetimedVtt: boolean;
+  transform: SubtitleTransform;
+}
+
+export interface SubtitleBatchVerifyResponse {
+  ok: boolean;
+  method: 'embedded-reference' | 'audio-voice' | 'none';
+  verified: VerifiedSubtitleCandidate[];
+  duplicatesCollapsed: number;
+  filteredOut: number;
+  totalChecked: number;
+  message?: string;
+}
+
 export interface SubtitleSyncResult {
   ok: boolean;
   offsetSec: number;
   confidence: number;
-  method: 'embedded-reference' | 'audio-silence' | 'none';
+  method: 'embedded-reference' | 'audio-silence' | 'audio-voice' | 'none';
   matchedCues: number;
   message: string;
+  retimedVttUrl?: string;
+  syncMode?: SubtitleSyncMode;
+  fpsLabel?: string;
+  encodingRepaired?: boolean;
 }
 
 export interface WatchPartyMember {
@@ -467,6 +529,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     autoSyncExternalOnLoad: false,
     stylePreset: 'arabic_cinema',
     smartAutoPick: true,
+    autoVerifyExternalBatch: true,
   },
   player: {
     useLibmpv: true,
@@ -638,8 +701,12 @@ export interface EnhancedBridgeAPI {
   // Recommendations ("More Like This" & "For You")
   getMoreLikeThis(request: { type: 'movie' | 'series'; imdbId: string }): Promise<RecommendationResponse>;
   getPersonalizedRecommendations(): Promise<RecommendationResponse>;
-  // Auto-Sync Subtitles
+  // Auto-Sync Subtitles & Batch Verification
   autoSyncSubtitles(request: SubtitleSyncRequest): Promise<SubtitleSyncResult>;
+  verifySubtitlesBatch(request: SubtitleBatchVerifyRequest): Promise<SubtitleBatchVerifyResponse>;
+  getSubtitleCueList(request: { subtitleUrl?: string; subtitleText?: string }): Promise<SubtitleCueItem[]>;
+  mpvLoadRetimedSub(vttUrl: string, title?: string): Promise<{ ok: boolean }>;
+  mpvClearRetimedSub(): Promise<void>;
   // Watch Party (E2EE)
   getWatchPartyState(): Promise<WatchPartyState>;
   createWatchParty(options?: { nickname?: string; hostOnlyControl?: boolean }): Promise<WatchPartyState>;

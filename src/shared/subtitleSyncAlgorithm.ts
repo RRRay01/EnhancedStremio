@@ -1,3 +1,5 @@
+import type { SubtitleSyncMode, SubtitleTransform } from './types';
+
 export interface TimeInterval {
   startSec: number;
   endSec: number;
@@ -285,5 +287,190 @@ export function findBestSyncOffset(
     offsetSec: Object.is(offsetSec, -0) ? 0 : offsetSec,
     confidence,
     matchedCues: relevantTargetCues,
+  };
+}
+
+export interface SyncWindowRef {
+  intervals: readonly TimeInterval[];
+  windowStartSec: number;
+  windowEndSec: number;
+  centerSec: number;
+}
+
+export interface TwoWindowSyncOutput {
+  transform: SubtitleTransform;
+  syncMode: SubtitleSyncMode;
+  confidence: number;
+  matchedCues: number;
+  offsetSec: number;
+  scale?: number;
+  fpsLabel?: string;
+}
+
+const STANDARD_FPS_RATIOS: ReadonlyArray<{ ratio: number; label: string }> = [
+  { ratio: 23.976 / 25, label: '25 → 23.976 fps' },
+  { ratio: 25 / 23.976, label: '23.976 → 25 fps' },
+  { ratio: 24 / 25, label: '25 → 24 fps' },
+  { ratio: 25 / 24, label: '24 → 25 fps' },
+  { ratio: 23.976 / 24, label: '24 → 23.976 fps' },
+  { ratio: 24 / 23.976, label: '23.976 → 24 fps' },
+];
+
+/**
+ * Evaluates correlation across 1 or 2 windows separated in time to detect:
+ * - In-sync (`|offset| < 0.15s`)
+ * - Constant delay shift
+ * - Linear FPS drift (23.976 <-> 25.0 fps, etc.)
+ * - Piecewise cut jumps (e.g. WEB-DL vs BluRay intro discrepancy)
+ */
+export function computeTwoWindowSync(
+  win1: SyncWindowRef,
+  win2: SyncWindowRef | null,
+  targetIntervals: readonly TimeInterval[],
+  options?: { stepSec?: number; maxOffsetSec?: number },
+): TwoWindowSyncOutput {
+  const stepSec = options?.stepSec ?? 0.05;
+  const maxOffsetSec = options?.maxOffsetSec ?? 30;
+
+  const r1 = findBestSyncOffset(win1.intervals, targetIntervals, {
+    stepSec,
+    maxOffsetSec,
+    windowStartSec: win1.windowStartSec,
+    windowEndSec: win1.windowEndSec,
+  });
+
+  const hasWin2 =
+    Boolean(win2) &&
+    win2!.intervals.length >= 4 &&
+    win2!.centerSec - win1.centerSec >= 120;
+
+  const r2 = hasWin2
+    ? findBestSyncOffset(win2!.intervals, targetIntervals, {
+        stepSec,
+        maxOffsetSec,
+        windowStartSec: win2!.windowStartSec,
+        windowEndSec: win2!.windowEndSec,
+      })
+    : null;
+
+  // Pick single best window if only one is confident (>= 0.22)
+  if (!r2 || (r1.confidence >= 0.22 && r2.confidence < 0.22) || (r1.confidence < 0.22 && r2.confidence >= 0.22)) {
+    const primary = r2 && r2.confidence > r1.confidence ? r2 : r1;
+    const isZero = Math.abs(primary.offsetSec) < 0.15;
+    const syncMode: SubtitleSyncMode =
+      primary.confidence < 0.22 ? 'unverified' : isZero ? 'in-sync' : 'shifted';
+    const offset = isZero ? 0 : primary.offsetSec;
+    return {
+      transform: { mode: syncMode === 'in-sync' ? 'in-sync' : 'shifted', offsetSec: offset },
+      syncMode,
+      confidence: primary.confidence,
+      matchedCues: primary.matchedCues,
+      offsetSec: offset,
+    };
+  }
+
+  // Both low confidence
+  if (r1.confidence < 0.22 && r2.confidence < 0.22) {
+    const best = r2.confidence > r1.confidence ? r2 : r1;
+    return {
+      transform: { mode: 'shifted', offsetSec: best.offsetSec },
+      syncMode: 'unverified',
+      confidence: best.confidence,
+      matchedCues: Math.max(r1.matchedCues, r2.matchedCues),
+      offsetSec: best.offsetSec,
+    };
+  }
+
+  // Both windows confident (>= 0.22)
+  const avgConfidence = Math.round(((r1.confidence + r2.confidence) / 2) * 100) / 100;
+  const totalMatched = r1.matchedCues + r2.matchedCues;
+  const drift = r2.offsetSec - r1.offsetSec;
+
+  // Constant shift / in-sync
+  if (Math.abs(drift) <= 0.35) {
+    const totalWeight = r1.confidence + r2.confidence;
+    const weightedOffset =
+      Math.round(((r1.offsetSec * r1.confidence + r2.offsetSec * r2.confidence) / totalWeight) * 100) /
+      100;
+    const clean = Object.is(weightedOffset, -0) ? 0 : weightedOffset;
+    const isZero = Math.abs(clean) < 0.15;
+    return {
+      transform: { mode: isZero ? 'in-sync' : 'shifted', offsetSec: isZero ? 0 : clean },
+      syncMode: isZero ? 'in-sync' : 'shifted',
+      confidence: avgConfidence,
+      matchedCues: totalMatched,
+      offsetSec: isZero ? 0 : clean,
+    };
+  }
+
+  // Compute FPS / linear drift scale: t_ref = t_sub * scale + offset
+  const t1Ref = win1.centerSec;
+  const t2Ref = win2!.centerSec;
+  const t1Sub = win1.centerSec - r1.offsetSec;
+  const t2Sub = win2!.centerSec - r2.offsetSec;
+  const rawScale = t2Sub > t1Sub + 10 ? (t2Ref - t1Ref) / (t2Sub - t1Sub) : 1;
+
+  // Snap to standard FPS conversion ratio if within 0.003
+  let snapped: { ratio: number; label: string } | null = null;
+  let bestSnapDiff = 0.003;
+  for (const cand of STANDARD_FPS_RATIOS) {
+    const diff = Math.abs(rawScale - cand.ratio);
+    if (diff < bestSnapDiff) {
+      bestSnapDiff = diff;
+      snapped = cand;
+    }
+  }
+
+  if (snapped) {
+    const offsetSec = Math.round((t1Ref - t1Sub * snapped.ratio) * 100) / 100;
+    return {
+      transform: {
+        mode: 'fps-fixed',
+        scale: snapped.ratio,
+        offsetSec,
+        fpsLabel: snapped.label,
+      },
+      syncMode: 'fps-fixed',
+      confidence: avgConfidence,
+      matchedCues: totalMatched,
+      offsetSec,
+      scale: snapped.ratio,
+      fpsLabel: snapped.label,
+    };
+  }
+
+  // Non-standard linear drift within ±6%
+  if (rawScale >= 0.94 && rawScale <= 1.06) {
+    const cleanScale = Math.round(rawScale * 100000) / 100000;
+    const offsetSec = Math.round((t1Ref - t1Sub * cleanScale) * 100) / 100;
+    return {
+      transform: {
+        mode: 'fps-fixed',
+        scale: cleanScale,
+        offsetSec,
+        fpsLabel: 'Linear drift fixed',
+      },
+      syncMode: 'fps-fixed',
+      confidence: avgConfidence,
+      matchedCues: totalMatched,
+      offsetSec,
+      scale: cleanScale,
+      fpsLabel: 'Linear drift fixed',
+    };
+  }
+
+  // Discontinuous commercial break / alternate cut -> piecewise shift
+  const splitSec = Math.round(((win1.centerSec + win2!.centerSec) / 2) * 10) / 10;
+  return {
+    transform: {
+      mode: 'piecewise',
+      splitSec,
+      offsetBefore: r1.offsetSec,
+      offsetAfter: r2.offsetSec,
+    },
+    syncMode: 'piecewise',
+    confidence: avgConfidence,
+    matchedCues: totalMatched,
+    offsetSec: r1.offsetSec,
   };
 }

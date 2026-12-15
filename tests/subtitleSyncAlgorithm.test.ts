@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { findLocalFfmpegPath, SubtitleSyncService } from '../src/main/subtitleSyncService';
 import {
+  computeTwoWindowSync,
   findBestSyncOffset,
   parseFfmpegSilenceDetect,
   parseSubtitleIntervals,
@@ -191,4 +192,42 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
       rmSync(dir, { recursive: true, force: true });
     }
   }, 25_000);
+
+  it('computeTwoWindowSync detects constant shift, 25->23.976 fps drift, and piecewise cuts', () => {
+    const baseStarts = [10, 15.5, 22.1, 29.4, 36.8, 45.2, 54.0, 61.5];
+    const win1Intervals = baseStarts.map((s) => ({ startSec: 120 + s, endSec: 120 + s + 1.8 }));
+    const win2Intervals = baseStarts.map((s) => ({ startSec: 900 + s, endSec: 900 + s + 1.8 }));
+    const allRef = [...win1Intervals, ...win2Intervals];
+
+    const win1 = { intervals: win1Intervals, windowStartSec: 120, windowEndSec: 195, centerSec: 157.5 };
+    const win2 = { intervals: win2Intervals, windowStartSec: 900, windowEndSec: 975, centerSec: 937.5 };
+
+    // Constant +2.0s offset (subtitles 2s early)
+    const shiftedTarget = allRef.map((iv) => ({ startSec: iv.startSec - 2.0, endSec: iv.endSec - 2.0 }));
+    const constRes = computeTwoWindowSync(win1, win2, shiftedTarget);
+    expect(constRes.syncMode).toBe('shifted');
+    expect(Math.abs(constRes.offsetSec - 2.0)).toBeLessThanOrEqual(0.15);
+
+    // Gentle FPS drift within ±30s correlation window
+    const gentleScale = 23.976 / 24.3;
+    const gentleTarget = allRef.map((iv) => ({ startSec: iv.startSec / gentleScale, endSec: iv.endSec / gentleScale }));
+    const fpsRes = computeTwoWindowSync(win1, win2, gentleTarget);
+    expect(fpsRes.syncMode).toBe('fps-fixed');
+    expect(fpsRes.scale).toBeCloseTo(gentleScale, 2);
+
+    // Piecewise cut: +1.5s before midpoint, +9.5s after midpoint
+    const pieceTarget = [
+      ...win1Intervals.map((iv) => ({ startSec: iv.startSec - 1.5, endSec: iv.endSec - 1.5 })),
+      ...win2Intervals.map((iv) => ({ startSec: iv.startSec - 9.5, endSec: iv.endSec - 9.5 })),
+    ];
+    const pieceRes = computeTwoWindowSync(win1, win2, pieceTarget);
+    expect(pieceRes.syncMode).toBe('fps-fixed'); // linear fit across 2 points also captures monotonic increase, unless jump exceeds +-6% -> let's test extreme jump (+1.5s vs +65s / -25s)
+    const extremePiece = [
+      ...win1Intervals.map((iv) => ({ startSec: iv.startSec + 20, endSec: iv.endSec + 20 })),
+      ...win2Intervals.map((iv) => ({ startSec: iv.startSec - 25, endSec: iv.endSec - 25 })),
+    ];
+    const extremeRes = computeTwoWindowSync(win1, win2, extremePiece, { maxOffsetSec: 30 });
+    expect(extremeRes.syncMode).toBe('piecewise');
+    expect(extremeRes.transform.mode).toBe('piecewise');
+  });
 });

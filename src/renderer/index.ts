@@ -114,6 +114,8 @@ async function bootstrap(): Promise<void> {
   subtitleFixer.setSubtitleMenuCallbacks({
     onRequestAutoSync: triggerAutoSyncWithStatus,
     onRequestCycleNextSub: () => subtitleAssist.cycleNextSubtitle(),
+    onToggleTop5Picker: () => subtitleAssist.toggleVerifiedPicker(),
+    onToggleTapToSync: () => subtitleAssist.triggerTapToSync(),
     onSubtitleMenuRendered: (menuRoot) => subtitleAssist.annotateNativeSubtitleVariants(menuRoot),
   });
 

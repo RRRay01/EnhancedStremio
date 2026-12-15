@@ -2,7 +2,15 @@ import {
   rankSubtitleTracks,
   type RankedSubtitleTrack,
 } from '../shared/subtitleRanker';
-import type { AnimeUpscalePreset, AppSettings, EnhancedBridgeAPI, MediaContext } from '../shared/types';
+import type {
+  AnimeUpscalePreset,
+  AppSettings,
+  EnhancedBridgeAPI,
+  MediaContext,
+  SubtitleBatchVerifyResponse,
+  SubtitleCueItem,
+  VerifiedSubtitleCandidate,
+} from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
 import type { SubtitleFixer } from './subtitleFixer';
 
@@ -24,6 +32,32 @@ const ANIME_PRESET_LABELS: Record<AnimeUpscalePreset, string> = {
   mode_ca: 'Mode C+A (Denoise)',
 };
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatSyncBadge(c: VerifiedSubtitleCandidate): { text: string; kind: 'ok' | 'fps' | 'shift' } {
+  const pct = Math.round(c.confidence * 100);
+  if (c.syncMode === 'in-sync') {
+    return { text: `✓ ${pct}% In Sync`, kind: 'ok' };
+  }
+  if (c.syncMode === 'fps-fixed') {
+    return { text: `🔧 ${c.fpsLabel ?? 'FPS Fixed'} (${pct}%)`, kind: 'fps' };
+  }
+  if (c.syncMode === 'piecewise') {
+    return { text: `🔧 Cut-Fixed (${pct}%)`, kind: 'fps' };
+  }
+  if (c.syncMode === 'shifted') {
+    const sign = c.offsetSec >= 0 ? '+' : '';
+    return { text: `⚡ ${sign}${c.offsetSec.toFixed(1)}s (${pct}%)`, kind: 'shift' };
+  }
+  return { text: 'Unverified', kind: 'shift' };
+}
+
 function isEditableTarget(e: KeyboardEvent): boolean {
   for (const node of e.composedPath()) {
     if (node instanceof HTMLElement) {
@@ -37,17 +71,18 @@ function isEditableTarget(e: KeyboardEvent): boolean {
 }
 
 /**
- * 1. Smart Auto-Pick Best Subtitle on Play (embedded preferred-lang first, then release-matched external).
- * 2. One-key `V` subtitle cycling with a crisp 2.5s toast + instant `Auto-Sync` button.
- * 3. Per-series remembered subtitle provider preference.
- * 4. Enriches Stremio's native `Subtitles Variants` menu rows with release/format/`#1 Best`/`Tried` badges.
- * 5. Anime4K auto-enable for anime + `Ctrl+Shift+U` quick-cycle hotkey.
+ * 1. Smart Auto-Pick + Batch Auto-Verify (parallel fetch top 10 external subtitles, dedup, CP1256 & FPS fix).
+ * 2. Top-5 Verified Subtitle Picker Popover with live RTL Arabic preview lines & sync badges.
+ * 3. 1-Click Tap-to-Sync HUD (`Shift+S` / `🎯 Spoken Now`).
+ * 4. One-key `V` subtitle cycling + per-series memory + Anime4K GPU hotkey (`Ctrl+Shift+U`).
  */
 export class SubtitleAssist {
   private settings: AppSettings;
   private readonly host: HTMLDivElement;
   private readonly shadow: ShadowRoot;
   private readonly toastEl: HTMLDivElement;
+  private readonly popoverEl: HTMLDivElement;
+  private readonly tapHudEl: HTMLDivElement;
   private toastTimer: number | null = null;
 
   private currentMediaKey = '';
@@ -56,6 +91,18 @@ export class SubtitleAssist {
   private readonly triedTrackIds = new Set<string>();
   private autoPickPollTimer: number | null = null;
   private activeAnimePreset: AnimeUpscalePreset = 'off';
+
+  // Batch verify state
+  private batchVerifying = false;
+  private cachedBatchMediaKey = '';
+  private cachedBatchResult: SubtitleBatchVerifyResponse | null = null;
+  private popoverOpen = false;
+  private activeVerifiedTrackId = '';
+
+  // Tap-to-Sync HUD state
+  private tapHudOpen = false;
+  private tapCues: SubtitleCueItem[] = [];
+  private tapCueIdx = 0;
 
   private onRunAutoSync?: () => Promise<void>;
 
@@ -72,8 +119,7 @@ export class SubtitleAssist {
     this.host.id = 'se-subtitle-assist-toast';
     Object.assign(this.host.style, {
       position: 'fixed',
-      left: '24px',
-      bottom: '92px',
+      inset: '0',
       zIndex: '2147483645',
       pointerEvents: 'none',
     });
@@ -81,20 +127,24 @@ export class SubtitleAssist {
     this.shadow = this.host.attachShadow({ mode: 'closed' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; }
+        * { box-sizing: border-box; font-family: "SE Cairo", "Cairo", "Segoe UI", system-ui, sans-serif; }
         .toast {
+          position: fixed;
+          left: 24px;
+          bottom: 92px;
           pointer-events: auto;
           display: none;
           align-items: center;
-          gap: 10px;
-          padding: 9px 14px;
+          gap: 8px;
+          padding: 9px 13px;
           border-radius: 11px;
-          background: rgba(15, 14, 24, 0.94);
+          background: rgba(15, 14, 24, 0.95);
           border: 1px solid rgba(167, 139, 250, 0.45);
           box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
           color: #f4f4f8;
           font-size: 12.5px;
           backdrop-filter: blur(10px);
+          max-width: calc(100vw - 48px);
         }
         .toast.visible { display: inline-flex; }
         .badge {
@@ -110,7 +160,7 @@ export class SubtitleAssist {
         .text {
           font-weight: 600;
           color: #ffffff;
-          max-width: 340px;
+          max-width: 320px;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -126,11 +176,152 @@ export class SubtitleAssist {
           cursor: pointer;
           white-space: nowrap;
         }
+        .btn.primary {
+          background: rgba(123, 91, 245, 0.45);
+          border-color: rgba(167, 139, 250, 0.7);
+        }
         .btn:hover { background: rgba(123, 91, 245, 0.55); border-color: rgba(167, 139, 250, 0.7); }
+
+        .popover {
+          position: fixed;
+          right: 28px;
+          bottom: 148px;
+          width: 440px;
+          max-width: calc(100vw - 40px);
+          max-height: 70vh;
+          display: none;
+          flex-direction: column;
+          pointer-events: auto;
+          border-radius: 14px;
+          background: rgba(15, 13, 27, 0.97);
+          border: 1px solid rgba(167, 139, 250, 0.42);
+          box-shadow: 0 18px 46px rgba(0, 0, 0, 0.68);
+          backdrop-filter: blur(14px);
+          color: #f4f4f8;
+          overflow: hidden;
+        }
+        .popover.open { display: flex; }
+        .pop-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          padding: 11px 14px;
+          background: linear-gradient(135deg, rgba(123, 91, 245, 0.24), rgba(15, 13, 27, 0.4));
+          border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+        }
+        .pop-title {
+          font-size: 13px;
+          font-weight: 700;
+          color: #e9d5ff;
+        }
+        .pop-sub {
+          font-size: 11px;
+          color: rgba(255, 255, 255, 0.62);
+          margin-top: 2px;
+        }
+        .pop-body {
+          padding: 10px 12px;
+          overflow-y: auto;
+          display: flex;
+          flex-direction: column;
+          gap: 8px;
+        }
+        .v-row {
+          padding: 9px 11px;
+          border-radius: 10px;
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          display: flex;
+          flex-direction: column;
+          gap: 5px;
+        }
+        .v-row.active {
+          border-color: rgba(167, 139, 250, 0.65);
+          background: rgba(123, 91, 245, 0.16);
+        }
+        .v-top {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+        }
+        .v-name {
+          font-size: 12.5px;
+          font-weight: 700;
+          color: #fff;
+        }
+        .v-pills {
+          display: flex;
+          gap: 5px;
+          flex-wrap: wrap;
+          align-items: center;
+        }
+        .pill-ok {
+          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+          background: rgba(34, 197, 94, 0.22); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4);
+        }
+        .pill-fps {
+          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+          background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4);
+        }
+        .pill-shift {
+          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+          background: rgba(245, 158, 11, 0.22); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4);
+        }
+        .v-preview {
+          font-size: 13px;
+          font-weight: 600;
+          color: rgba(255, 255, 255, 0.9);
+          background: rgba(0, 0, 0, 0.34);
+          padding: 5px 9px;
+          border-radius: 7px;
+          line-height: 1.45;
+          unicode-bidi: plaintext;
+          text-align: start;
+        }
+
+        .tap-hud {
+          position: fixed;
+          left: 50%;
+          bottom: 112px;
+          transform: translateX(-50%);
+          display: none;
+          align-items: center;
+          gap: 10px;
+          padding: 10px 14px;
+          border-radius: 12px;
+          background: rgba(15, 13, 27, 0.96);
+          border: 1px solid rgba(167, 139, 250, 0.55);
+          box-shadow: 0 12px 34px rgba(0, 0, 0, 0.66);
+          pointer-events: auto;
+          max-width: min(680px, calc(100vw - 32px));
+          color: #fff;
+        }
+        .tap-hud.open { display: flex; }
+        .tap-line {
+          font-size: 13.5px;
+          font-weight: 700;
+          color: #fde68a;
+          max-width: 340px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          unicode-bidi: plaintext;
+        }
       </style>
       <div class="toast" id="toast"></div>
+      <div class="popover" id="popover"></div>
+      <div class="tap-hud" id="taphud"></div>
     `;
     this.toastEl = this.shadow.getElementById('toast') as HTMLDivElement;
+    this.popoverEl = this.shadow.getElementById('popover') as HTMLDivElement;
+    this.tapHudEl = this.shadow.getElementById('taphud') as HTMLDivElement;
+
+    for (const box of [this.popoverEl, this.tapHudEl, this.toastEl]) {
+      box.addEventListener('mousedown', (e) => e.stopPropagation());
+      box.addEventListener('click', (e) => e.stopPropagation());
+    }
   }
 
   setOnRunAutoSync(cb: () => Promise<void>): void {
@@ -156,6 +347,9 @@ export class SubtitleAssist {
       if (!snap.isPlayerRoute) {
         this.clearAutoPickPoll();
         this.currentMediaKey = '';
+        this.closePopover();
+        this.closeTapHud();
+        void this.bridge.mpvClearRetimedSub();
       }
     });
   }
@@ -174,6 +368,8 @@ export class SubtitleAssist {
     this.currentMedia = media;
     if (!media || !isPlayerRoute) {
       this.currentMediaKey = '';
+      this.closePopover();
+      this.closeTapHud();
       return;
     }
 
@@ -182,12 +378,16 @@ export class SubtitleAssist {
     this.currentMediaKey = key;
     this.autoPickedForMedia = false;
     this.triedTrackIds.clear();
+    this.cachedBatchMediaKey = '';
+    this.cachedBatchResult = null;
+    this.activeVerifiedTrackId = '';
+    this.closePopover();
+    this.closeTapHud();
+    void this.bridge.mpvClearRetimedSub();
 
-    // Auto-apply Anime4K for anime if enabled
     void this.syncAnimeUpscaleForMedia(media);
 
-    // Poll briefly for Stremio Web's subtitle tracks to finish loading, then Smart Auto-Pick
-    if (this.settings.subtitles.smartAutoPick) {
+    if (this.settings.subtitles.smartAutoPick || this.settings.subtitles.autoVerifyExternalBatch) {
       let attempts = 0;
       this.autoPickPollTimer = window.setInterval(() => {
         attempts++;
@@ -196,21 +396,44 @@ export class SubtitleAssist {
           return;
         }
         const ranked = this.getRankedPreferredTracks();
-        if (ranked.length > 0) {
-          this.autoPickedForMedia = true;
-          this.clearAutoPickPoll();
-          const best = ranked[0];
-          const currentSelected = this.subtitleFixer.getActiveSelectedSubtitleId();
-          if (currentSelected !== best.track.id) {
-            this.subtitleFixer.selectSubtitleTrack(best.track.kind, best.track.id);
+        if (ranked.length === 0) return;
+
+        this.autoPickedForMedia = true;
+        this.clearAutoPickPoll();
+
+        const hasEmbeddedPreferred = ranked.some((r) => r.track.kind === 'embedded' && r.isPreferredLang);
+        const externalPreferred = ranked.filter((r) => r.track.kind === 'external' && r.isPreferredLang && r.track.url);
+
+        if (hasEmbeddedPreferred || !this.settings.subtitles.autoVerifyExternalBatch || externalPreferred.length === 0) {
+          if (this.settings.subtitles.smartAutoPick) {
+            const best = ranked[0];
+            if (this.subtitleFixer.getActiveSelectedSubtitleId() !== best.track.id) {
+              this.subtitleFixer.selectSubtitleTrack(best.track.kind, best.track.id);
+            }
+            this.showToast(
+              'AUTO SUB',
+              `${best.displayLabel} (1/${ranked.length})`,
+              ranked.length > 1,
+              best.track.kind === 'external',
+            );
           }
-          this.showToast(
-            'AUTO SUB',
-            `${best.displayLabel} (1/${ranked.length})`,
-            ranked.length > 1,
-            best.track.kind === 'external',
-          );
+          return;
         }
+
+        // Batch-verify top 10 external preferred-language tracks in parallel!
+        void this.runBatchVerification(false).then((res) => {
+          if (this.currentMediaKey !== key) return;
+          const winner = res?.verified[0];
+          if (winner && winner.confidence >= 0.25) {
+            void this.applyVerifiedCandidate(winner);
+          } else if (this.settings.subtitles.smartAutoPick) {
+            const fallback = ranked[0];
+            if (this.subtitleFixer.getActiveSelectedSubtitleId() !== fallback.track.id) {
+              this.subtitleFixer.selectSubtitleTrack(fallback.track.kind, fallback.track.id);
+            }
+            this.showToast('AUTO SUB', fallback.displayLabel, ranked.length > 1, true);
+          }
+        });
       }, 650);
     }
   }
@@ -220,6 +443,262 @@ export class SubtitleAssist {
       clearInterval(this.autoPickPollTimer);
       this.autoPickPollTimer = null;
     }
+  }
+
+  private async runBatchVerification(forceRefresh: boolean): Promise<SubtitleBatchVerifyResponse | null> {
+    if (!forceRefresh && this.cachedBatchMediaKey === this.currentMediaKey && this.cachedBatchResult) {
+      return this.cachedBatchResult;
+    }
+    if (this.batchVerifying) return this.cachedBatchResult;
+
+    const ranked = this.getRankedPreferredTracks();
+    const candidates = ranked
+      .filter((r) => r.track.kind === 'external' && r.track.url && /^https?:\/\//i.test(r.track.url))
+      .slice(0, 10)
+      .map((r) => ({
+        id: r.track.id,
+        url: r.track.url!,
+        lang: r.track.lang,
+        origin: r.track.origin,
+        label: r.track.label,
+      }));
+
+    if (candidates.length === 0) return null;
+
+    const targetKey = this.currentMediaKey;
+    this.batchVerifying = true;
+    if (this.popoverOpen) this.renderPopover();
+    try {
+      const snap = this.tracker.getSnapshot();
+      const res = await this.bridge.verifySubtitlesBatch({
+        candidates,
+        currentTimeSec: snap.currentTime,
+        durationSec: snap.duration > 0 ? snap.duration : undefined,
+        preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
+      });
+      if (this.currentMediaKey === targetKey) {
+        this.cachedBatchMediaKey = targetKey;
+        this.cachedBatchResult = res;
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      this.batchVerifying = false;
+      if (this.popoverOpen) this.renderPopover();
+    }
+  }
+
+  async applyVerifiedCandidate(candidate: VerifiedSubtitleCandidate): Promise<void> {
+    this.activeVerifiedTrackId = candidate.trackId;
+    if (candidate.needsRetimedVtt && candidate.retimedVttUrl && this.settings.player.useLibmpv) {
+      const res = await this.bridge.mpvLoadRetimedSub(
+        candidate.retimedVttUrl,
+        `${candidate.origin} (Enhanced)`,
+      );
+      if (res.ok) {
+        this.subtitleFixer.disableExternalStremioSubtitle();
+      }
+    } else {
+      await this.bridge.mpvClearRetimedSub();
+      this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
+      const applied = this.subtitleFixer.setExternalSubtitleDelaySec(candidate.offsetSec);
+      if (!applied) {
+        void this.bridge.mpvSetSubDelay(candidate.offsetSec);
+      }
+    }
+
+    if (this.currentMedia?.imdbId) {
+      this.saveSeriesPref(this.currentMedia.imdbId, {
+        kind: 'external',
+        origin: candidate.origin,
+        updatedAt: Date.now(),
+      });
+    }
+
+    const badge = formatSyncBadge(candidate);
+    this.showToast(
+      'VERIFIED SUB',
+      `${candidate.origin} · ${badge.text}`,
+      true,
+      !candidate.needsRetimedVtt,
+      true,
+    );
+    if (this.popoverOpen) this.renderPopover();
+  }
+
+  toggleVerifiedPicker(): void {
+    this.popoverOpen = !this.popoverOpen;
+    if (!this.popoverOpen) {
+      this.popoverEl.classList.remove('open');
+      return;
+    }
+    this.popoverEl.classList.add('open');
+    this.renderPopover();
+    if (this.cachedBatchMediaKey !== this.currentMediaKey || !this.cachedBatchResult) {
+      void this.runBatchVerification(true);
+    }
+  }
+
+  private closePopover(): void {
+    this.popoverOpen = false;
+    this.popoverEl.classList.remove('open');
+  }
+
+  private renderPopover(): void {
+    if (!this.popoverOpen) return;
+    const res = this.cachedBatchResult;
+    const summaryParts: string[] = [];
+    if (res) {
+      if (res.duplicatesCollapsed > 0) summaryParts.push(`${res.duplicatesCollapsed} duplicates hidden`);
+      if (res.filteredOut > 0) summaryParts.push(`${res.filteredOut} invalid filtered`);
+    }
+
+    let bodyHtml = '';
+    if (this.batchVerifying && !res) {
+      bodyHtml = `<div style="padding:18px;text-align:center;color:#d8c8ff;font-size:12.5px;">Verifying top 10 external subtitles in parallel (CP1256 + FPS + sync check)...</div>`;
+    } else if (!res || res.verified.length === 0) {
+      bodyHtml = `<div style="padding:14px;color:rgba(255,255,255,0.68);font-size:12px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Try Tap-to-Sync (Shift+S).')}</div>`;
+    } else {
+      bodyHtml = res.verified
+        .map((c, idx) => {
+          const badge = formatSyncBadge(c);
+          const pillClass =
+            badge.kind === 'ok' ? 'pill-ok' : badge.kind === 'fps' ? 'pill-fps' : 'pill-shift';
+          const active = c.trackId === this.activeVerifiedTrackId;
+          return `
+            <div class="v-row ${active ? 'active' : ''}">
+              <div class="v-top">
+                <div>
+                  <span class="v-name">#${idx + 1} · ${escapeHtml(c.origin)}</span>
+                  ${c.encodingRepaired ? `<span class="pill-fps" style="margin-left:5px;">CP1256 Fixed</span>` : ''}
+                </div>
+                <div class="v-pills">
+                  <span class="${pillClass}">${escapeHtml(badge.text)}</span>
+                  <button class="btn ${active ? 'primary' : ''}" data-use-verified="${idx}">${active ? 'Active ✓' : 'Use'}</button>
+                </div>
+              </div>
+              ${
+                c.previewLine
+                  ? `<div class="v-preview" dir="auto">${escapeHtml(c.previewLine)}</div>`
+                  : `<div style="font-size:11px;color:rgba(255,255,255,0.5);">${c.cueCount} cues</div>`
+              }
+            </div>
+          `;
+        })
+        .join('');
+    }
+
+    this.popoverEl.innerHTML = `
+      <div class="pop-head">
+        <div>
+          <div class="pop-title">★ Verified Subtitles · Top ${res?.verified.length ?? 5}</div>
+          <div class="pop-sub">${escapeHtml(summaryParts.join(' · ') || 'Sorted by true alignment & release match')}</div>
+        </div>
+        <div style="display:flex;gap:5px;">
+          <button class="btn" id="pop-refresh" ${this.batchVerifying ? 'disabled' : ''}>${this.batchVerifying ? 'Checking…' : 'Refresh'}</button>
+          <button class="btn" id="pop-close">×</button>
+        </div>
+      </div>
+      <div class="pop-body">${bodyHtml}</div>
+    `;
+
+    this.popoverEl.querySelector('#pop-close')?.addEventListener('click', () => this.closePopover());
+    this.popoverEl.querySelector('#pop-refresh')?.addEventListener('click', () => {
+      void this.runBatchVerification(true);
+    });
+    for (const btn of Array.from(this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-use-verified]'))) {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.useVerified);
+        const cand = this.cachedBatchResult?.verified[idx];
+        if (cand) void this.applyVerifiedCandidate(cand);
+      });
+    }
+  }
+
+  async triggerTapToSync(): Promise<void> {
+    if (!this.tracker.getSnapshot().isPlayerRoute) return;
+
+    // If HUD is already open, Shift+S snaps immediately to the spoken moment!
+    if (this.tapHudOpen && this.tapCues.length > 0) {
+      const cue = this.tapCues[this.tapCueIdx];
+      if (cue) {
+        const nowTime = this.tracker.getSnapshot().currentTime;
+        const offset = Math.round((nowTime - cue.startSec) * 100) / 100;
+        await this.bridge.mpvClearRetimedSub();
+        const applied = this.subtitleFixer.setExternalSubtitleDelaySec(offset);
+        if (!applied) {
+          void this.bridge.mpvSetSubDelay(offset);
+        }
+        this.closeTapHud();
+        const sign = offset >= 0 ? '+' : '';
+        this.showToast('🎯 TAP-TO-SYNC', `Snapped ${sign}${offset.toFixed(2)}s ✓`, false, false, false);
+        return;
+      }
+    }
+
+    const subtitleUrl = this.subtitleFixer.getActiveExternalSubtitleUrl() ?? undefined;
+    const subtitleText = this.subtitleFixer.getCapturedSubtitleText() ?? undefined;
+    const cues = await this.bridge.getSubtitleCueList({ subtitleUrl, subtitleText });
+    if (cues.length === 0) {
+      this.showToast('TAP-TO-SYNC', 'Load an external subtitle first', false, false, false);
+      return;
+    }
+
+    this.tapCues = cues;
+    const nowTime = this.tracker.getSnapshot().currentTime;
+    const currentDelay = this.subtitleFixer.getExternalSubtitleDelaySec();
+    const targetSec = Math.max(0, nowTime - currentDelay);
+
+    let bestIdx = 0;
+    let bestDiff = Infinity;
+    for (let i = 0; i < cues.length; i++) {
+      const diff = Math.abs(cues[i].startSec - targetSec);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    this.tapCueIdx = bestIdx;
+    this.tapHudOpen = true;
+    this.renderTapHud();
+  }
+
+  private closeTapHud(): void {
+    this.tapHudOpen = false;
+    this.tapHudEl.classList.remove('open');
+  }
+
+  private renderTapHud(): void {
+    if (!this.tapHudOpen || this.tapCues.length === 0) {
+      this.closeTapHud();
+      return;
+    }
+    const cue = this.tapCues[this.tapCueIdx];
+    this.tapHudEl.classList.add('open');
+    this.tapHudEl.innerHTML = `
+      <button class="btn" id="tap-prev" title="Previous line">‹</button>
+      <div class="tap-line" dir="auto">${escapeHtml(cue.text.replace(/\s+/g, ' '))}</div>
+      <button class="btn" id="tap-next" title="Next line">›</button>
+      <button class="btn primary" id="tap-snap">🎯 Spoken Now (Shift+S)</button>
+      <button class="btn" id="tap-close">×</button>
+    `;
+    this.tapHudEl.querySelector('#tap-prev')?.addEventListener('click', () => {
+      if (this.tapCueIdx > 0) {
+        this.tapCueIdx--;
+        this.renderTapHud();
+      }
+    });
+    this.tapHudEl.querySelector('#tap-next')?.addEventListener('click', () => {
+      if (this.tapCueIdx < this.tapCues.length - 1) {
+        this.tapCueIdx++;
+        this.renderTapHud();
+      }
+    });
+    this.tapHudEl.querySelector('#tap-snap')?.addEventListener('click', () => {
+      void this.triggerTapToSync();
+    });
+    this.tapHudEl.querySelector('#tap-close')?.addEventListener('click', () => this.closeTapHud());
   }
 
   private async syncAnimeUpscaleForMedia(media: MediaContext): Promise<void> {
@@ -271,6 +750,7 @@ export class SubtitleAssist {
   }
 
   cycleNextSubtitle(): void {
+    void this.bridge.mpvClearRetimedSub();
     const currentId = this.subtitleFixer.getActiveSelectedSubtitleId();
     if (currentId) {
       this.triedTrackIds.add(currentId);
@@ -281,7 +761,6 @@ export class SubtitleAssist {
       return;
     }
 
-    // Pick highest-ranked untried track; if all tried, reset and wrap around
     let next = ranked.find((r) => r.track.id !== currentId && !r.isTried);
     if (!next) {
       this.triedTrackIds.clear();
@@ -305,18 +784,14 @@ export class SubtitleAssist {
       next.displayLabel,
       ranked.length > 1,
       next.track.kind === 'external',
+      ranked.length > 1,
     );
   }
 
-  /**
-   * Annotates Stremio's native `Subtitles Variants` list items with extracted
-   * release/format/`#1 Best`/`Tried` badges so identical provider rows are distinguishable.
-   */
   annotateNativeSubtitleVariants(menuContainer: Element): void {
     const ranked = this.getRankedPreferredTracks();
     if (ranked.length === 0) return;
 
-    // Match variant rows inside Stremio's Subtitles Variants column
     const variantButtons = Array.from(
       menuContainer.querySelectorAll<HTMLElement>('[class*="variant-option"], [class*="track-option"], [class*="subtitles-option"]'),
     );
@@ -345,12 +820,17 @@ export class SubtitleAssist {
       if (!match) continue;
       usedIds.add(match.track.id);
 
+      const verifiedMatch = this.cachedBatchResult?.verified.find((v) => v.trackId === match!.track.id);
       const badge = document.createElement('span');
       badge.className = 'se-sub-variant-badge';
       const parts: string[] = [];
-      if (ranked[0]?.track.id === match.track.id) parts.push('#1 Best');
-      for (const t of match.tags.slice(0, 2)) {
-        if (t !== 'Embedded') parts.push(t);
+      if (verifiedMatch) {
+        parts.push(formatSyncBadge(verifiedMatch).text);
+      } else {
+        if (ranked[0]?.track.id === match.track.id) parts.push('#1 Best');
+        for (const t of match.tags.slice(0, 2)) {
+          if (t !== 'Embedded') parts.push(t);
+        }
       }
       if (match.isTried) parts.push('Tried');
       if (parts.length === 0) continue;
@@ -365,10 +845,14 @@ export class SubtitleAssist {
         fontWeight: '700',
         background: match.isTried
           ? 'rgba(255,255,255,0.08)'
-          : ranked[0]?.track.id === match.track.id
+          : verifiedMatch || ranked[0]?.track.id === match.track.id
             ? 'rgba(34, 197, 94, 0.25)'
             : 'rgba(123, 91, 245, 0.26)',
-        color: match.isTried ? '#9ca3af' : ranked[0]?.track.id === match.track.id ? '#86efac' : '#d8c8ff',
+        color: match.isTried
+          ? '#9ca3af'
+          : verifiedMatch || ranked[0]?.track.id === match.track.id
+            ? '#86efac'
+            : '#d8c8ff',
         border: '1px solid rgba(255,255,255,0.12)',
         verticalAlign: 'middle',
       });
@@ -376,7 +860,13 @@ export class SubtitleAssist {
     }
   }
 
-  private showToast(badge: string, text: string, showNext: boolean, showSync: boolean): void {
+  private showToast(
+    badge: string,
+    text: string,
+    showNext: boolean,
+    showSync: boolean,
+    showTop5 = false,
+  ): void {
     this.toastEl.innerHTML = '';
     const b = document.createElement('span');
     b.className = 'badge';
@@ -385,6 +875,18 @@ export class SubtitleAssist {
     t.className = 'text';
     t.textContent = text;
     this.toastEl.append(b, t);
+
+    if (showTop5) {
+      const topBtn = document.createElement('button');
+      topBtn.className = 'btn primary';
+      topBtn.type = 'button';
+      topBtn.textContent = '★ Top 5';
+      topBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.toggleVerifiedPicker();
+      });
+      this.toastEl.appendChild(topBtn);
+    }
 
     if (showNext) {
       const nextBtn = document.createElement('button');
@@ -414,7 +916,7 @@ export class SubtitleAssist {
     if (this.toastTimer !== null) clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.remove('visible');
-    }, 3200);
+    }, 3500);
   }
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
@@ -428,7 +930,14 @@ export class SubtitleAssist {
       return;
     }
 
-    // Plain `V` -> Cycle next best preferred-language subtitle
+    // Shift+S -> 1-Click Tap-to-Sync HUD / Snap immediately
+    if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      void this.triggerTapToSync();
+      return;
+    }
+
+    // Plain V -> Cycle next best preferred-language subtitle
     if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v') {
       e.preventDefault();
       this.cycleNextSubtitle();

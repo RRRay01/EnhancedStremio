@@ -227,6 +227,7 @@ export class MpvController {
   private activeRawUrl: string | null = null;
   private activeLoadArgs: string[] | null = null;
   private activeExternalSubUrl: string | null = null;
+  private retimedSubTrackId: number | null = null;
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
@@ -515,6 +516,7 @@ export class MpvController {
     externalSubUrl: string | null;
     selectedSubIsEmbedded: boolean;
     currentTimeSec: number;
+    durationSec: number;
   } {
     if (!this.ctx || !this.hasActiveFile) {
       return {
@@ -524,6 +526,7 @@ export class MpvController {
         externalSubUrl: null,
         selectedSubIsEmbedded: false,
         currentTimeSec: 0,
+        durationSec: 0,
       };
     }
     const url = this.activeMediaUrl || this.getPropString('path');
@@ -590,6 +593,7 @@ export class MpvController {
       externalSubUrl,
       selectedSubIsEmbedded,
       currentTimeSec,
+      durationSec: this.lastPlaybackState.duration,
     };
   }
 
@@ -723,6 +727,7 @@ export class MpvController {
             this.activeRawUrl = rawUrl;
             this.activeLoadArgs = [...cmdArgs];
             this.activeExternalSubUrl = null;
+            this.retimedSubTrackId = null;
             this.retriedDirectFallback = false;
             if (/\/hlsv2\//i.test(rawUrl)) {
               this.streamMode = 'hlsv2';
@@ -762,6 +767,7 @@ export class MpvController {
           this.activeRawUrl = null;
           this.activeLoadArgs = null;
           this.activeExternalSubUrl = null;
+          this.retimedSubTrackId = null;
           this.retriedDirectFallback = false;
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
@@ -1105,6 +1111,84 @@ export class MpvController {
     if (!this.ctx || !this.bindings) return;
     this.runCommand(['stop']);
     this.hasActiveFile = false;
+    this.retimedSubTrackId = null;
+  }
+
+  loadRetimedSubtitle(vttUrl: string, title = 'Enhanced Synced Sub'): { ok: boolean } {
+    if (!this.ctx || !this.bindings || !this.hasActiveFile) return { ok: false };
+    if (!/^http:\/\/127\.0\.0\.1:\d+\/sub\//i.test(vttUrl)) {
+      return { ok: false };
+    }
+    this.clearRetimedSubtitle();
+    this.setPropString('sub-delay', '0');
+    const rc = this.runCommand(['sub-add', vttUrl, 'select', title]);
+    if (rc < 0) return { ok: false };
+    this.activeExternalSubUrl = vttUrl;
+
+    const rawTracks = this.getPropString('track-list');
+    if (rawTracks) {
+      try {
+        const parsed = JSON.parse(rawTracks) as Array<{
+          id?: number;
+          type?: string;
+          external?: boolean;
+          'external-filename'?: string;
+        }>;
+        if (Array.isArray(parsed)) {
+          const added = parsed.find(
+            (t) =>
+              t.type === 'sub' &&
+              t.external &&
+              typeof t.id === 'number' &&
+              t['external-filename'] === vttUrl,
+          );
+          if (added && typeof added.id === 'number') {
+            this.retimedSubTrackId = added.id;
+          }
+        }
+      } catch {
+        // Ignore parse error
+      }
+    }
+    return { ok: true };
+  }
+
+  clearRetimedSubtitle(): void {
+    if (!this.ctx || !this.bindings) {
+      this.retimedSubTrackId = null;
+      return;
+    }
+    if (this.retimedSubTrackId !== null) {
+      this.runCommand(['sub-remove', String(this.retimedSubTrackId)]);
+      this.retimedSubTrackId = null;
+    } else {
+      const rawTracks = this.getPropString('track-list');
+      if (rawTracks) {
+        try {
+          const parsed = JSON.parse(rawTracks) as Array<{
+            id?: number;
+            type?: string;
+            external?: boolean;
+            'external-filename'?: string;
+          }>;
+          if (Array.isArray(parsed)) {
+            for (const t of parsed) {
+              if (
+                t.type === 'sub' &&
+                t.external &&
+                typeof t.id === 'number' &&
+                typeof t['external-filename'] === 'string' &&
+                /^http:\/\/127\.0\.0\.1:\d+\/sub\//i.test(t['external-filename'])
+              ) {
+                this.runCommand(['sub-remove', String(t.id)]);
+              }
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
   }
 
   dispose(): void {

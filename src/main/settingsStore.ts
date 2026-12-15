@@ -116,6 +116,10 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         typeof patch.subtitles?.smartAutoPick === 'boolean'
           ? patch.subtitles.smartAutoPick
           : base.subtitles.smartAutoPick,
+      autoVerifyExternalBatch:
+        typeof patch.subtitles?.autoVerifyExternalBatch === 'boolean'
+          ? patch.subtitles.autoVerifyExternalBatch
+          : base.subtitles.autoVerifyExternalBatch,
     },
     player: {
       useLibmpv:
