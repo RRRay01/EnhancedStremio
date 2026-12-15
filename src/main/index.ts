@@ -772,6 +772,76 @@ function registerIpcHandlers(
   );
 }
 
+let cachedOverlayWin32Bindings: {
+  getWindowLongW: (hWnd: bigint, nIndex: number) => number;
+  setWindowLongW: (hWnd: bigint, nIndex: number, dwNewLong: number) => number;
+  setWindowPos: (
+    hWnd: bigint,
+    hWndInsertAfter: bigint,
+    x: number,
+    y: number,
+    cx: number,
+    cy: number,
+    uFlags: number,
+  ) => boolean;
+  dwmSetWindowAttribute: (
+    hWnd: bigint,
+    dwAttribute: number,
+    pvAttribute: Uint32Array,
+    cbAttribute: number,
+  ) => number;
+} | null | undefined;
+
+function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): void {
+  if (process.platform !== 'win32' || win.isDestroyed()) return;
+  try {
+    if (cachedOverlayWin32Bindings === undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const koffi = require('koffi') as typeof import('koffi');
+      const user32 = koffi.load('user32.dll');
+      const dwmapi = koffi.load('dwmapi.dll');
+      cachedOverlayWin32Bindings = {
+        getWindowLongW: user32.func('int32 __stdcall GetWindowLongW(uintptr_t hWnd, int nIndex)'),
+        setWindowLongW: user32.func(
+          'int32 __stdcall SetWindowLongW(uintptr_t hWnd, int nIndex, int32 dwNewLong)',
+        ),
+        setWindowPos: user32.func(
+          'bool __stdcall SetWindowPos(uintptr_t hWnd, uintptr_t hWndInsertAfter, int X, int Y, int cx, int cy, uint32 uFlags)',
+        ),
+        dwmSetWindowAttribute: dwmapi.func(
+          'int32 __stdcall DwmSetWindowAttribute(uintptr_t hWnd, uint32 dwAttribute, const uint32* pvAttribute, uint32 cbAttribute)',
+        ),
+      };
+    }
+    if (!cachedOverlayWin32Bindings) return;
+
+    const nativeHandle = win.getNativeWindowHandle();
+    const hwnd =
+      nativeHandle.length >= 8
+        ? nativeHandle.readBigUInt64LE(0)
+        : BigInt(nativeHandle.readUInt32LE(0));
+
+    // GWL_STYLE (-16): strip WS_CAPTION (0x00C00000), WS_SYSMENU (0x00080000),
+    // WS_THICKFRAME (0x00040000), WS_MINIMIZEBOX (0x00020000), WS_MAXIMIZEBOX (0x00010000)
+    // and ensure WS_POPUP (0x80000000) is set so Windows never draws a 23px non-client
+    // classic grey caption bar behind the transparent overlay window.
+    const currentStyle = cachedOverlayWin32Bindings.getWindowLongW(hwnd, -16) >>> 0;
+    const needsStyleFix = (currentStyle & 0x80000000) === 0 || (currentStyle & 0x00cf0000) !== 0;
+    if (needsStyleFix) {
+      const nextStyle = ((currentStyle & ~0x00cf0000) | 0x80000000) | 0;
+      cachedOverlayWin32Bindings.setWindowLongW(hwnd, -16, nextStyle);
+      // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
+      cachedOverlayWin32Bindings.setWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x0037);
+    }
+    if (forceDwm || needsStyleFix) {
+      // DWMWA_NCRENDERING_POLICY (2) = DWMNCRP_DISABLED (1)
+      cachedOverlayWin32Bindings.dwmSetWindowAttribute(hwnd, 2, new Uint32Array([1]), 4);
+    }
+  } catch {
+    cachedOverlayWin32Bindings = null;
+  }
+}
+
 async function createMainWindow(
   userDataDir: string,
   settingsStore: SettingsStore,
@@ -861,11 +931,15 @@ async function createMainWindow(
         title: '',
         parent: hostWin,
         frame: false,
+        thickFrame: false,
         transparent: true,
         backgroundColor: '#00000000',
         hasShadow: false,
         resizable: false,
         movable: false,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
         skipTaskbar: true,
         autoHideMenuBar: true,
         show: false,
@@ -908,17 +982,19 @@ async function createMainWindow(
   mainWindow = win;
 
   if (mpvReady && hostWin) {
-    // Prevent Windows DefWindowProc(WM_SETTEXT) from painting a classic grey titlebar
-    // on top of the frameless transparent overlay BrowserWindow when web.stremio.com
-    // updates document.title (e.g. "Stremio - Freedom to Stream").
+    // Prevent Windows DefWindowProc(WM_SETTEXT) and DWM from painting a classic grey
+    // non-client caption bar on top of the frameless transparent overlay BrowserWindow.
+    win.setMenu(null);
     win.on('page-title-updated', (event) => {
       event.preventDefault();
     });
+    enforceBorderlessOverlayWin32(win, true);
 
     const syncOverlayBounds = () => {
       if (!hostWin || hostWin.isDestroyed() || win.isDestroyed()) return;
       if (hostWin.isMinimized()) return;
       mpvController?.hideHostOccluders();
+      enforceBorderlessOverlayWin32(win, false);
       const content = hostWin.getContentBounds();
       if (content.width > 0 && content.height > 0) {
         win.setBounds(content, false);
@@ -986,6 +1062,7 @@ async function createMainWindow(
       }
       if (!win.isDestroyed()) {
         win.show();
+        enforceBorderlessOverlayWin32(win, true);
         win.focus();
       }
     });
