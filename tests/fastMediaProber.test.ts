@@ -4,7 +4,11 @@ import {
   FastMediaProber,
   parseMatroskaSubtitleTracks,
   parseMp4SubtitleTracks,
+  parseSubtitleTracksFromHeaderBuffer,
 } from '../src/main/fastMediaProber';
+import { LocalStreamProxy } from '../src/main/localStreamProxy';
+import { toContentProbeCacheKey } from '../src/main/streamPickerService';
+import { StreamUrlResolver } from '../src/main/streamUrlResolver';
 
 function encodeVintSize(len: number): Buffer {
   if (len < 0x7f) return Buffer.from([0x80 | len]);
@@ -126,5 +130,77 @@ describe('fastMediaProber', () => {
       prober.dispose();
       server.close();
     }
+  });
+
+  it('stops streaming early once MKV Tracks arrives instead of reading full 256 KiB', async () => {
+    const mkvHeader = buildSyntheticMkvBuffer();
+    const padded = Buffer.concat([mkvHeader, Buffer.alloc(240 * 1024, 0x00)]);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(206, {
+        'Content-Type': 'video/x-matroska',
+        'Content-Range': `bytes 0-${padded.length - 1}/${padded.length}`,
+        'Content-Length': padded.length,
+      });
+      // Drip in 4 KiB chunks so incremental parser triggers early abort
+      let offset = 0;
+      const sendNext = () => {
+        if (res.destroyed || offset >= padded.length) {
+          if (!res.destroyed) res.end();
+          return;
+        }
+        const chunk = padded.subarray(offset, offset + 4096);
+        offset += 4096;
+        res.write(chunk);
+        setTimeout(sendNext, 2);
+      };
+      sendNext();
+    });
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const addr = server.address() as { port: number };
+    const prober = new FastMediaProber();
+    try {
+      const result = await prober.probeUrl(`http://127.0.0.1:${addr.port}/big.mkv`, 3000);
+      expect(result).not.toBeNull();
+      expect(result!.tracks).toHaveLength(2);
+      expect(result!.bytesRead).toBeLessThan(32 * 1024);
+    } finally {
+      prober.dispose();
+      server.close();
+    }
+  });
+
+  it('parses RAM header buffer synchronously and shares content-identity cache keys across rotating Debrid URLs', () => {
+    const mkv = buildSyntheticMkvBuffer();
+    const ramParsed = parseSubtitleTracksFromHeaderBuffer(mkv);
+    expect(ramParsed.parsed).toBe(true);
+    expect(ramParsed.tracks).toHaveLength(2);
+
+    const k1 = toContentProbeCacheKey(
+      {
+        url: 'https://torrentio.strem.fun/resolve/torbox/TOKEN_A/abc/0',
+        behaviorHints: { filename: 'Jujutsu.Kaisen.S02E14.1080p.WEB-DL.mkv', videoSize: 1_450_000_000 },
+      },
+      'url:https://torrentio.strem.fun/resolve/torbox/TOKEN_A/abc/0',
+    );
+    const k2 = toContentProbeCacheKey(
+      {
+        url: 'https://stremio.torbox.app/dl/TOKEN_B/xyz',
+        behaviorHints: { filename: 'Jujutsu.Kaisen.S02E14.1080p.WEB-DL.mkv', videoSize: 1_450_000_000 },
+      },
+      'url:https://stremio.torbox.app/dl/TOKEN_B/xyz',
+    );
+    expect(k1).toBe(k2);
+    expect(k1.startsWith('fn:')).toBe(true);
+    expect(k1).not.toContain('TOKEN_A');
+
+    const resolver = new StreamUrlResolver();
+    resolver.seedResolvedUrl('https://addon.example/resolve/1', 'https://cdn.example/file.mkv', 8192);
+    expect(resolver.getCachedFinalUrl('https://addon.example/resolve/1')).toBe('https://cdn.example/file.mkv');
+
+    const proxy = new LocalStreamProxy();
+    proxy.seedResolvedUrl('https://addon.example/resolve/1', 'https://cdn.example/file.mkv');
+    expect(proxy.getCachedFinalUrl('https://addon.example/resolve/1')).toBe('https://cdn.example/file.mkv');
+    proxy.dispose();
   });
 });

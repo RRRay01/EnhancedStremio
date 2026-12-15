@@ -280,6 +280,7 @@ export interface RankedStream {
   resolution: '4K' | '1080p' | '720p' | 'SD' | 'Unknown';
   resolutionPx: number;
   isCachedDebrid: boolean;
+  isUncachedDebrid?: boolean;
   debridProvider?: string;
   seeders: number | null;
   sizeBytes: number | null;

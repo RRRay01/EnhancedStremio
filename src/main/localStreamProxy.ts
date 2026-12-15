@@ -161,6 +161,7 @@ export class LocalStreamProxy {
   private nextStreamNum = 1;
   private readonly urlToId = new Map<string, string>();
   private readonly streams = new Map<string, ActiveStreamState>();
+  private readonly seededFinalUrls = new Map<string, { finalUrl: string; seededAt: number }>();
   private activeStreamId: string | null = null;
 
   constructor(private readonly options?: { allowLocalhostForTest?: boolean }) {}
@@ -199,11 +200,54 @@ export class LocalStreamProxy {
 
   getCachedFinalUrl(rawUrl: string): string | null {
     const id = this.urlToId.get(rawUrl);
+    if (id) {
+      const state = this.streams.get(id);
+      if (state?.meta && Date.now() - state.meta.resolvedAt < METADATA_TTL_MS) {
+        return state.meta.finalUrl;
+      }
+    }
+    const seeded = this.seededFinalUrls.get(rawUrl);
+    if (seeded) {
+      if (Date.now() - seeded.seededAt < METADATA_TTL_MS) {
+        return seeded.finalUrl;
+      }
+      this.seededFinalUrls.delete(rawUrl);
+    }
+    return null;
+  }
+
+  /**
+   * Seeds an already-resolved final CDN URL (e.g. discovered during FastMediaProber)
+   * so clicking Play skips the Debrid/TorBox 302 redirect round-trip.
+   */
+  seedResolvedUrl(rawUrl: string, finalUrl: string): void {
+    if (!rawUrl || !finalUrl || !isHttpUrl(rawUrl) || !isHttpUrl(finalUrl)) return;
+    if (rawUrl === finalUrl) return;
+    this.seededFinalUrls.delete(rawUrl);
+    this.seededFinalUrls.set(rawUrl, { finalUrl, seededAt: Date.now() });
+    while (this.seededFinalUrls.size > 64) {
+      const oldest = this.seededFinalUrls.keys().next().value;
+      if (oldest !== undefined) this.seededFinalUrls.delete(oldest);
+      else break;
+    }
+  }
+
+  /**
+   * Returns any already-fetched opening header bytes (Block 0) from RAM so
+   * StreamPickerService can parse embedded subtitles in 0 ms with zero HTTP traffic.
+   */
+  getHeadBuffer(rawUrl: string): Buffer | null {
+    const id = this.urlToId.get(rawUrl);
     if (!id) return null;
     const state = this.streams.get(id);
-    if (!state?.meta) return null;
-    if (Date.now() - state.meta.resolvedAt >= METADATA_TTL_MS) return null;
-    return state.meta.finalUrl;
+    if (!state) return null;
+    const block0 = state.blocks.get(0);
+    if (block0 && block0.byteLength >= 1024) return block0;
+    const inf0 = state.inFlightBlocks.get(0);
+    if (inf0 && inf0.bytesReceived >= 8192) {
+      return sliceInFlight(inf0, 0, Math.min(inf0.bytesReceived, 256 * 1024));
+    }
+    return null;
   }
 
   canProxyUrl(rawUrl: string): boolean {
@@ -594,11 +638,23 @@ export class LocalStreamProxy {
     const signal = state.abortController.signal;
     const task = (async (): Promise<StreamMetadata | null> => {
       try {
-        const { res, finalUrl } = await this.openUpstreamRange(
-          state.rawUrl,
+        const seeded = this.getCachedFinalUrl(state.rawUrl);
+        let opened = await this.openUpstreamRange(
+          seeded ?? state.rawUrl,
           `bytes=0-${BLOCK_SIZE - 1}`,
           signal,
         );
+        // If a previously seeded CDN URL expired, retry once from rawUrl
+        if (
+          seeded &&
+          seeded !== state.rawUrl &&
+          ((opened.res.statusCode ?? 0) < 200 || (opened.res.statusCode ?? 0) >= 300)
+        ) {
+          opened.res.resume();
+          this.seededFinalUrls.delete(state.rawUrl);
+          opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
+        }
+        const { res, finalUrl } = opened;
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
           res.resume();

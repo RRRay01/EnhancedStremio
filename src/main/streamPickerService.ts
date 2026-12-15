@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import { join } from 'node:path';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import {
   buildStremioPlayerHashUrl,
   getStreamUniqueId,
@@ -14,8 +17,11 @@ import type {
   StremioLibrarySnapshot,
   StremioStreamRaw,
 } from '../shared/types';
+import {
+  FastMediaProber,
+  parseSubtitleTracksFromHeaderBuffer,
+} from './fastMediaProber';
 import type { LocalStreamProxy } from './localStreamProxy';
-import { FastMediaProber } from './fastMediaProber';
 import type { SettingsStore } from './settingsStore';
 import type { StreamAddonEndpoint, StremioDataService } from './stremioDataService';
 import type { StreamUrlResolver } from './streamUrlResolver';
@@ -28,8 +34,11 @@ interface CachedAddonStreams {
 
 const STREAM_CACHE_TTL_MS = 2 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 60;
-const PROBE_CACHE_MAX_ENTRIES = 400;
+const PROBE_CACHE_MAX_ENTRIES = 600;
 const SERVER_BASE_URL = 'http://127.0.0.1:11470';
+const ADDON_TIMEOUT_MS = 3500;
+const FIRST_ADDON_COALESCE_MS = 180;
+const PROGRESSIVE_EMIT_THROTTLE_MS = 140;
 
 function toSafeProbeCacheKey(streamId: string): string {
   if (streamId.startsWith('url:')) {
@@ -38,36 +47,140 @@ function toSafeProbeCacheKey(streamId: string): string {
   return streamId;
 }
 
+/**
+ * Stable content-identity disk cache key so probe results are reused across addons
+ * and rotating Debrid tokens (giving instant 0 ms hits on repeat releases).
+ * Never writes plaintext URLs/tokens to disk.
+ */
+export function toContentProbeCacheKey(stream: StremioStreamRaw, streamId: string): string {
+  if (stream.infoHash) {
+    return `bt:${stream.infoHash.toLowerCase()}:${stream.fileIdx ?? 0}`;
+  }
+  const filename = stream.behaviorHints?.filename?.trim().toLowerCase();
+  if (filename && filename.length >= 6) {
+    const size =
+      typeof stream.behaviorHints?.videoSize === 'number' && stream.behaviorHints.videoSize > 0
+        ? stream.behaviorHints.videoSize
+        : 0;
+    const hash = createHash('sha256').update(`${filename}|${size}`).digest('hex').slice(0, 32);
+    return `fn:${hash}`;
+  }
+  return toSafeProbeCacheKey(streamId);
+}
+
 function addonBaseUrl(transportUrl: string): string {
   return transportUrl.replace(/\/manifest\.json(?:\?.*)?$/i, '').replace(/\/+$/, '');
 }
 
-async function fetchJsonWithTimeout<T>(
-  url: string,
+const addonHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
+const addonHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
+
+/**
+ * IPv4-only keep-alive JSON fetcher (bypasses ISP IPv6 blackholes that stall Node fetch()).
+ */
+function fetchJsonIpv4<T>(
+  rawUrl: string,
   timeoutMs: number,
   externalSignal?: AbortSignal,
+  redirectDepth = 0,
 ): Promise<T | null> {
-  if (externalSignal?.aborted) return null;
-  const controller = new AbortController();
-  const onExternalAbort = () => controller.abort();
-  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return null;
+  if (externalSignal?.aborted || redirectDepth > 4) return Promise.resolve(null);
+
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      resolve(null);
+      return;
     }
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExternalAbort);
-  }
+
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    let settled = false;
+    const done = (val: T | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onAbort);
+      resolve(val);
+    };
+
+    const req = mod.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: isHttps ? addonHttpsAgent : addonHttpAgent,
+        headers: {
+          Accept: 'application/json',
+          'Accept-Encoding': 'gzip, deflate, br',
+          'User-Agent': 'StremioEnhanced/1.3',
+        },
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          try {
+            const nextUrl = new URL(res.headers.location, parsed).toString();
+            void fetchJsonIpv4<T>(nextUrl, timeoutMs, externalSignal, redirectDepth + 1).then(done);
+          } catch {
+            done(null);
+          }
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          done(null);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let totalBytes = 0;
+        const MAX_JSON_BYTES = 4 * 1024 * 1024;
+        res.on('data', (chunk: Buffer) => {
+          totalBytes += chunk.byteLength;
+          if (totalBytes > MAX_JSON_BYTES) {
+            res.destroy();
+            done(null);
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          try {
+            let body = Buffer.concat(chunks, totalBytes);
+            const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+            if (enc.includes('br')) {
+              body = brotliDecompressSync(body, { maxOutputLength: 8 * 1024 * 1024 });
+            } else if (enc.includes('gzip')) {
+              body = gunzipSync(body, { maxOutputLength: 8 * 1024 * 1024 });
+            } else if (enc.includes('deflate')) {
+              body = inflateSync(body, { maxOutputLength: 8 * 1024 * 1024 });
+            }
+            done(JSON.parse(body.toString('utf8')) as T);
+          } catch {
+            done(null);
+          }
+        });
+        res.on('error', () => done(null));
+      },
+    );
+
+    const onAbort = () => {
+      req.destroy();
+      done(null);
+    };
+    externalSignal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      req.destroy();
+      done(null);
+    }, timeoutMs);
+
+    req.on('error', () => done(null));
+    req.end();
+  });
 }
 
 export class StreamPickerService {
@@ -77,6 +190,7 @@ export class StreamPickerService {
   private readonly streamListCache = new Map<string, CachedAddonStreams>();
   private readonly fastProber = new FastMediaProber();
   private probeAbort = new AbortController();
+  private activeDetailVideoId = '';
   private lastContinueWatchingPrewarmKey = '';
 
   constructor(
@@ -99,7 +213,7 @@ export class StreamPickerService {
 
   /**
    * Immediately cancels any background subtitle probes and redirect warmups
-   * the instant the user starts playback.
+   * the instant the user starts playback or switches to a different episode.
    */
   abortBackgroundProbes(): void {
     this.probeAbort.abort();
@@ -125,7 +239,6 @@ export class StreamPickerService {
           }
         }
       }
-      // Immediately scrub any legacy plaintext Debrid URL keys from disk
       if (migratedPlaintextUrl) {
         this.saveProbeCache();
       }
@@ -156,14 +269,41 @@ export class StreamPickerService {
     }
   }
 
+  private lookupCachedProbe(stream: StremioStreamRaw, streamId: string): ProbedSubtitleTrack[] | undefined {
+    const direct = this.probedSubtitles.get(streamId);
+    if (direct) return direct;
+    const contentKey = toContentProbeCacheKey(stream, streamId);
+    const byContent = this.diskProbeCache.get(contentKey);
+    if (byContent) {
+      this.probedSubtitles.set(streamId, byContent);
+      return byContent;
+    }
+    const safeIdKey = toSafeProbeCacheKey(streamId);
+    if (safeIdKey !== contentKey) {
+      const bySafe = this.diskProbeCache.get(safeIdKey);
+      if (bySafe) {
+        this.probedSubtitles.set(streamId, bySafe);
+        return bySafe;
+      }
+    }
+    return undefined;
+  }
+
+  private storeCachedProbe(
+    stream: StremioStreamRaw,
+    streamId: string,
+    tracks: ProbedSubtitleTrack[],
+  ): void {
+    this.probedSubtitles.set(streamId, tracks);
+    const contentKey = toContentProbeCacheKey(stream, streamId);
+    this.diskProbeCache.set(contentKey, tracks);
+  }
+
   private hydrateKnownProbes(rawStreams: readonly StremioStreamRaw[]): void {
     for (let i = 0; i < rawStreams.length; i++) {
-      const id = getStreamUniqueId(rawStreams[i], i);
-      if (this.probedSubtitles.has(id)) continue;
-      const cached = this.diskProbeCache.get(toSafeProbeCacheKey(id));
-      if (cached) {
-        this.probedSubtitles.set(id, cached);
-      }
+      const stream = rawStreams[i];
+      const id = getStreamUniqueId(stream, i);
+      this.lookupCachedProbe(stream, id);
     }
   }
 
@@ -192,7 +332,11 @@ export class StreamPickerService {
       addons.map(async (addon) => {
         const base = addonBaseUrl(addon.transportUrl!);
         const url = `${base}/stream/${encodeURIComponent(type)}/${encodeURIComponent(videoId)}.json`;
-        const data = await fetchJsonWithTimeout<{ streams?: StremioStreamRaw[] }>(url, 6500, signal);
+        const data = await fetchJsonIpv4<{ streams?: StremioStreamRaw[] }>(
+          url,
+          ADDON_TIMEOUT_MS,
+          signal,
+        );
         if (!data || !Array.isArray(data.streams)) return [];
         return data.streams.map((s) => ({
           ...s,
@@ -204,38 +348,136 @@ export class StreamPickerService {
     );
 
     const flat = results.flat();
-    if (flat.length > 0) {
-      this.streamListCache.delete(cacheKey);
-      this.streamListCache.set(cacheKey, {
-        fetchedAt: Date.now(),
-        streams: flat,
-        queriedAddons: addons.length,
-      });
-      while (this.streamListCache.size > STREAM_CACHE_MAX_ENTRIES) {
-        const oldest = this.streamListCache.keys().next().value;
-        if (oldest !== undefined) this.streamListCache.delete(oldest);
-        else break;
-      }
-    }
+    this.putStreamListCache(cacheKey, flat, addons.length);
     return { streams: flat, queriedAddons: addons.length };
+  }
+
+  private putStreamListCache(
+    cacheKey: string,
+    streams: StremioStreamRaw[],
+    queriedAddons: number,
+  ): void {
+    if (streams.length === 0) return;
+    this.streamListCache.delete(cacheKey);
+    this.streamListCache.set(cacheKey, {
+      fetchedAt: Date.now(),
+      streams,
+      queriedAddons,
+    });
+    while (this.streamListCache.size > STREAM_CACHE_MAX_ENTRIES) {
+      const oldest = this.streamListCache.keys().next().value;
+      if (oldest !== undefined) this.streamListCache.delete(oldest);
+      else break;
+    }
+  }
+
+  /**
+   * Progressive addon fetcher: resolves as soon as the first fast addon returns streams
+   * (+ a 180 ms grace window to coalesce other fast addons) instead of blocking 6.5 s
+   * waiting for the slowest or dead addon! Slower addons continue in the background and
+   * invoke `onMoreStreams` when they finish.
+   */
+  private fetchRawStreamsProgressive(
+    type: 'movie' | 'series',
+    videoId: string,
+    signal: AbortSignal | undefined,
+    onMoreStreams: (allStreams: StremioStreamRaw[], queriedAddons: number) => void,
+  ): Promise<{ streams: StremioStreamRaw[]; queriedAddons: number }> {
+    const cacheKey = `${type}:${videoId}`;
+    const cached = this.streamListCache.get(cacheKey);
+    if (cached && Date.now() - cached.fetchedAt < STREAM_CACHE_TTL_MS) {
+      return Promise.resolve({ streams: cached.streams, queriedAddons: cached.queriedAddons });
+    }
+
+    const addons = this.getStreamAddons(type);
+    if (addons.length === 0 || signal?.aborted) {
+      return Promise.resolve({ streams: [], queriedAddons: 0 });
+    }
+
+    return new Promise((resolve) => {
+      const accumulated: StremioStreamRaw[] = [];
+      let completed = 0;
+      let resolvedInitial = false;
+      let coalesceTimer: NodeJS.Timeout | null = null;
+
+      const finishInitial = () => {
+        if (resolvedInitial) return;
+        resolvedInitial = true;
+        if (coalesceTimer) {
+          clearTimeout(coalesceTimer);
+          coalesceTimer = null;
+        }
+        this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+        resolve({ streams: [...accumulated], queriedAddons: addons.length });
+      };
+
+      const onAddonDone = (items: StremioStreamRaw[]) => {
+        completed++;
+        if (items.length > 0) {
+          accumulated.push(...items);
+        }
+
+        if (completed >= addons.length) {
+          this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+          if (!resolvedInitial) {
+            finishInitial();
+          } else if (items.length > 0 && !signal?.aborted) {
+            onMoreStreams([...accumulated], addons.length);
+          }
+          return;
+        }
+
+        if (!resolvedInitial && accumulated.length > 0 && !coalesceTimer) {
+          // Wait a tiny 180ms grace window so peer fast addons coalesce into the initial card
+          coalesceTimer = setTimeout(finishInitial, FIRST_ADDON_COALESCE_MS);
+        } else if (resolvedInitial && items.length > 0 && !signal?.aborted) {
+          this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+          onMoreStreams([...accumulated], addons.length);
+        }
+      };
+
+      for (const addon of addons) {
+        const base = addonBaseUrl(addon.transportUrl!);
+        const url = `${base}/stream/${encodeURIComponent(type)}/${encodeURIComponent(videoId)}.json`;
+        void fetchJsonIpv4<{ streams?: StremioStreamRaw[] }>(url, ADDON_TIMEOUT_MS, signal)
+          .then((data) => {
+            const list =
+              data && Array.isArray(data.streams)
+                ? data.streams.map((s) => ({
+                    ...s,
+                    addonName: addon.name,
+                    addonId: addon.id,
+                    addonTransportUrl: addon.transportUrl,
+                  }))
+                : [];
+            onAddonDone(list);
+          })
+          .catch(() => onAddonDone([]));
+      }
+    });
   }
 
   private async probeStreamSubtitles(
     stream: StremioStreamRaw,
     streamId: string,
     allowTorrentStart: boolean,
+    probeSignal: AbortSignal,
   ): Promise<ProbedSubtitleTrack[] | null> {
-    const existing =
-      this.probedSubtitles.get(streamId) ??
-      this.diskProbeCache.get(toSafeProbeCacheKey(streamId));
-    if (existing) {
-      this.probedSubtitles.set(streamId, existing);
-      return existing;
-    }
+    const existing = this.lookupCachedProbe(stream, streamId);
+    if (existing) return existing;
 
-    const probeSignal = this.probeAbort.signal;
     let mediaUrl: string | null = null;
     if (stream.url && /^https?:\/\//i.test(stream.url)) {
+      // Zero-network fast path: if LocalStreamProxy already prefetched Block 0, parse in 0.1 ms!
+      const ramHead = this.localStreamProxy?.getHeadBuffer(stream.url);
+      if (ramHead) {
+        const parsedRam = parseSubtitleTracksFromHeaderBuffer(ramHead);
+        if (parsedRam.parsed) {
+          this.storeCachedProbe(stream, streamId, parsedRam.tracks);
+          return parsedRam.tracks;
+        }
+      }
+
       // Reuse pre-resolved direct CDN URL if available so we don't hit Debrid requestdl twice
       mediaUrl =
         this.localStreamProxy?.getCachedFinalUrl(stream.url) ??
@@ -244,33 +486,38 @@ export class StreamPickerService {
     } else if (stream.infoHash && allowTorrentStart) {
       const hash = stream.infoHash.toLowerCase();
       const idx = typeof stream.fileIdx === 'number' ? stream.fileIdx : 0;
-      await fetchJsonWithTimeout(`${SERVER_BASE_URL}/${hash}/create`, 3000, probeSignal);
+      await fetchJsonIpv4(`${SERVER_BASE_URL}/${hash}/create`, 2500, probeSignal);
       mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
     }
 
     if (!mediaUrl || probeSignal.aborted) return null;
 
-    // Fast path: pure-Node in-memory Matroska EBML / MP4 header prober (no ffprobe spawn!)
+    // Fast path: pure-Node incremental Matroska EBML / MP4 header prober (no ffprobe spawn!)
     if (!allowTorrentStart && stream.url && /^https?:\/\//i.test(mediaUrl)) {
-      const fast = await this.fastProber.probeUrl(mediaUrl, 2800, probeSignal);
+      const fast = await this.fastProber.probeUrl(mediaUrl, 2200, probeSignal);
       if (fast) {
-        this.probedSubtitles.set(streamId, fast.tracks);
-        this.diskProbeCache.set(toSafeProbeCacheKey(streamId), fast.tracks);
+        this.storeCachedProbe(stream, streamId, fast.tracks);
+        // Feed resolved CDN URL back into proxy & resolver so clicking Play skips Debrid 302!
+        if (fast.finalUrl && fast.finalUrl !== stream.url) {
+          this.localStreamProxy?.seedResolvedUrl(stream.url, fast.finalUrl);
+          this.urlResolver?.seedResolvedUrl(stream.url, fast.finalUrl, fast.bytesRead);
+        }
         return fast.tracks;
       }
-      if (probeSignal.aborted) return null;
+      // Do NOT fall back to slow ffprobe.exe (hlsv2/probe) on passive HTTP stream timeouts!
+      return null;
     }
 
-    // Fallback for torrents or non-MKV/MP4 containers: local Stremio hlsv2/probe
+    // Fallback for torrents (only when explicitly probing infoHash streams)
     const probeUrl = `${SERVER_BASE_URL}/hlsv2/probe?${new URLSearchParams([['mediaURL', mediaUrl]]).toString()}`;
-    const probed = await fetchJsonWithTimeout<{
+    const probed = await fetchJsonIpv4<{
       streams?: Array<{
         track?: string;
         codec?: string;
         language?: string | null;
         title?: string | null;
       }>;
-    }>(probeUrl, allowTorrentStart ? 5500 : 3200, probeSignal);
+    }>(probeUrl, 4500, probeSignal);
 
     if (!probed || !Array.isArray(probed.streams)) return null;
 
@@ -286,8 +533,7 @@ export class StreamPickerService {
         };
       });
 
-    this.probedSubtitles.set(streamId, subs);
-    this.diskProbeCache.set(toSafeProbeCacheKey(streamId), subs);
+    this.storeCachedProbe(stream, streamId, subs);
     return subs;
   }
 
@@ -305,7 +551,6 @@ export class StreamPickerService {
         await createRes.body?.cancel().catch(() => {});
         if (!createRes.ok) return { ok: false, bytesPreloaded: 0 };
 
-        // Trigger a controlled opening-range read so EngineFS connects peers & fills our 5 GB disk cache
         const mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
         const rangeRes = await fetch(mediaUrl, {
           headers: { Range: `bytes=0-${Math.max(1024 * 1024, maxBytes) - 1}` },
@@ -330,7 +575,6 @@ export class StreamPickerService {
       }
 
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
-        // Prefer LocalStreamProxy prewarm (single-shot 302 resolve + Head & Tail MKV Cues RAM prefetch)
         if (this.localStreamProxy?.canProxyUrl(stream.url)) {
           const warmed = await this.localStreamProxy.prewarmUrl(stream.url, {
             signal,
@@ -390,70 +634,18 @@ export class StreamPickerService {
     const lookupCap = Math.max(5, Math.min(20, maxProbeLookups || 12));
     const usingLibmpv = this.isUsingLibmpv();
 
-    const { streams: rawStreams, queriedAddons } = await this.fetchRawStreams(
-      request.type,
-      request.videoId,
-      false,
-      extraRankHints?.signal,
-    );
-
-    if (rawStreams.length === 0) {
-      return {
-        videoId: request.videoId,
-        preferredSubLang,
-        streams: [],
-        recommended: null,
-        probedCount: 0,
-        queriedAddons,
-        fetchedAt: Date.now(),
-      };
+    // If user navigated to a different episode/movie, cancel stale background probes immediately
+    if (!extraRankHints?.skipBackgroundWarmup && this.activeDetailVideoId !== request.videoId) {
+      this.activeDetailVideoId = request.videoId;
+      this.abortBackgroundProbes();
     }
+    const batchSignal = extraRankHints?.signal ?? this.probeAbort.signal;
 
-    this.hydrateKnownProbes(rawStreams);
-
-    // Pass 1: Instant metadata & cache-hit ranking
-    let ranked = rankStreams(rawStreams, {
-      preferredSubLang,
-      preferCachedDebrid,
-      usingLibmpv,
-      probedSubtitlesById: this.probedSubtitles,
-      preferredBingeGroup: extraRankHints?.preferredBingeGroup,
-      preferredAddonId: extraRankHints?.preferredAddonId,
-    });
-
-    // Pass 2: Fast in-memory EBML/MP4 probing up to `lookupCap` (default 12) streams
-    let probedCount = 0;
-    const candidatesToProbe: Array<{ item: RankedStream; allowTorrent: boolean }> = [];
-    const seenDedupKeys = new Set<string>();
-    const maxDirectProbes = request.probeTop ? lookupCap : Math.min(lookupCap, 12);
-
-    if (!extraRankHints?.skipBackgroundWarmup) {
-      for (const item of ranked.slice(0, Math.max(lookupCap + 4, 16))) {
-        const dedupKey = item.stream.infoHash
-          ? `ih:${item.stream.infoHash.toLowerCase()}:${item.stream.fileIdx ?? 0}`
-          : item.stream.behaviorHints?.filename
-            ? `fn:${item.stream.behaviorHints.filename.toLowerCase()}:${item.stream.behaviorHints.videoSize ?? 0}`
-            : item.id;
-        if (seenDedupKeys.has(dedupKey)) continue;
-        seenDedupKeys.add(dedupKey);
-
-        if (this.probedSubtitles.has(item.id)) {
-          probedCount++;
-          continue;
-        }
-        if (item.stream.url && /^https?:\/\//i.test(item.stream.url) && autoProbeTopStreams) {
-          if (candidatesToProbe.length < maxDirectProbes) {
-            candidatesToProbe.push({ item, allowTorrent: false });
-          }
-        } else if (request.probeTop && item.stream.infoHash) {
-          if (candidatesToProbe.length < 4) {
-            candidatesToProbe.push({ item, allowTorrent: true });
-          }
-        }
-      }
-    }
-
-    const buildSafeResponse = (currentRanked: RankedStream[], currentProbedCount: number): StreamPickerResponse => {
+    const buildSafeResponse = (
+      currentRanked: RankedStream[],
+      currentProbedCount: number,
+      queriedAddons: number,
+    ): StreamPickerResponse => {
       const displayCap = Math.max(12, lookupCap);
       const withUrls = currentRanked.slice(0, displayCap).map((item) => {
         const { addonTransportUrl: _omitSecretUrl, ...safeStream } = item.stream;
@@ -480,50 +672,148 @@ export class StreamPickerService {
       };
     };
 
-    // Pre-resolve + Head/Tail RAM prefetch of the top recommended direct HTTP/Debrid stream
-    const topDirect = ranked[0];
-    let topWarmupPromise: Promise<unknown> | null = null;
-    if (
-      !extraRankHints?.skipBackgroundWarmup &&
-      topDirect?.stream.url &&
-      /^https?:\/\//i.test(topDirect.stream.url)
-    ) {
-      if (this.localStreamProxy?.canProxyUrl(topDirect.stream.url)) {
-        topWarmupPromise = this.localStreamProxy
-          .prewarmUrl(topDirect.stream.url)
-          .catch(() => {});
-      } else if (this.urlResolver) {
-        topWarmupPromise = this.urlResolver
-          .resolveAndWarm(topDirect.stream.url)
-          .catch(() => {});
+    const rankAll = (streams: StremioStreamRaw[]): RankedStream[] => {
+      this.hydrateKnownProbes(streams);
+      return rankStreams(streams, {
+        preferredSubLang,
+        preferCachedDebrid,
+        usingLibmpv,
+        probedSubtitlesById: this.probedSubtitles,
+        preferredBingeGroup: extraRankHints?.preferredBingeGroup,
+        preferredAddonId: extraRankHints?.preferredAddonId,
+      });
+    };
+
+    const countProbedInTop = (rankedList: RankedStream[]): number => {
+      let count = 0;
+      for (const item of rankedList.slice(0, Math.max(lookupCap + 4, 16))) {
+        if (this.probedSubtitles.has(item.id)) count++;
+      }
+      return count;
+    };
+
+    let currentRawStreams: StremioStreamRaw[] = [];
+    let currentQueriedAddons = 0;
+
+    if (extraRankHints?.skipBackgroundWarmup || !this.onStreamsUpdated) {
+      const fetched = await this.fetchRawStreams(
+        request.type,
+        request.videoId,
+        false,
+        batchSignal,
+      );
+      currentRawStreams = fetched.streams;
+      currentQueriedAddons = fetched.queriedAddons;
+    } else {
+      const fetched = await this.fetchRawStreamsProgressive(
+        request.type,
+        request.videoId,
+        batchSignal,
+        (moreStreams, queried) => {
+          if (batchSignal.aborted || this.activeDetailVideoId !== request.videoId) return;
+          currentRawStreams = moreStreams;
+          currentQueriedAddons = queried;
+          const updatedRanked = rankAll(currentRawStreams);
+          this.onStreamsUpdated?.(
+            buildSafeResponse(updatedRanked, countProbedInTop(updatedRanked), currentQueriedAddons),
+          );
+        },
+      );
+      currentRawStreams = fetched.streams;
+      currentQueriedAddons = fetched.queriedAddons;
+    }
+
+    if (currentRawStreams.length === 0) {
+      return {
+        videoId: request.videoId,
+        preferredSubLang,
+        streams: [],
+        recommended: null,
+        probedCount: 0,
+        queriedAddons: currentQueriedAddons,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    // Pass 1: Instant metadata & content-cache-hit ranking
+    let ranked = rankAll(currentRawStreams);
+    const initialProbedCount = countProbedInTop(ranked);
+
+    // Select up to `lookupCap` unique direct/cached streams to probe (skip uncached Debrid!)
+    const candidatesToProbe: Array<{ item: RankedStream; allowTorrent: boolean }> = [];
+    const seenDedupKeys = new Set<string>();
+
+    if (!extraRankHints?.skipBackgroundWarmup) {
+      for (const item of ranked.slice(0, Math.max(lookupCap + 6, 20))) {
+        const dedupKey = toContentProbeCacheKey(item.stream, item.id);
+        if (seenDedupKeys.has(dedupKey)) continue;
+        seenDedupKeys.add(dedupKey);
+
+        if (this.probedSubtitles.has(item.id)) continue;
+        // Skip uncached Debrid links (they stall or trigger unwanted Debrid download queues)
+        if (item.isUncachedDebrid) continue;
+
+        if (item.stream.url && /^https?:\/\//i.test(item.stream.url) && autoProbeTopStreams) {
+          if (candidatesToProbe.length < lookupCap) {
+            candidatesToProbe.push({ item, allowTorrent: false });
+          }
+        } else if (request.probeTop && item.stream.infoHash) {
+          if (candidatesToProbe.length < 4) {
+            candidatesToProbe.push({ item, allowTorrent: true });
+          }
+        }
       }
     }
 
-    // Run fast parallel probe pool (concurrency = 6)
-    const runProbeBatch = async (): Promise<void> => {
-      if (candidatesToProbe.length === 0) return;
-      if (
-        topWarmupPromise &&
-        topDirect &&
-        candidatesToProbe.some((c) => c.item.id === topDirect.id)
-      ) {
-        await Promise.race([
-          topWarmupPromise,
-          new Promise((r) => setTimeout(r, 1200)),
-        ]);
+    // Fire-and-forget prewarm of #1 direct stream in parallel (no blocking barrier!)
+    const topDirect = ranked[0];
+    if (
+      !extraRankHints?.skipBackgroundWarmup &&
+      topDirect &&
+      !topDirect.isUncachedDebrid &&
+      topDirect.stream.url &&
+      /^https?:\/\//i.test(topDirect.stream.url)
+    ) {
+      if (this.localStreamProxy?.canProxyUrl(topDirect.stream.url)) {
+        void this.localStreamProxy.prewarmUrl(topDirect.stream.url).catch(() => {});
+      } else if (this.urlResolver) {
+        void this.urlResolver.resolveAndWarm(topDirect.stream.url).catch(() => {});
       }
+    }
+
+    // Run fast parallel incremental EBML probe pool (concurrency = 6) with live per-probe UI updates!
+    const runProbeBatch = async (emitProgressively: boolean): Promise<void> => {
+      if (candidatesToProbe.length === 0) return;
 
       const concurrency = 6;
       let cursor = 0;
       let newlyProbed = 0;
+      let lastEmitAt = 0;
+
+      const maybeEmitLive = (force = false) => {
+        if (!emitProgressively || !this.onStreamsUpdated || batchSignal.aborted) return;
+        const now = Date.now();
+        if (!force && now - lastEmitAt < PROGRESSIVE_EMIT_THROTTLE_MS) return;
+        lastEmitAt = now;
+        ranked = rankAll(currentRawStreams);
+        this.onStreamsUpdated(
+          buildSafeResponse(ranked, countProbedInTop(ranked), currentQueriedAddons),
+        );
+      };
 
       const worker = async () => {
-        while (cursor < candidatesToProbe.length && !this.probeAbort.signal.aborted) {
+        while (cursor < candidatesToProbe.length && !batchSignal.aborted) {
           const idx = cursor++;
           const { item, allowTorrent } = candidatesToProbe[idx];
-          const tracks = await this.probeStreamSubtitles(item.stream, item.id, allowTorrent);
+          const tracks = await this.probeStreamSubtitles(
+            item.stream,
+            item.id,
+            allowTorrent,
+            batchSignal,
+          );
           if (tracks !== null) {
             newlyProbed++;
+            maybeEmitLive(false);
           }
         }
       };
@@ -532,34 +822,25 @@ export class StreamPickerService {
         Array.from({ length: Math.min(concurrency, candidatesToProbe.length) }, () => worker()),
       );
 
-      probedCount += newlyProbed;
       if (newlyProbed > 0) {
         this.saveProbeCache();
-        ranked = rankStreams(rawStreams, {
-          preferredSubLang,
-          preferCachedDebrid,
-          usingLibmpv,
-          probedSubtitlesById: this.probedSubtitles,
-          preferredBingeGroup: extraRankHints?.preferredBingeGroup,
-          preferredAddonId: extraRankHints?.preferredAddonId,
-        });
+        ranked = rankAll(currentRawStreams);
+        maybeEmitLive(true);
+      } else if (emitProgressively && !batchSignal.aborted) {
+        maybeEmitLive(true);
       }
     };
 
     if (candidatesToProbe.length > 0 && !request.probeTop && this.onStreamsUpdated) {
-      // Progressive mode: return Pass-1 instant ranking immediately, then push live update
-      // as soon as the fast EBML parallel batch completes (~200-500ms)!
-      const initialResponse = buildSafeResponse(ranked, probedCount);
-      void runProbeBatch().then(() => {
-        if (!this.probeAbort.signal.aborted) {
-          this.onStreamsUpdated?.(buildSafeResponse(ranked, probedCount));
-        }
-      });
+      // Progressive mode: return Pass-1 instant ranking right away, then stream live
+      // updates as each fast incremental EBML probe completes!
+      const initialResponse = buildSafeResponse(ranked, initialProbedCount, currentQueriedAddons);
+      void runProbeBatch(true);
       return initialResponse;
     }
 
-    await runProbeBatch();
-    return buildSafeResponse(ranked, probedCount);
+    await runProbeBatch(false);
+    return buildSafeResponse(ranked, countProbedInTop(ranked), currentQueriedAddons);
   }
 
   /**
@@ -593,7 +874,9 @@ export class StreamPickerService {
         probedSubtitlesById: this.probedSubtitles,
       });
 
-      const bestDirect = ranked.find((r) => r.stream.url && /^https?:\/\//i.test(r.stream.url));
+      const bestDirect = ranked.find(
+        (r) => !r.isUncachedDebrid && r.stream.url && /^https?:\/\//i.test(r.stream.url),
+      );
       if (bestDirect?.stream.url) {
         if (this.localStreamProxy?.canProxyUrl(bestDirect.stream.url)) {
           const warmed = await this.localStreamProxy.prewarmUrl(bestDirect.stream.url);

@@ -51,6 +51,21 @@ export class StreamUrlResolver {
   }
 
   /**
+   * Seeds an already-resolved final CDN URL (e.g. discovered during FastMediaProber
+   * header probing) so subsequent playback skips the Debrid 302 redirect round-trip.
+   */
+  seedResolvedUrl(rawUrl: string, finalUrl: string, bytesWarmed = 0): void {
+    if (!rawUrl || !finalUrl || !isHttpUrl(rawUrl) || !isHttpUrl(finalUrl)) return;
+    if (isLocalhostUrl(rawUrl) || isLocalhostUrl(finalUrl)) return;
+    this.putCache({
+      rawUrl,
+      finalUrl,
+      resolvedAt: Date.now(),
+      bytesWarmed,
+    });
+  }
+
+  /**
    * Immediately cancels all in-flight background pre-warms so active playback gets
    * 100% of bandwidth and Debrid concurrent-request budget.
    */

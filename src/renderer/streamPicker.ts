@@ -455,6 +455,8 @@ export class StreamPickerUI {
       `
       : '';
 
+    const prevListScrollTop = this.cardEl.querySelector<HTMLElement>('.list')?.scrollTop ?? 0;
+
     this.cardEl.classList.add('visible');
     this.cardEl.innerHTML = `
       <div class="head">
@@ -478,6 +480,10 @@ export class StreamPickerUI {
         ${listHtml}
       </div>
     `;
+    const nextList = this.cardEl.querySelector<HTMLElement>('.list');
+    if (nextList && prevListScrollTop > 0) {
+      nextList.scrollTop = prevListScrollTop;
+    }
     this.bindHandlers();
   }
 

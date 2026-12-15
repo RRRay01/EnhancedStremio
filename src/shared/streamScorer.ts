@@ -172,14 +172,14 @@ export function parseCodec(text: string): string | undefined {
 export function detectCachedDebrid(
   stream: StremioStreamRaw,
   combinedText: string,
-): { isCached: boolean; provider?: string } {
+): { isCached: boolean; isUncached?: boolean; provider?: string } {
   for (const pat of CACHED_DEBRID_PATTERNS) {
     if (pat.regex.test(combinedText)) {
-      return { isCached: true, provider: pat.provider };
+      return { isCached: true, isUncached: false, provider: pat.provider };
     }
   }
   if (UNCACHED_DEBRID_REGEX.test(combinedText)) {
-    return { isCached: false };
+    return { isCached: false, isUncached: true };
   }
   // Direct HTTPS URL without a torrent infoHash is an instant HTTP/Debrid stream
   if (
@@ -187,9 +187,9 @@ export function detectCachedDebrid(
     /^https?:\/\//i.test(stream.url) &&
     !stream.infoHash
   ) {
-    return { isCached: true, provider: 'Direct HTTP' };
+    return { isCached: true, isUncached: false, provider: 'Direct HTTP' };
   }
-  return { isCached: false };
+  return { isCached: false, isUncached: false };
 }
 
 export interface RankStreamsOptions {
@@ -324,6 +324,7 @@ export function rankStreams(
       resolution: res.label,
       resolutionPx: res.px,
       isCachedDebrid: debrid.isCached,
+      isUncachedDebrid: debrid.isUncached,
       debridProvider: debrid.provider,
       seeders,
       sizeBytes: size.bytes,

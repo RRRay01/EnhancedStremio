@@ -199,18 +199,20 @@ function parseSeekHeadForTracks(buf: Buffer, start: number, end: number): number
 export interface MatroskaProbeParseResult {
   isMatroska: boolean;
   foundTracks: boolean;
+  tracksComplete: boolean;
   tracks: ProbedSubtitleTrack[];
   seekTracksAbsoluteOffset?: number;
 }
 
 /**
  * Pure in-memory Matroska/WebM EBML parser.
- * Parses embedded subtitle tracks directly from the opening header buffer,
- * or returns the exact absolute byte offset of `Tracks` from `SeekHead` if deferred.
+ * Supports incremental streaming checks (`tracksComplete`) so HTTP probes can abort
+ * as soon as the full `Tracks` element arrives (typically 8–24 KiB) or jump immediately
+ * via `SeekHead` when fonts/attachments precede `Tracks`.
  */
 export function parseMatroskaSubtitleTracks(buf: Buffer): MatroskaProbeParseResult {
   if (buf.length < 12) {
-    return { isMatroska: false, foundTracks: false, tracks: [] };
+    return { isMatroska: false, foundTracks: false, tracksComplete: false, tracks: [] };
   }
 
   // Check if buffer starts directly with a Tracks element (targeted SeekHead follow-up fetch)
@@ -219,17 +221,19 @@ export function parseMatroskaSubtitleTracks(buf: Buffer): MatroskaProbeParseResu
     const sizeRes = readEbmlSize(buf, firstId.length);
     if (sizeRes) {
       const start = firstId.length + sizeRes.length;
+      const tracksComplete = !sizeRes.unknown && start + sizeRes.value <= buf.length;
       const end = sizeRes.unknown ? buf.length : Math.min(buf.length, start + sizeRes.value);
       return {
         isMatroska: true,
         foundTracks: true,
+        tracksComplete,
         tracks: parseTracksContainer(buf, start, end),
       };
     }
   }
 
   if (!firstId || firstId.id !== EBML_ID_HEADER) {
-    return { isMatroska: false, foundTracks: false, tracks: [] };
+    return { isMatroska: false, foundTracks: false, tracksComplete: false, tracks: [] };
   }
 
   let pos = 0;
@@ -258,9 +262,11 @@ export function parseMatroskaSubtitleTracks(buf: Buffer): MatroskaProbeParseResu
         const cEnd = cSize.unknown ? segEnd : Math.min(segEnd, childPos + cSize.value);
 
         if (cId.id === EBML_ID_TRACKS) {
+          const tracksComplete = !cSize.unknown && childPos + cSize.value <= buf.length;
           return {
             isMatroska: true,
             foundTracks: true,
+            tracksComplete,
             tracks: parseTracksContainer(buf, childPos, cEnd),
           };
         }
@@ -282,6 +288,7 @@ export function parseMatroskaSubtitleTracks(buf: Buffer): MatroskaProbeParseResu
   return {
     isMatroska: true,
     foundTracks: false,
+    tracksComplete: false,
     tracks: [],
     seekTracksAbsoluteOffset:
       segmentDataStart >= 0 && seekTracksRelOffset !== undefined
@@ -302,7 +309,7 @@ function parseMp4Boxes(
   buf: Buffer,
   start: number,
   end: number,
-  onBox: (type: string, dataStart: number, boxEnd: number) => void,
+  onBox: (type: string, dataStart: number, boxEnd: number, complete: boolean) => void,
 ): void {
   let pos = start;
   while (pos + 8 <= end) {
@@ -315,9 +322,11 @@ function parseMp4Boxes(
     } else if (size === 0) {
       size = end - pos;
     }
-    if (size < headerLen || pos + size > end + 16) break;
+    if (size < headerLen) break;
+    const complete = pos + size <= end;
     const boxEnd = Math.min(end, pos + size);
-    onBox(type, pos + headerLen, boxEnd);
+    onBox(type, pos + headerLen, boxEnd, complete);
+    if (!complete) break;
     pos += size;
   }
 }
@@ -325,18 +334,25 @@ function parseMp4Boxes(
 /**
  * Pure in-memory MP4/M4V `moov -> trak -> mdia` subtitle track parser.
  */
-export function parseMp4SubtitleTracks(buf: Buffer): { isMp4: boolean; foundMoov: boolean; tracks: ProbedSubtitleTrack[] } {
-  if (buf.length < 12) return { isMp4: false, foundMoov: false, tracks: [] };
+export function parseMp4SubtitleTracks(buf: Buffer): {
+  isMp4: boolean;
+  foundMoov: boolean;
+  moovComplete: boolean;
+  tracks: ProbedSubtitleTrack[];
+} {
+  if (buf.length < 12) return { isMp4: false, foundMoov: false, moovComplete: false, tracks: [] };
   const ftyp = buf.toString('ascii', 4, 8);
   const isMp4 = ftyp === 'ftyp' || ftyp === 'moov' || ftyp === 'wide' || ftyp === 'free';
-  if (!isMp4) return { isMp4: false, foundMoov: false, tracks: [] };
+  if (!isMp4) return { isMp4: false, foundMoov: false, moovComplete: false, tracks: [] };
 
   let foundMoov = false;
+  let moovComplete = false;
   const tracks: ProbedSubtitleTrack[] = [];
 
-  parseMp4Boxes(buf, 0, buf.length, (type, dataStart, boxEnd) => {
+  parseMp4Boxes(buf, 0, buf.length, (type, dataStart, boxEnd, complete) => {
     if (type !== 'moov') return;
     foundMoov = true;
+    moovComplete = complete;
     parseMp4Boxes(buf, dataStart, boxEnd, (t2, d2, e2) => {
       if (t2 !== 'trak') return;
       parseMp4Boxes(buf, d2, e2, (t3, d3, e3) => {
@@ -370,37 +386,66 @@ export function parseMp4SubtitleTracks(buf: Buffer): { isMp4: boolean; foundMoov
     });
   });
 
-  return { isMp4: true, foundMoov, tracks };
+  return { isMp4: true, foundMoov, moovComplete, tracks };
+}
+
+/**
+ * Synchronous in-memory header parser (for reusing an already-prefetched RAM buffer
+ * from LocalStreamProxy without making any network request).
+ */
+export function parseSubtitleTracksFromHeaderBuffer(buf: Buffer): {
+  parsed: boolean;
+  tracks: ProbedSubtitleTrack[];
+  seekTracksAbsoluteOffset?: number;
+} {
+  const mkv = parseMatroskaSubtitleTracks(buf);
+  if (mkv.isMatroska) {
+    if (mkv.foundTracks) {
+      return { parsed: true, tracks: mkv.tracks };
+    }
+    return {
+      parsed: false,
+      tracks: [],
+      seekTracksAbsoluteOffset: mkv.seekTracksAbsoluteOffset,
+    };
+  }
+  const mp4 = parseMp4SubtitleTracks(buf);
+  if (mp4.isMp4 && mp4.foundMoov) {
+    return { parsed: true, tracks: mp4.tracks };
+  }
+  return { parsed: false, tracks: [] };
 }
 
 export interface FastProbeResult {
   tracks: ProbedSubtitleTrack[];
   finalUrl: string;
+  bytesRead: number;
 }
 
 const MAX_HEADER_BYTES = 256 * 1024;
-const MAX_SEEK_BYTES = 128 * 1024;
+const MAX_SEEK_BYTES = 96 * 1024;
 const MAX_REDIRECTS = 5;
 
 export class FastMediaProber {
   private readonly httpAgent = new http.Agent({
     keepAlive: true,
-    maxSockets: 12,
+    maxSockets: 16,
     family: 4,
   });
 
   private readonly httpsAgent = new https.Agent({
     keepAlive: true,
-    maxSockets: 12,
+    maxSockets: 16,
     family: 4,
   });
 
-  private fetchRange(
+  private fetchRangeIncremental(
     rawUrl: string,
     start: number,
     end: number,
     timeoutMs: number,
     signal?: AbortSignal,
+    shouldStopEarly?: (buf: Buffer) => boolean,
     redirectDepth = 0,
   ): Promise<{ buffer: Buffer; finalUrl: string } | null> {
     if (signal?.aborted || redirectDepth > MAX_REDIRECTS) {
@@ -445,7 +490,15 @@ export class FastMediaProber {
             res.resume();
             try {
               const nextUrl = new URL(res.headers.location, parsed).toString();
-              void this.fetchRange(nextUrl, start, end, timeoutMs, signal, redirectDepth + 1).then(done);
+              void this.fetchRangeIncremental(
+                nextUrl,
+                start,
+                end,
+                timeoutMs,
+                signal,
+                shouldStopEarly,
+                redirectDepth + 1,
+              ).then(done);
             } catch {
               done(null);
             }
@@ -460,6 +513,8 @@ export class FastMediaProber {
 
           const chunks: Buffer[] = [];
           let total = 0;
+          let lastCheckAt = 0;
+
           res.on('data', (chunk: Buffer) => {
             if (settled) return;
             const remaining = maxLen - total;
@@ -471,15 +526,33 @@ export class FastMediaProber {
             const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
             chunks.push(slice);
             total += slice.length;
+
             if (total >= maxLen) {
               res.destroy();
               done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl });
+              return;
+            }
+
+            // Incrementally check whether we already have the complete Tracks/moov or a far SeekHead offset
+            if (shouldStopEarly && total >= 2048 && total - lastCheckAt >= 2048) {
+              lastCheckAt = total;
+              const current = Buffer.concat(chunks, total);
+              if (shouldStopEarly(current)) {
+                res.destroy();
+                done({ buffer: current, finalUrl: rawUrl });
+              }
             }
           });
           res.on('end', () => {
             done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl });
           });
-          res.on('error', () => done(null));
+          res.on('error', () => {
+            if (total > 0 && shouldStopEarly) {
+              done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl });
+            } else {
+              done(null);
+            }
+          });
         },
       );
 
@@ -501,34 +574,70 @@ export class FastMediaProber {
 
   /**
    * Probes an HTTP(S) MKV/WebM/MP4 stream's embedded subtitle tracks in-memory
-   * without spawning ffprobe. Returns null if the container couldn't be parsed
-   * (caller can optionally fall back to hlsv2/probe).
+   * without spawning ffprobe. Stops streaming as soon as `Tracks` is complete
+   * (often 8–24 KiB) or jumps directly to `SeekHead`'s Tracks offset.
    */
   async probeUrl(
     rawUrl: string,
-    timeoutMs = 3000,
+    timeoutMs = 2600,
     signal?: AbortSignal,
   ): Promise<FastProbeResult | null> {
-    const head = await this.fetchRange(rawUrl, 0, MAX_HEADER_BYTES - 1, timeoutMs, signal);
+    const head = await this.fetchRangeIncremental(
+      rawUrl,
+      0,
+      MAX_HEADER_BYTES - 1,
+      timeoutMs,
+      signal,
+      (buf) => {
+        const mkv = parseMatroskaSubtitleTracks(buf);
+        if (mkv.isMatroska) {
+          if (mkv.tracksComplete) return true;
+          // If SeekHead tells us Tracks sits past MAX_HEADER_BYTES (e.g. after 10MB of anime fonts),
+          // stop immediately after the first few KiB and jump straight there!
+          if (
+            mkv.seekTracksAbsoluteOffset !== undefined &&
+            mkv.seekTracksAbsoluteOffset > MAX_HEADER_BYTES - 4096
+          ) {
+            return true;
+          }
+          return false;
+        }
+        const mp4 = parseMp4SubtitleTracks(buf);
+        if (mp4.isMp4) {
+          return mp4.moovComplete;
+        }
+        // Not MKV and not MP4 — no reason to keep downloading 256 KiB
+        return buf.length >= 4096;
+      },
+    );
     if (!head || head.buffer.length < 16) return null;
 
     const mkv = parseMatroskaSubtitleTracks(head.buffer);
     if (mkv.isMatroska) {
       if (mkv.foundTracks) {
-        return { tracks: mkv.tracks, finalUrl: head.finalUrl };
+        return { tracks: mkv.tracks, finalUrl: head.finalUrl, bytesRead: head.buffer.length };
       }
-      if (mkv.seekTracksAbsoluteOffset !== undefined && mkv.seekTracksAbsoluteOffset > 0 && !signal?.aborted) {
-        const tail = await this.fetchRange(
+      if (
+        mkv.seekTracksAbsoluteOffset !== undefined &&
+        mkv.seekTracksAbsoluteOffset > 0 &&
+        !signal?.aborted
+      ) {
+        const tail = await this.fetchRangeIncremental(
           head.finalUrl,
           mkv.seekTracksAbsoluteOffset,
           mkv.seekTracksAbsoluteOffset + MAX_SEEK_BYTES - 1,
           timeoutMs,
           signal,
+          (buf) => parseMatroskaSubtitleTracks(buf).tracksComplete,
         );
         if (tail && tail.buffer.length > 8) {
           const parsedTail = parseMatroskaSubtitleTracks(tail.buffer);
           if (parsedTail.foundTracks) {
-            return { tracks: parsedTail.tracks, finalUrl: head.finalUrl };
+            return {
+              tracks: parsedTail.tracks,
+              finalUrl: head.finalUrl,
+              bytesRead: head.buffer.length + tail.buffer.length,
+            };
           }
         }
       }
@@ -537,7 +646,7 @@ export class FastMediaProber {
 
     const mp4 = parseMp4SubtitleTracks(head.buffer);
     if (mp4.isMp4 && mp4.foundMoov) {
-      return { tracks: mp4.tracks, finalUrl: head.finalUrl };
+      return { tracks: mp4.tracks, finalUrl: head.finalUrl, bytesRead: head.buffer.length };
     }
 
     return null;
