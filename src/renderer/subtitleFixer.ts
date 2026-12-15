@@ -324,6 +324,7 @@ export class SubtitleFixer {
     };
     window.addEventListener('click', scheduleSync, true);
     window.addEventListener('keyup', scheduleSync, true);
+    window.addEventListener('resize', scheduleSync);
   }
 
   setSubtitleMenuCallbacks(callbacks: {
@@ -372,167 +373,210 @@ export class SubtitleFixer {
   }
 
   private injectEnhancedSubtitlesControls(settingsContainer: HTMLElement): void {
-    const menuRoot = settingsContainer.parentElement ?? settingsContainer;
+    const menuRoot =
+      settingsContainer.closest<HTMLElement>('[class*="subtitles-menu-container"]') ??
+      settingsContainer.parentElement ??
+      settingsContainer;
     this.onSubtitleMenuRendered?.(menuRoot);
 
-    const existing = settingsContainer.querySelector<HTMLElement>('.se-inline-sub-controls');
-    if (existing) {
-      const select = existing.querySelector<HTMLSelectElement>('select.se-preset-select');
-      if (select && select.value !== this.settings.subtitles.stylePreset) {
-        select.value = this.settings.subtitles.stylePreset;
-      }
-      const statusEl = existing.querySelector<HTMLElement>('.se-inline-sync-status');
-      if (statusEl && this.lastSyncStatusLabel) {
-        statusEl.textContent = this.lastSyncStatusLabel;
-      }
+    const rect = menuRoot.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 60) {
+      this.removeFloatingSubToolbar();
       return;
     }
 
-    const box = document.createElement('div');
-    box.className = 'se-inline-sub-controls';
-    Object.assign(box.style, {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '8px',
-      marginTop: '12px',
-      paddingTop: '10px',
-      borderTop: '1px solid rgba(255, 255, 255, 0.12)',
-      width: '100%',
-    });
+    const mountRoot = document.fullscreenElement || document.body;
+    let bar = document.getElementById('se-inline-sub-toolbar') as HTMLDivElement | null;
+    if (bar && bar.parentElement !== mountRoot) {
+      mountRoot.appendChild(bar);
+    }
 
-    const header = document.createElement('div');
-    header.textContent = 'Enhanced Subtitles';
-    Object.assign(header.style, {
-      fontSize: '12px',
-      fontWeight: '700',
-      letterSpacing: '0.03em',
-      color: '#c4b5fd',
-    });
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'se-inline-sub-toolbar';
+      Object.assign(bar.style, {
+        position: 'fixed',
+        zIndex: '2147483644',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        padding: '10px 14px',
+        borderRadius: '12px',
+        background: 'rgba(15, 13, 27, 0.96)',
+        border: '1px solid rgba(167, 139, 250, 0.35)',
+        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.55)',
+        backdropFilter: 'blur(12px)',
+        fontFamily: '"Segoe UI", system-ui, -apple-system, sans-serif',
+        boxSizing: 'border-box',
+      });
+      bar.addEventListener('mousedown', (e) => e.stopPropagation());
+      bar.addEventListener('click', (e) => e.stopPropagation());
 
-    const btnRow = document.createElement('div');
-    Object.assign(btnRow.style, {
-      display: 'flex',
-      gap: '6px',
-      flexWrap: 'wrap',
-    });
+      const row = document.createElement('div');
+      Object.assign(row.style, {
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'space-between',
+        gap: '8px',
+        flexWrap: 'wrap',
+      });
 
-    const makeActionBtn = (label: string, primary = false): HTMLButtonElement => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.textContent = label;
-      Object.assign(btn.style, {
+      const title = document.createElement('span');
+      title.textContent = '✦ Enhanced Subtitles';
+      Object.assign(title.style, {
+        fontSize: '12px',
+        fontWeight: '700',
+        color: '#c4b5fd',
+        letterSpacing: '0.02em',
+        marginRight: '4px',
+        whiteSpace: 'nowrap',
+      });
+
+      const controls = document.createElement('div');
+      Object.assign(controls.style, {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        flexWrap: 'wrap',
         flex: '1 1 auto',
-        padding: '7px 10px',
+        justifyContent: 'flex-end',
+      });
+
+      const makeActionBtn = (label: string, primary = false): HTMLButtonElement => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = label;
+        Object.assign(btn.style, {
+          padding: '6px 12px',
+          borderRadius: '8px',
+          border: primary
+            ? '1px solid rgba(167, 139, 250, 0.65)'
+            : '1px solid rgba(255, 255, 255, 0.16)',
+          background: primary ? 'rgba(123, 91, 245, 0.45)' : 'rgba(255, 255, 255, 0.08)',
+          color: '#ffffff',
+          fontSize: '12px',
+          fontWeight: '600',
+          cursor: 'pointer',
+          whiteSpace: 'nowrap',
+        });
+        btn.addEventListener('mouseenter', () => {
+          btn.style.background = primary ? 'rgba(123, 91, 245, 0.68)' : 'rgba(255, 255, 255, 0.16)';
+        });
+        btn.addEventListener('mouseleave', () => {
+          btn.style.background = primary ? 'rgba(123, 91, 245, 0.45)' : 'rgba(255, 255, 255, 0.08)';
+        });
+        btn.addEventListener('mousedown', (e) => e.stopPropagation());
+        return btn;
+      };
+
+      const syncBtn = makeActionBtn('⚡ Auto-Sync', true);
+      const nextBtn = makeActionBtn('Next Sub (V)');
+
+      const select = document.createElement('select');
+      select.className = 'se-preset-select';
+      select.title = 'Subtitle Style Preset';
+      Object.assign(select.style, {
+        padding: '6px 10px',
         borderRadius: '8px',
-        border: primary
-          ? '1px solid rgba(167, 139, 250, 0.65)'
-          : '1px solid rgba(255, 255, 255, 0.16)',
-        background: primary ? 'rgba(123, 91, 245, 0.42)' : 'rgba(255, 255, 255, 0.08)',
+        border: '1px solid rgba(255, 255, 255, 0.18)',
+        background: '#19162d',
         color: '#ffffff',
         fontSize: '12px',
         fontWeight: '600',
         cursor: 'pointer',
       });
-      btn.addEventListener('mousedown', (e) => e.stopPropagation());
-      return btn;
-    };
-
-    const syncBtn = makeActionBtn('⚡ Auto-Sync', true);
-    const nextBtn = makeActionBtn('Next Sub (V)');
-    const statusEl = document.createElement('div');
-    statusEl.className = 'se-inline-sync-status';
-    statusEl.textContent = this.lastSyncStatusLabel;
-    Object.assign(statusEl.style, {
-      fontSize: '11px',
-      color: '#a7f3d0',
-      minHeight: '14px',
-      display: this.lastSyncStatusLabel ? 'block' : 'none',
-    });
-
-    syncBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!this.onRequestAutoSync) return;
-      syncBtn.disabled = true;
-      syncBtn.textContent = 'Syncing…';
-      statusEl.style.display = 'block';
-      statusEl.style.color = '#fde68a';
-      statusEl.textContent = 'Analyzing audio & subtitle cues…';
-      void this.onRequestAutoSync()
-        .then((res) => {
-          this.lastSyncStatusLabel = res.label;
-          statusEl.textContent = res.label;
-          statusEl.style.color = res.ok ? '#86efac' : '#fca5a5';
-        })
-        .finally(() => {
-          syncBtn.disabled = false;
-          syncBtn.textContent = '⚡ Auto-Sync';
+      for (const p of SUBTITLE_PRESET_LIST) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name;
+        if (p.id === this.settings.subtitles.stylePreset) opt.selected = true;
+        select.appendChild(opt);
+      }
+      select.addEventListener('mousedown', (e) => e.stopPropagation());
+      select.addEventListener('click', (e) => e.stopPropagation());
+      select.addEventListener('change', (e) => {
+        e.stopPropagation();
+        const nextPreset = select.value as SubtitleStylePresetId;
+        this.applyStylePresetCss(nextPreset);
+        void this.bridge?.mpvSetSubtitleStylePreset(nextPreset);
+        void this.bridge?.updateSettings({
+          subtitles: { ...this.settings.subtitles, stylePreset: nextPreset },
         });
-    });
-
-    nextBtn.addEventListener('click', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.onRequestCycleNextSub?.();
-    });
-
-    btnRow.append(syncBtn, nextBtn);
-
-    const presetRow = document.createElement('div');
-    Object.assign(presetRow.style, {
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '4px',
-    });
-
-    const presetLabel = document.createElement('div');
-    presetLabel.textContent = 'Style Preset';
-    Object.assign(presetLabel.style, {
-      fontSize: '12px',
-      color: 'rgba(255, 255, 255, 0.78)',
-    });
-
-    const select = document.createElement('select');
-    select.className = 'se-preset-select';
-    Object.assign(select.style, {
-      width: '100%',
-      padding: '6px 8px',
-      borderRadius: '8px',
-      border: '1px solid rgba(255, 255, 255, 0.18)',
-      background: '#161426',
-      color: '#ffffff',
-      fontSize: '12px',
-      cursor: 'pointer',
-    });
-    for (const p of SUBTITLE_PRESET_LIST) {
-      const opt = document.createElement('option');
-      opt.value = p.id;
-      opt.textContent = p.name;
-      if (p.id === this.settings.subtitles.stylePreset) opt.selected = true;
-      select.appendChild(opt);
-    }
-    select.addEventListener('mousedown', (e) => e.stopPropagation());
-    select.addEventListener('click', (e) => e.stopPropagation());
-    select.addEventListener('change', (e) => {
-      e.stopPropagation();
-      const nextPreset = select.value as SubtitleStylePresetId;
-      this.applyStylePresetCss(nextPreset);
-      void this.bridge?.mpvSetSubtitleStylePreset(nextPreset);
-      void this.bridge?.updateSettings({
-        subtitles: { ...this.settings.subtitles, stylePreset: nextPreset },
       });
-    });
 
-    presetRow.append(presetLabel, select);
-    box.append(header, btnRow, statusEl, presetRow);
-    settingsContainer.appendChild(box);
+      const statusEl = document.createElement('div');
+      statusEl.className = 'se-inline-sync-status';
+      Object.assign(statusEl.style, {
+        fontSize: '11.5px',
+        color: '#86efac',
+        display: this.lastSyncStatusLabel ? 'block' : 'none',
+      });
+      statusEl.textContent = this.lastSyncStatusLabel;
+
+      syncBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!this.onRequestAutoSync) return;
+        syncBtn.disabled = true;
+        syncBtn.textContent = 'Syncing…';
+        statusEl.style.display = 'block';
+        statusEl.style.color = '#fde68a';
+        statusEl.textContent = 'Analyzing audio & subtitle cues…';
+        void this.onRequestAutoSync()
+          .then((res) => {
+            this.lastSyncStatusLabel = res.label;
+            statusEl.textContent = res.label;
+            statusEl.style.color = res.ok ? '#86efac' : '#fca5a5';
+          })
+          .finally(() => {
+            syncBtn.disabled = false;
+            syncBtn.textContent = '⚡ Auto-Sync';
+          });
+      });
+
+      nextBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onRequestCycleNextSub?.();
+      });
+
+      controls.append(syncBtn, nextBtn, select);
+      row.append(title, controls);
+      bar.append(row, statusEl);
+      mountRoot.appendChild(bar);
+    }
+
+    // Position flush directly above Stremio's Subtitles popup with zero overlap
+    const width = Math.max(360, Math.round(rect.width));
+    const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(rect.left)));
+    const bottomOffset = Math.max(12, Math.round(window.innerHeight - rect.top + 8));
+    bar.style.left = `${left}px`;
+    bar.style.width = `${width}px`;
+    bar.style.bottom = `${bottomOffset}px`;
+
+    const select = bar.querySelector<HTMLSelectElement>('select.se-preset-select');
+    if (select && select.value !== this.settings.subtitles.stylePreset) {
+      select.value = this.settings.subtitles.stylePreset;
+    }
+    const statusEl = bar.querySelector<HTMLElement>('.se-inline-sync-status');
+    if (statusEl) {
+      statusEl.textContent = this.lastSyncStatusLabel;
+      statusEl.style.display = this.lastSyncStatusLabel ? 'block' : 'none';
+    }
+  }
+
+  private removeFloatingSubToolbar(): void {
+    document.getElementById('se-inline-sub-toolbar')?.remove();
   }
 
   private syncNativeSizeMenuOverlay(): void {
     const settingsContainer = document.querySelector<HTMLElement>(
       '[class*="subtitles-settings-container"]',
     );
-    if (!settingsContainer) return;
+    if (!settingsContainer) {
+      this.removeFloatingSubToolbar();
+      return;
+    }
 
     this.injectEnhancedSubtitlesControls(settingsContainer);
 
@@ -718,6 +762,7 @@ export class SubtitleFixer {
     this.activeAssWorker = null;
     this.lastRawAssContent = null;
     this.lastSyncStatusLabel = '';
+    this.removeFloatingSubToolbar();
   }
 
   getAvailableSubtitleTracks(): SubtitleTrackCandidate[] {

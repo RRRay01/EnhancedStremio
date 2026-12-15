@@ -22,7 +22,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "git+https://github.com/castlabs/electron-releases.git#v36.3.1+wvcus",
+    "electron": "github:castlabs/electron-releases#v36.9.5+wvcus",
     "electron-builder": "^26.0.12",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.3",
@@ -43,7 +43,7 @@
       "output": "release"
     },
     "electronDist": "node_modules/electron/dist",
-    "electronVersion": "36.3.1",
+    "electronVersion": "36.9.5",
     "publish": [
       {
         "provider": "github",

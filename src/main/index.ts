@@ -966,8 +966,7 @@ function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): vo
 
     // GWL_STYLE (-16): strip WS_CAPTION (0x00C00000), WS_SYSMENU (0x00080000),
     // WS_THICKFRAME (0x00040000), WS_MINIMIZEBOX (0x00020000), WS_MAXIMIZEBOX (0x00010000)
-    // and ensure WS_POPUP (0x80000000) is set so Windows never draws a 23px non-client
-    // classic grey caption bar behind the transparent overlay window.
+    // and ensure WS_POPUP (0x80000000) is set so the transparent overlay has no native frame.
     const currentStyle = cachedOverlayWin32Bindings.getWindowLongW(hwnd, -16) >>> 0;
     const needsStyleFix = (currentStyle & 0x80000000) === 0 || (currentStyle & 0x00cf0000) !== 0;
     if (needsStyleFix) {
@@ -976,10 +975,7 @@ function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): vo
       // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
       cachedOverlayWin32Bindings.setWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x0037);
     }
-    if (forceDwm || needsStyleFix) {
-      // DWMWA_NCRENDERING_POLICY (2) = DWMNCRP_DISABLED (1)
-      cachedOverlayWin32Bindings.dwmSetWindowAttribute(hwnd, 2, new Uint32Array([1]), 4);
-    }
+    void forceDwm;
   } catch {
     cachedOverlayWin32Bindings = null;
   }
