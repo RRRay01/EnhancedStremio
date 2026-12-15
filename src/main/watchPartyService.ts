@@ -378,6 +378,7 @@ export class WatchPartyService {
         this.ws = ws;
 
         ws.addEventListener('message', (event) => {
+          if (this.ws !== ws || this.disposed) return;
           try {
             const frame = JSON.parse(String(event.data)) as {
               event?: string;
@@ -408,7 +409,7 @@ export class WatchPartyService {
 
         ws.addEventListener('error', () => {
           clearTimeout(timeout);
-          if (this.roomCode && !this.disposed) {
+          if (this.ws === ws && this.roomCode && !this.disposed) {
             this.status = 'error';
             this.error = 'Watch Party relay connection interrupted.';
             this.emitState();
@@ -601,9 +602,9 @@ export class WatchPartyService {
       const pb = msg.playback;
       if (!pb || pb.senderId === this.clientId) return;
 
-      // Ignore guest playback commands if Host-Only Control is active
+      // Ignore guest playback commands if Host-Only Control is active (enforced for both Host and Guests)
       const senderMember = this.members.get(pb.senderId);
-      if (this.hostOnlyControl && !senderMember?.isHost && this.isHost) {
+      if (this.hostOnlyControl && (this.isHost || (senderMember && !senderMember.isHost))) {
         return;
       }
 

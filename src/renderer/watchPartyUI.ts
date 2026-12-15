@@ -23,6 +23,12 @@ export class WatchPartyUI {
   private readonly shadow: ShadowRoot;
   private readonly pillEl: HTMLDivElement;
   private readonly toastEl: HTMLDivElement;
+  private readonly dotEl: HTMLSpanElement;
+  private readonly summaryEl: HTMLSpanElement;
+  private readonly toggleChatBtn: HTMLButtonElement;
+  private readonly chatBoxEl: HTMLDivElement;
+  private readonly chatListEl: HTMLDivElement;
+  private readonly chatInputEl: HTMLInputElement;
 
   private state: WatchPartyState;
   private chatOpen = false;
@@ -31,6 +37,8 @@ export class WatchPartyUI {
   private lastBroadcastTime = 0;
   private lastBroadcastMediaKey = '';
   private suppressLocalPublishUntil = 0;
+  private lastChatSig = '';
+  private readonly onFullscreenChange = () => this.attachToViewport();
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -147,16 +155,68 @@ export class WatchPartyUI {
         .toast.visible { opacity: 1; transform: translateY(0); }
       </style>
       <div class="stack">
-        <div class="pill-wrap"></div>
+        <div class="pill-wrap">
+          <div class="pill">
+            <span class="dot" data-dot></span>
+            <span data-summary></span>
+            <button class="mini-btn" type="button" data-toggle-chat>Chat</button>
+            <button class="mini-btn" type="button" data-open-panel>Controls</button>
+          </div>
+          <div class="chat-box" style="display:none;" data-chat-box>
+            <div class="chat-list" data-chat-list></div>
+            <form class="chat-form" data-chat-form>
+              <input class="chat-input" type="text" placeholder="Message party..." maxlength="240" />
+              <button class="mini-btn" type="submit">Send</button>
+            </form>
+          </div>
+        </div>
         <div class="toast"></div>
       </div>
     `;
     this.pillEl = this.shadow.querySelector('.pill-wrap')!;
     this.toastEl = this.shadow.querySelector('.toast')!;
+    this.dotEl = this.shadow.querySelector('[data-dot]')!;
+    this.summaryEl = this.shadow.querySelector('[data-summary]')!;
+    this.toggleChatBtn = this.shadow.querySelector('[data-toggle-chat]')!;
+    this.chatBoxEl = this.shadow.querySelector('[data-chat-box]')!;
+    this.chatListEl = this.shadow.querySelector('[data-chat-list]')!;
+    this.chatInputEl = this.shadow.querySelector('.chat-input')!;
+
+    this.toggleChatBtn.addEventListener('click', () => {
+      this.chatOpen = !this.chatOpen;
+      this.render();
+      if (this.chatOpen) this.chatInputEl.focus();
+    });
+    this.shadow.querySelector('[data-open-panel]')?.addEventListener('click', () => {
+      this.onOpenPartyTab();
+    });
+
+    const stopKeyLeak = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') e.stopPropagation();
+    };
+    this.chatInputEl.addEventListener('keydown', stopKeyLeak);
+    this.chatInputEl.addEventListener('keyup', stopKeyLeak);
+    this.chatInputEl.addEventListener('keypress', stopKeyLeak);
+
+    this.shadow.querySelector<HTMLFormElement>('[data-chat-form]')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = this.chatInputEl.value.trim();
+      if (!text) return;
+      this.chatInputEl.value = '';
+      void this.bridge.sendWatchPartyChat(text);
+    });
+  }
+
+  private attachToViewport(): void {
+    const parent = document.fullscreenElement || document.documentElement;
+    if (parent && this.host.parentElement !== parent) {
+      parent.appendChild(this.host);
+    }
   }
 
   mount(): void {
-    document.body?.appendChild(this.host);
+    this.attachToViewport();
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
     this.render();
   }
 
@@ -164,6 +224,11 @@ export class WatchPartyUI {
     this.state = next;
     if (next.status === 'idle') {
       this.chatOpen = false;
+      this.lastBroadcastMediaKey = '';
+      this.lastBroadcastPaused = null;
+      this.lastBroadcastTime = 0;
+      this.lastChatSig = '';
+      this.chatInputEl.value = '';
     }
     this.render();
   }
@@ -181,7 +246,12 @@ export class WatchPartyUI {
     if (this.state.status !== 'connected' || !this.state.roomCode) return;
     if (!snap.isPlayerRoute || !snap.media?.imdbId) return;
     if (this.state.hostOnlyControl && !this.state.isHost) return;
-    if (Date.now() < this.suppressLocalPublishUntil) return;
+    if (Date.now() < this.suppressLocalPublishUntil) {
+      // Keep tracking local time while suppressed so we don't fire a false jump echo when suppression ends
+      this.lastBroadcastTime = snap.currentTime;
+      this.lastBroadcastPaused = snap.paused;
+      return;
+    }
 
     const mediaKey = `${snap.media.imdbId}:${snap.media.season ?? ''}:${snap.media.episode ?? ''}`;
     const mediaChanged = mediaKey !== this.lastBroadcastMediaKey;
@@ -247,15 +317,7 @@ export class WatchPartyUI {
 
       if (typeof action.paused === 'boolean' && snap.paused !== action.paused) {
         this.lastBroadcastPaused = action.paused;
-        if (snap.engine === 'libmpv') {
-          await this.bridge.mpvSetPaused(action.paused);
-        } else {
-          const video = document.querySelector<HTMLVideoElement>('video');
-          if (video) {
-            if (action.paused) video.pause();
-            else void video.play().catch(() => {});
-          }
-        }
+        this.tracker.setPaused(action.paused);
       }
     }
   }
@@ -273,60 +335,30 @@ export class WatchPartyUI {
         : this.state.status === 'connecting'
           ? 'connecting'
           : 'error';
-    const chatHtml = this.chatOpen
-      ? `
-        <div class="chat-box">
-          <div class="chat-list">
-            ${this.state.chat
-              .slice(-20)
-              .map((m) =>
-                m.system
-                  ? `<div class="msg sys">${escapeHtml(m.text)}</div>`
-                  : `<div class="msg"><b>${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
-              )
-              .join('')}
-          </div>
-          <form class="chat-form" data-chat-form>
-            <input class="chat-input" type="text" placeholder="Message party..." maxlength="240" />
-            <button class="mini-btn" type="submit">Send</button>
-          </form>
-        </div>
-      `
-      : '';
+    this.dotEl.className = dotCls ? `dot ${dotCls}` : 'dot';
+    this.summaryEl.textContent = `Party ${this.state.roomCode || ''} · ${this.state.members.length}`;
+    this.toggleChatBtn.textContent = this.chatOpen ? 'Hide Chat' : 'Chat';
+    this.chatBoxEl.style.display = this.chatOpen ? 'block' : 'none';
 
-    this.pillEl.innerHTML = `
-      <div class="pill">
-        <span class="dot ${dotCls}"></span>
-        <span>Party ${escapeHtml(this.state.roomCode || '')} · ${this.state.members.length}</span>
-        <button class="mini-btn" data-toggle-chat>${this.chatOpen ? 'Hide Chat' : 'Chat'}</button>
-        <button class="mini-btn" data-open-panel>Controls</button>
-      </div>
-      ${chatHtml}
-    `;
-
-    this.pillEl.querySelector('[data-toggle-chat]')?.addEventListener('click', () => {
-      this.chatOpen = !this.chatOpen;
-      this.render();
-    });
-    this.pillEl.querySelector('[data-open-panel]')?.addEventListener('click', () => {
-      this.onOpenPartyTab();
-    });
-
-    const form = this.pillEl.querySelector<HTMLFormElement>('[data-chat-form]');
-    form?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const input = form.querySelector<HTMLInputElement>('.chat-input');
-      const text = input?.value.trim() ?? '';
-      if (!text) return;
-      if (input) input.value = '';
-      void this.bridge.sendWatchPartyChat(text);
-    });
-
-    const list = this.pillEl.querySelector<HTMLElement>('.chat-list');
-    if (list) list.scrollTop = list.scrollHeight;
+    if (this.chatOpen) {
+      const recent = this.state.chat.slice(-20);
+      const chatSig = recent.map((m) => m.id).join(',');
+      if (chatSig !== this.lastChatSig) {
+        this.lastChatSig = chatSig;
+        this.chatListEl.innerHTML = recent
+          .map((m) =>
+            m.system
+              ? `<div class="msg sys">${escapeHtml(m.text)}</div>`
+              : `<div class="msg"><b>${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
+          )
+          .join('');
+        this.chatListEl.scrollTop = this.chatListEl.scrollHeight;
+      }
+    }
   }
 
   dispose(): void {
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.host.remove();
   }

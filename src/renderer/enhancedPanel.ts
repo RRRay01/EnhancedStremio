@@ -644,6 +644,39 @@ export class EnhancedPanel {
       if (e.target === this.modalEl) this.modalEl.classList.remove('open');
     });
 
+    this.drawer.addEventListener('keydown', (e) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      ) {
+        if (e.key !== 'Escape' && !(e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'e')) {
+          e.stopPropagation();
+        }
+      }
+    });
+    this.drawer.addEventListener('keyup', (e) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      ) {
+        if (e.key !== 'Escape') e.stopPropagation();
+      }
+    });
+    this.drawer.addEventListener('keypress', (e) => {
+      const target = e.target;
+      if (
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      ) {
+        e.stopPropagation();
+      }
+    });
+
     for (const tabBtn of Array.from(this.shadow.querySelectorAll<HTMLButtonElement>('.tab-btn'))) {
       tabBtn.addEventListener('click', () => {
         const nextTab = tabBtn.dataset.tab as PanelTab;
@@ -718,10 +751,15 @@ export class EnhancedPanel {
     }
   }
 
+  private partyBusy = false;
+
   setWatchPartyState(state: WatchPartyState): void {
     this.watchPartyState = state;
     if (this.isOpen && this.activeTab === 'party') {
-      this.renderTab();
+      // Preserve in-progress chat/code/nickname inputs by updating dynamic Watch Party sections in place
+      if (!this.updateWatchPartyLiveInPlace()) {
+        this.renderTab();
+      }
     }
   }
 
@@ -900,7 +938,9 @@ export class EnhancedPanel {
 
   private async saveSettingsPatch(patch: Partial<AppSettings>): Promise<void> {
     this.settings = await this.bridge.updateSettings(patch);
-    this.renderTab();
+    if (this.isOpen && this.activeTab !== 'party') {
+      this.renderTab();
+    }
   }
 
   private renderTab(): void {
@@ -1081,19 +1121,19 @@ export class EnhancedPanel {
 
       <input class="search-input" type="search" placeholder="Filter ${this.librarySubTab}..." value="${escapeHtml(this.librarySearch)}" data-lib-search />
 
-      <div style="display:flex; flex-direction:column; gap:7px;">
+      <div style="display:flex; flex-direction:column; gap:7px;" data-lib-list>
         ${contentHtml}
       </div>
     `;
 
     this.bodyEl.querySelector('[data-action="sync-library"]')?.addEventListener('click', async () => {
       this.librarySyncing = true;
-      this.renderTab();
+      if (this.isOpen && this.activeTab === 'library') this.renderTab();
       try {
         this.library = await this.bridge.syncLibrary();
       } finally {
         this.librarySyncing = false;
-        this.renderTab();
+        if (this.isOpen && this.activeTab === 'library') this.renderTab();
       }
     });
 
@@ -1108,25 +1148,115 @@ export class EnhancedPanel {
       });
     }
 
+    const listEl = this.bodyEl.querySelector<HTMLElement>('[data-lib-list]');
+    listEl?.addEventListener('click', (e) => {
+      const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-open-id]');
+      if (!row) return;
+      const type = row.dataset.openType || 'movie';
+      const id = row.dataset.openId;
+      if (!id) return;
+      window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
+      this.close();
+    });
+
     const searchInput = this.bodyEl.querySelector<HTMLInputElement>('[data-lib-search]');
     searchInput?.addEventListener('input', () => {
       this.librarySearch = searchInput.value;
-      const cursor = searchInput.selectionStart ?? this.librarySearch.length;
-      this.renderTab();
-      const nextInput = this.bodyEl.querySelector<HTMLInputElement>('[data-lib-search]');
-      nextInput?.focus();
-      nextInput?.setSelectionRange(cursor, cursor);
-    });
+      if (!listEl) return;
+      const nextQ = this.librarySearch.trim().toLowerCase();
+      const filterItems = (items: StremioLibraryItem[]) =>
+        nextQ
+          ? items.filter(
+              (i) =>
+                i.name.toLowerCase().includes(nextQ) ||
+                i.id.toLowerCase().includes(nextQ) ||
+                i.type.toLowerCase().includes(nextQ),
+            )
+          : items;
 
-    for (const row of Array.from(this.bodyEl.querySelectorAll<HTMLElement>('[data-open-id]'))) {
-      row.addEventListener('click', () => {
-        const type = row.dataset.openType || 'movie';
-        const id = row.dataset.openId;
-        if (!id) return;
-        window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
-        this.close();
-      });
-    }
+      if (this.librarySubTab === 'addons') {
+        const addons = nextQ
+          ? lib.addons.filter(
+              (a) =>
+                a.name.toLowerCase().includes(nextQ) ||
+                a.id.toLowerCase().includes(nextQ) ||
+                a.types.some((t) => t.toLowerCase().includes(nextQ)),
+            )
+          : lib.addons;
+        listEl.innerHTML =
+          addons.length === 0
+            ? `<div class="empty">No addons match your search.</div>`
+            : addons
+                .map(
+                  (a) => `
+                  <div class="ext-card">
+                    <div class="row">
+                      <div style="font-size:13px; font-weight:700;">${escapeHtml(a.name)}</div>
+                      <span class="pill muted">v${escapeHtml(a.version)}</span>
+                    </div>
+                    ${a.description ? `<div class="ext-desc">${escapeHtml(a.description.slice(0, 140))}</div>` : ''}
+                    <div class="ext-meta">${escapeHtml(a.types.join(' · ') || a.id)}</div>
+                  </div>
+                `,
+                )
+                .join('');
+      } else {
+        const list =
+          this.librarySubTab === 'watching'
+            ? lib.watching
+            : this.librarySubTab === 'watchlist'
+              ? lib.watchlist
+              : lib.watched;
+        const filtered = filterItems(list);
+        if (filtered.length === 0) {
+          listEl.innerHTML = `<div class="empty">${nextQ ? 'No matches for your search.' : 'No items in this list yet.'}</div>`;
+        } else {
+          // Reuse renderMediaRows logic by temporarily swapping q via re-filtering
+          listEl.innerHTML = filtered
+            .slice(0, 60)
+            .map((item) => {
+              const ep =
+                item.state.season !== undefined && item.state.episode !== undefined
+                  ? `S${String(item.state.season).padStart(2, '0')}E${String(item.state.episode).padStart(2, '0')}`
+                  : '';
+              const showProgress = this.librarySubTab === 'watching';
+              let timeText = '';
+              if (item.state.timeOffsetMs > 0 && item.state.durationMs > 0) {
+                timeText = `${formatTimestamp(item.state.timeOffsetMs / 1000)} / ${formatTimestamp(item.state.durationMs / 1000)} (${item.state.progressPercent}%)`;
+              } else if (item.state.timeOffsetMs > 0) {
+                timeText = `at ${formatTimestamp(item.state.timeOffsetMs / 1000)}`;
+              } else if (showProgress && item.state.durationMs > 0) {
+                timeText = `0:00 / ${formatTimestamp(item.state.durationMs / 1000)}`;
+              }
+              const lastWatchedStr = item.state.lastWatched
+                ? new Date(item.state.lastWatched).toLocaleDateString(undefined, {
+                    month: 'short',
+                    day: 'numeric',
+                  })
+                : '';
+              const subLine = [ep, timeText || item.type, lastWatchedStr].filter(Boolean).join(' · ');
+              const posterHtml = item.poster
+                ? `<img class="lib-poster" src="${escapeHtml(item.poster)}" alt="" loading="lazy" />`
+                : `<div class="lib-poster"></div>`;
+              const barHtml =
+                item.state.progressPercent > 0
+                  ? `<div class="progress-track" style="margin-top:5px; height:3px;"><div class="progress-fill" style="width:${item.state.progressPercent}%"></div></div>`
+                  : '';
+              return `
+                <div class="lib-item" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
+                  ${posterHtml}
+                  <div class="lib-info">
+                    <div class="lib-name">${escapeHtml(item.name)}</div>
+                    <div class="lib-sub">${escapeHtml(subLine)}</div>
+                    ${barHtml}
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+        }
+      }
+    });
   }
 
   private renderNowPlayingTab(): void {
@@ -1379,6 +1509,71 @@ export class EnhancedPanel {
     barEl.style.width = `${pct.toFixed(2)}%`;
   }
 
+  private updateWatchPartyLiveInPlace(): boolean {
+    const wp = this.watchPartyState;
+    const isActive = wp.status === 'connected' || wp.status === 'connecting';
+    const activeContainer = this.bodyEl.querySelector<HTMLElement>('[data-wp-active-view]');
+    if (!isActive || !activeContainer) return false;
+    if (activeContainer.dataset.wpRoom !== (wp.roomCode || '')) return false;
+
+    const statusPill = activeContainer.querySelector<HTMLElement>('[data-wp-status-pill]');
+    if (statusPill) {
+      statusPill.className = `pill ${wp.status === 'connected' ? 'ok' : 'warn'}`;
+      statusPill.textContent =
+        wp.status === 'connected'
+          ? `Live${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}`
+          : 'Connecting...';
+    }
+
+    const membersCount = activeContainer.querySelector<HTMLElement>('[data-wp-members-count]');
+    if (membersCount) membersCount.textContent = `Members (${wp.members.length})`;
+
+    const membersList = activeContainer.querySelector<HTMLElement>('[data-wp-members-list]');
+    if (membersList) {
+      membersList.innerHTML = wp.members
+        .map(
+          (m) => `
+          <div class="row" style="padding:5px 0; border-bottom:1px solid rgba(255,255,255,0.06);">
+            <span style="font-size:12.5px; font-weight:600;">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
+            <span class="pill ${m.isHost ? 'ok' : 'muted'}">${m.isHost ? 'Host' : 'Guest'}</span>
+          </div>
+        `,
+        )
+        .join('');
+    }
+
+    const chatScroll = activeContainer.querySelector<HTMLElement>('[data-wp-chat-scroll]');
+    if (chatScroll) {
+      chatScroll.innerHTML =
+        wp.chat.length === 0
+          ? `<div class="empty">No messages yet.</div>`
+          : wp.chat
+              .slice(-25)
+              .map((m) =>
+                m.system
+                  ? `<div style="font-size:11px; color:#fde68a; font-style:italic; padding:2px 0;">${escapeHtml(m.text)}</div>`
+                  : `<div style="font-size:12px; color:#e5e7eb; padding:3px 0;"><b style="color:#c4b5fd;">${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
+              )
+              .join('');
+      chatScroll.scrollTop = chatScroll.scrollHeight;
+    }
+
+    const hostToggle = activeContainer.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]');
+    if (hostToggle) hostToggle.checked = wp.hostOnlyControl;
+    const hostHint = activeContainer.querySelector<HTMLElement>('[data-wp-policy-hint]');
+    if (hostHint) {
+      hostHint.textContent = wp.isHost
+        ? wp.hostOnlyControl
+          ? 'Only Host controls playback'
+          : 'Shared Control: anyone can pause/seek'
+        : wp.hostOnlyControl
+          ? 'Host-Only Control active (synced to Host).'
+          : 'Shared Control active (anyone can pause/seek).';
+    }
+
+    return true;
+  }
+
   private renderWatchPartyTab(): void {
     const wp = this.watchPartyState;
     const isActive = wp.status === 'connected' || wp.status === 'connecting';
@@ -1407,14 +1602,14 @@ export class EnhancedPanel {
             </div>
           </div>
           ${wp.error ? `<div class="notice" style="margin-bottom:10px;">${escapeHtml(wp.error)}</div>` : ''}
-          <button class="btn primary" style="width:100%;" data-wp-create>Start Watch Party</button>
+          <button class="btn primary" style="width:100%;" data-wp-create ${this.partyBusy ? 'disabled' : ''}>${this.partyBusy ? 'Connecting...' : 'Start Watch Party'}</button>
         </div>
 
         <div class="card">
           <div class="card-title"><span>Join a Friend's Party</span></div>
           <div style="display:flex; gap:8px;">
             <input class="search-input" type="text" placeholder="Enter code (e.g. K7M-4NP) or link" value="${escapeHtml(this.partyJoinDraftCode)}" data-wp-join-code />
-            <button class="btn primary" data-wp-join>Join</button>
+            <button class="btn primary" data-wp-join ${this.partyBusy ? 'disabled' : ''}>Join</button>
           </div>
         </div>
       `;
@@ -1422,29 +1617,44 @@ export class EnhancedPanel {
       const nickInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-nick]');
       const hostOnlyInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-host-only]');
       const codeInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-join-code]');
+      codeInput?.addEventListener('input', () => {
+        this.partyJoinDraftCode = codeInput.value;
+      });
 
       this.bodyEl.querySelector('[data-wp-create]')?.addEventListener('click', async () => {
-        const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
-        const hostOnlyControl = hostOnlyInput?.checked ?? true;
-        await this.saveSettingsPatch({
-          watchParty: { ...this.settings.watchParty, nickname, hostOnlyControl },
-        });
-        const next = await this.bridge.createWatchParty({ nickname, hostOnlyControl });
-        this.watchPartyState = next;
-        this.renderTab();
+        if (this.partyBusy) return;
+        this.partyBusy = true;
+        try {
+          const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
+          const hostOnlyControl = hostOnlyInput?.checked ?? true;
+          await this.saveSettingsPatch({
+            watchParty: { ...this.settings.watchParty, nickname, hostOnlyControl },
+          });
+          const next = await this.bridge.createWatchParty({ nickname, hostOnlyControl });
+          this.watchPartyState = next;
+        } finally {
+          this.partyBusy = false;
+          if (this.isOpen && this.activeTab === 'party') this.renderTab();
+        }
       });
 
       this.bodyEl.querySelector('[data-wp-join]')?.addEventListener('click', async () => {
+        if (this.partyBusy) return;
         const code = codeInput?.value.trim() || '';
         if (!code) return;
-        const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
-        await this.saveSettingsPatch({
-          watchParty: { ...this.settings.watchParty, nickname },
-        });
-        this.partyJoinDraftCode = '';
-        const next = await this.bridge.joinWatchParty({ code, nickname });
-        this.watchPartyState = next;
-        this.renderTab();
+        this.partyBusy = true;
+        try {
+          const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
+          await this.saveSettingsPatch({
+            watchParty: { ...this.settings.watchParty, nickname },
+          });
+          this.partyJoinDraftCode = '';
+          const next = await this.bridge.joinWatchParty({ code, nickname });
+          this.watchPartyState = next;
+        } finally {
+          this.partyBusy = false;
+          if (this.isOpen && this.activeTab === 'party') this.renderTab();
+        }
       });
       return;
     }
@@ -1473,67 +1683,71 @@ export class EnhancedPanel {
             .join('');
 
     this.bodyEl.innerHTML = `
-      <div class="card">
-        <div class="card-title">
-          <span>Active Watch Party</span>
-          <span class="pill ${wp.status === 'connected' ? 'ok' : 'warn'}">${wp.status === 'connected' ? `Live${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}` : 'Connecting...'}</span>
+      <div data-wp-active-view data-wp-room="${escapeHtml(wp.roomCode || '')}" style="display:flex; flex-direction:column; gap:12px;">
+        <div class="card">
+          <div class="card-title">
+            <span>Active Watch Party</span>
+            <span class="pill ${wp.status === 'connected' ? 'ok' : 'warn'}" data-wp-status-pill>${wp.status === 'connected' ? `Live${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}` : 'Connecting...'}</span>
+          </div>
+          <div style="font-size:24px; font-weight:800; letter-spacing:0.14em; text-align:center; color:#fde68a; padding:8px 0; user-select:text;">
+            ${escapeHtml(wp.roomCode || '')}
+          </div>
+          <div style="text-align:center; font-size:11px; color:#86efac; margin-bottom:6px; min-height:14px;" data-wp-copy-feedback>${escapeHtml(this.partyCopyFeedback)}</div>
+          <div class="row" style="margin-bottom:10px;">
+            <button class="btn primary" style="flex:1;" data-wp-copy-code>Copy Code</button>
+            <button class="btn" style="flex:1;" data-wp-copy-link>Copy Invite Link</button>
+          </div>
+          ${
+            wp.isHost
+              ? `<div class="setting-row" style="padding:6px 0;">
+                  <div>
+                    <div class="setting-label">Host-Only Control</div>
+                    <div class="setting-hint" data-wp-policy-hint>${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared Control: anyone can pause/seek'}</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
+                    <span class="slider"></span>
+                  </label>
+                </div>`
+              : `<div class="notice" style="margin-bottom:8px;" data-wp-policy-hint>${wp.hostOnlyControl ? 'Host-Only Control active (synced to Host).' : 'Shared Control active (anyone can pause/seek).'}</div>`
+          }
+          ${
+            wp.remotePlayback
+              ? `<button class="btn" style="width:100%; margin-bottom:8px;" data-wp-open-remote>
+                  Open Host's Episode (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
+                </button>`
+              : ''
+          }
+          <button class="btn" style="width:100%; border-color:rgba(248,113,113,0.4); color:#fca5a5;" data-wp-leave>Leave Party</button>
         </div>
-        <div style="font-size:24px; font-weight:800; letter-spacing:0.14em; text-align:center; color:#fde68a; padding:8px 0; user-select:text;">
-          ${escapeHtml(wp.roomCode || '')}
-        </div>
-        ${this.partyCopyFeedback ? `<div style="text-align:center; font-size:11px; color:#86efac; margin-bottom:6px;">${escapeHtml(this.partyCopyFeedback)}</div>` : ''}
-        <div class="row" style="margin-bottom:10px;">
-          <button class="btn primary" style="flex:1;" data-wp-copy-code>Copy Code</button>
-          <button class="btn" style="flex:1;" data-wp-copy-link>Copy Invite Link</button>
-        </div>
-        ${
-          wp.isHost
-            ? `<div class="setting-row" style="padding:6px 0;">
-                <div>
-                  <div class="setting-label">Host-Only Control</div>
-                  <div class="setting-hint">${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared Control: anyone can pause/seek'}</div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
-                  <span class="slider"></span>
-                </label>
-              </div>`
-            : `<div class="notice" style="margin-bottom:8px;">${wp.hostOnlyControl ? 'Host-Only Control active (synced to Host).' : 'Shared Control active (anyone can pause/seek).'}</div>`
-        }
-        ${
-          wp.remotePlayback
-            ? `<button class="btn" style="width:100%; margin-bottom:8px;" data-wp-open-remote>
-                Open Host's Episode (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
-              </button>`
-            : ''
-        }
-        <button class="btn" style="width:100%; border-color:rgba(248,113,113,0.4); color:#fca5a5;" data-wp-leave>Leave Party</button>
-      </div>
 
-      <div class="card">
-        <div class="card-title"><span>Members (${wp.members.length})</span></div>
-        ${membersHtml}
-      </div>
-
-      <div class="card">
-        <div class="card-title"><span>Party Chat (Encrypted)</span></div>
-        <div style="max-height:180px; overflow-y:auto; margin-bottom:8px;" data-wp-chat-scroll>
-          ${chatHtml}
+        <div class="card">
+          <div class="card-title"><span data-wp-members-count>Members (${wp.members.length})</span></div>
+          <div data-wp-members-list>${membersHtml}</div>
         </div>
-        <form style="display:flex; gap:6px;" data-wp-chat-form>
-          <input class="search-input" type="text" placeholder="Say something..." maxlength="240" data-wp-chat-input />
-          <button class="btn primary" type="submit">Send</button>
-        </form>
+
+        <div class="card">
+          <div class="card-title"><span>Party Chat (Encrypted)</span></div>
+          <div style="max-height:180px; overflow-y:auto; margin-bottom:8px;" data-wp-chat-scroll>
+            ${chatHtml}
+          </div>
+          <form style="display:flex; gap:6px;" data-wp-chat-form>
+            <input class="search-input" type="text" placeholder="Say something..." maxlength="240" data-wp-chat-input />
+            <button class="btn primary" type="submit">Send</button>
+          </form>
+        </div>
       </div>
     `;
 
     const setCopyFeedback = (msg: string) => {
       this.partyCopyFeedback = msg;
-      this.renderTab();
+      const fb = this.bodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
+      if (fb) fb.textContent = msg;
       window.setTimeout(() => {
         if (this.partyCopyFeedback === msg) {
           this.partyCopyFeedback = '';
-          if (this.isOpen && this.activeTab === 'party') this.renderTab();
+          const curFb = this.bodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
+          if (curFb) curFb.textContent = '';
         }
       }, 2200);
     };
@@ -1553,10 +1767,12 @@ export class EnhancedPanel {
     this.bodyEl.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]')?.addEventListener('change', async (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       this.watchPartyState = await this.bridge.setWatchPartyHostOnly(checked);
-      this.renderTab();
+      if (this.isOpen && this.activeTab === 'party' && !this.updateWatchPartyLiveInPlace()) {
+        this.renderTab();
+      }
     });
     this.bodyEl.querySelector('[data-wp-open-remote]')?.addEventListener('click', () => {
-      const rp = wp.remotePlayback;
+      const rp = this.watchPartyState.remotePlayback;
       if (!rp) return;
       const hash =
         rp.type === 'series' && rp.videoId && rp.videoId.includes(':')
@@ -1566,8 +1782,14 @@ export class EnhancedPanel {
       this.close();
     });
     this.bodyEl.querySelector('[data-wp-leave]')?.addEventListener('click', async () => {
-      this.watchPartyState = await this.bridge.leaveWatchParty();
-      this.renderTab();
+      if (this.partyBusy) return;
+      this.partyBusy = true;
+      try {
+        this.watchPartyState = await this.bridge.leaveWatchParty();
+      } finally {
+        this.partyBusy = false;
+        if (this.isOpen && this.activeTab === 'party') this.renderTab();
+      }
     });
     const chatForm = this.bodyEl.querySelector<HTMLFormElement>('[data-wp-chat-form]');
     chatForm?.addEventListener('submit', (e) => {
@@ -2039,7 +2261,8 @@ export class EnhancedPanel {
         const id = input.dataset.extToggle!;
         void this.bridge.toggleExtension(kind, id, input.checked).then((updated) => {
           this.extensions = updated;
-          this.renderTab();
+          const expectedTab = kind === 'plugin' ? 'plugins' : 'themes';
+          if (this.isOpen && this.activeTab === expectedTab) this.renderTab();
         });
       });
     }

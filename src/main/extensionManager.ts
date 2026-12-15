@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   statSync,
   watch as fsWatch,
   writeFileSync,
@@ -297,15 +298,16 @@ export class ExtensionManager {
   }
 
   getEnabledPluginScripts(): PluginScriptEntry[] {
-    const list = this.listExtensions();
+    const enabled = this.settingsStore.get().enabledPlugins;
     const scripts: PluginScriptEntry[] = [];
-    for (const plugin of list.plugins) {
-      if (!plugin.enabled) continue;
+    for (const id of enabled) {
       try {
-        const code = this.readSource('plugin', plugin.id);
-        scripts.push({ id: plugin.id, name: plugin.name, code });
+        const code = this.readSource('plugin', id);
+        const nameMatch = /@name\s+([^\r\n]+)/i.exec(code.slice(0, 1024));
+        const name = nameMatch ? nameMatch[1].trim() : id.replace(/\.js$/i, '');
+        scripts.push({ id, name, code });
       } catch {
-        // Skip unreadable plugin
+        // Skip unreadable or removed plugin
       }
     }
     return scripts;
@@ -339,10 +341,21 @@ export class ExtensionManager {
   }
 
   pluginStorageGet(pluginId: string, key: string): unknown {
+    if (
+      typeof key !== 'string' ||
+      key.length === 0 ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
+      return undefined;
+    }
     const filePath = this.resolvePluginDataPath(pluginId);
     if (!existsSync(filePath)) return undefined;
     try {
-      const data = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      const data = parsed as Record<string, unknown>;
       return Object.prototype.hasOwnProperty.call(data, key) ? data[key] : undefined;
     } catch {
       return undefined;
@@ -350,43 +363,70 @@ export class ExtensionManager {
   }
 
   pluginStorageSet(pluginId: string, key: string, value: unknown): void {
-    if (typeof key !== 'string' || key.length === 0 || key.length > 128) {
+    if (
+      typeof key !== 'string' ||
+      key.length === 0 ||
+      key.length > 128 ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
       throw new Error('Invalid storage key');
     }
     const filePath = this.resolvePluginDataPath(pluginId);
-    let data: Record<string, unknown> = {};
+    let data: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
     if (existsSync(filePath)) {
       try {
-        data = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+        const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          data = Object.assign(Object.create(null) as Record<string, unknown>, parsed);
+        }
       } catch {
-        data = {};
+        data = Object.create(null) as Record<string, unknown>;
       }
     }
     data[key] = value;
-    writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+    const serialized = JSON.stringify(data, null, 2);
+    if (typeof serialized !== 'string' || Buffer.byteLength(serialized, 'utf8') > 256 * 1024) {
+      throw new Error('Plugin storage payload exceeds 256 KiB limit');
+    }
+    const tmpPath = `${filePath}.tmp`;
+    writeFileSync(tmpPath, serialized, 'utf8');
+    renameSync(tmpPath, filePath);
   }
 
   watch(onChange: () => void): () => void {
     const watchers: FSWatcher[] = [];
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    let disposed = false;
 
     const trigger = () => {
+      if (disposed) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
-        onChange();
+        debounceTimer = null;
+        if (!disposed) onChange();
       }, 250);
     };
 
     for (const dir of [this.pluginsDir, this.themesDir]) {
       try {
-        watchers.push(fsWatch(dir, trigger));
+        const watcher = fsWatch(dir, trigger);
+        watcher.on('error', () => {
+          // Ignore runtime folder deletion/unmount errors instead of crashing Electron
+        });
+        watchers.push(watcher);
       } catch {
         // Ignore watch errors on unsupported filesystems
       }
     }
 
     return () => {
-      if (debounceTimer) clearTimeout(debounceTimer);
+      disposed = true;
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
       for (const watcher of watchers) {
         try {
           watcher.close();

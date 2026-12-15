@@ -135,15 +135,22 @@ const bridge: EnhancedBridgeAPI = {
   },
 };
 
-contextBridge.exposeInMainWorld('__stremioEnhancedIPC', bridge);
+const ALLOWED_SHELL_HOSTS = new Set(['web.stremio.com', '127.0.0.1', 'localhost']);
+const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+const isAllowedTopFrame =
+  typeof window !== 'undefined' &&
+  window.self === window.top &&
+  ALLOWED_SHELL_HOSTS.has(currentHost);
+
+if (isAllowedTopFrame) {
+  contextBridge.exposeInMainWorld('__stremioEnhancedIPC', bridge);
+}
 
 // Expose official Stremio 5 `chrome.webview` ShellTransport ONLY on Stremio Web pages
 // when native libmpv mode is active in the main process.
-const ALLOWED_SHELL_HOSTS = new Set(['web.stremio.com', '127.0.0.1', 'localhost']);
-const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
 let shellActive = false;
 try {
-  if (ALLOWED_SHELL_HOSTS.has(currentHost)) {
+  if (isAllowedTopFrame) {
     shellActive = Boolean(ipcRenderer.sendSync('se:mpv:isShellActive'));
   }
 } catch {

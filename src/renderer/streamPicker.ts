@@ -55,7 +55,7 @@ export class StreamPickerUI {
   private probing = false;
   private expanded = false;
   private dismissedRouteKey = '';
-  private pollTimer: number | null = null;
+  private hoverTimer: number | null = null;
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -243,7 +243,8 @@ export class StreamPickerUI {
 
     this.mount();
     window.addEventListener('hashchange', this.onRouteChange);
-    this.pollTimer = window.setInterval(this.onRouteChange, 900);
+    window.addEventListener('popstate', this.onRouteChange);
+    window.addEventListener('se:routechange', this.onRouteChange);
     this.onRouteChange();
   }
 
@@ -255,13 +256,18 @@ export class StreamPickerUI {
   }
 
   updateSettings(settings: AppSettings): void {
+    const wasEnabled = this.settings.streamPicker.enabled;
     const changed =
-      this.settings.streamPicker.enabled !== settings.streamPicker.enabled ||
+      wasEnabled !== settings.streamPicker.enabled ||
       this.settings.streamPicker.preferredSubLang !== settings.streamPicker.preferredSubLang ||
       this.settings.streamPicker.preferCachedDebrid !== settings.streamPicker.preferCachedDebrid;
     this.settings = settings;
     if (!settings.streamPicker.enabled) {
       this.cardEl.classList.remove('visible');
+      return;
+    }
+    if (!wasEnabled && !this.currentRoute) {
+      this.onRouteChange();
       return;
     }
     if (changed && this.currentRoute) {
@@ -329,16 +335,22 @@ export class StreamPickerUI {
     // Pre-warm torrent/HTTP immediately
     void this.bridge.prewarmStream(item.stream);
 
-    // First try clicking the exact matching stream row in Stremio's native UI
+    // First try clicking the exact matching leaf stream row in Stremio's native UI
     // so Stremio's own core state & history stay 100% in sync.
-    const needle = (item.stream.title ?? item.stream.description ?? '').split('\n')[0]?.trim();
-    if (needle && needle.length >= 6) {
+    const rawDesc = (item.stream.title ?? item.stream.description ?? '').trim();
+    const firstLine = rawDesc.split('\n')[0]?.trim();
+    const secondLine = rawDesc.split('\n')[1]?.trim();
+    if (firstLine && firstLine.length >= 6) {
       const candidates = Array.from(
-        document.querySelectorAll<HTMLElement>('a, [role="button"], [class*="stream-container"]'),
-      );
+        document.querySelectorAll<HTMLElement>(
+          'a[class*="stream-container"], [class*="stream-container-"][tabindex], a[href^="#/player/"]',
+        ),
+      ).filter((el) => !el.querySelector('[class*="stream-container-"]'));
       const match = candidates.find((el) => {
         const text = el.textContent ?? '';
-        return text.includes(needle) && (!item.displayName || text.includes(item.displayName.split(' ')[0]));
+        if (!text.includes(firstLine)) return false;
+        if (secondLine && secondLine.length >= 4 && !text.includes(secondLine)) return false;
+        return !item.displayName || text.includes(item.displayName.split(' ')[0]);
       });
       if (match) {
         match.click();
@@ -378,7 +390,15 @@ export class StreamPickerUI {
     return pills.join('');
   }
 
+  private clearHoverTimer(): void {
+    if (this.hoverTimer !== null) {
+      window.clearTimeout(this.hoverTimer);
+      this.hoverTimer = null;
+    }
+  }
+
   private render(): void {
+    this.clearHoverTimer();
     if (!this.currentRoute || !this.settings.streamPicker.enabled) {
       this.cardEl.classList.remove('visible');
       return;
@@ -467,26 +487,21 @@ export class StreamPickerUI {
     });
 
     for (const el of Array.from(this.cardEl.querySelectorAll<HTMLElement>('[data-play-idx]'))) {
-      let hoverTimer: number | null = null;
       el.addEventListener('mouseenter', () => {
         const idx = Number(el.dataset.playIdx);
         const item = this.response?.streams?.[idx];
         if (!item?.stream.url) return;
-        hoverTimer = window.setTimeout(() => {
+        this.clearHoverTimer();
+        this.hoverTimer = window.setTimeout(() => {
+          this.hoverTimer = null;
           void this.bridge.prewarmStream(item.stream);
         }, 150);
       });
       el.addEventListener('mouseleave', () => {
-        if (hoverTimer !== null) {
-          window.clearTimeout(hoverTimer);
-          hoverTimer = null;
-        }
+        this.clearHoverTimer();
       });
       el.addEventListener('click', (e) => {
-        if (hoverTimer !== null) {
-          window.clearTimeout(hoverTimer);
-          hoverTimer = null;
-        }
+        this.clearHoverTimer();
         e.stopPropagation();
         const idx = Number(el.dataset.playIdx);
         const item = this.response?.streams?.[idx];
@@ -496,11 +511,10 @@ export class StreamPickerUI {
   }
 
   dispose(): void {
+    this.clearHoverTimer();
     window.removeEventListener('hashchange', this.onRouteChange);
-    if (this.pollTimer !== null) {
-      window.clearInterval(this.pollTimer);
-      this.pollTimer = null;
-    }
+    window.removeEventListener('popstate', this.onRouteChange);
+    window.removeEventListener('se:routechange', this.onRouteChange);
     this.host.remove();
   }
 }

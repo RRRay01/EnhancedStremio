@@ -69,7 +69,10 @@ export class HomeBoardRows {
   private lastRecsSig = '';
 
   private observer: MutationObserver | null = null;
+  private observerActive = false;
   private ensureTimer: number | null = null;
+  private cachedBoardEl: HTMLElement | null = null;
+  private cachedClasses: NativeRowClasses | null = null;
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -82,14 +85,34 @@ export class HomeBoardRows {
 
   mount(): void {
     window.addEventListener('hashchange', this.onRouteChange);
-    this.observer = new MutationObserver(() => {
-      this.scheduleEnsure();
+    window.addEventListener('popstate', this.onRouteChange);
+    window.addEventListener('se:routechange', this.onRouteChange);
+    this.observer = new MutationObserver((mutations) => {
+      if (!isHomeBoardRoute()) {
+        this.setObserverActive(false);
+        return;
+      }
+      // Ignore self-mutations inside our own injected rows
+      const relevant = mutations.some((m) => {
+        const t = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
+        return !t?.closest('[data-se-home-row]');
+      });
+      if (relevant) this.scheduleEnsure();
     });
-    if (document.body) {
-      this.observer.observe(document.body, { childList: true, subtree: true });
-    }
+    this.setObserverActive(isHomeBoardRoute());
     this.scheduleEnsure();
     void this.loadPersonalizedRecs();
+  }
+
+  private setObserverActive(active: boolean): void {
+    if (!this.observer) return;
+    if (active && !this.observerActive && document.body) {
+      this.observer.observe(document.body, { childList: true, subtree: true });
+      this.observerActive = true;
+    } else if (!active && this.observerActive) {
+      this.observer.disconnect();
+      this.observerActive = false;
+    }
   }
 
   updateSettings(next: AppSettings): void {
@@ -101,6 +124,9 @@ export class HomeBoardRows {
     ) {
       this.lastWatchlistSig = '';
       this.lastRecsSig = '';
+      if (!prev.showRecommendedRow && next.home.showRecommendedRow && !this.recs) {
+        void this.loadPersonalizedRecs();
+      }
       this.ensureInjected();
     }
   }
@@ -115,6 +141,8 @@ export class HomeBoardRows {
   }
 
   private readonly onRouteChange = () => {
+    const onHome = isHomeBoardRoute();
+    this.setObserverActive(onHome);
     this.scheduleEnsure();
   };
 
@@ -249,6 +277,7 @@ export class HomeBoardRows {
 
   private ensureInjected(): void {
     if (!isHomeBoardRoute()) {
+      this.setObserverActive(false);
       this.watchlistHost?.remove();
       this.recsHost?.remove();
       return;
@@ -258,7 +287,16 @@ export class HomeBoardRows {
     if (!anchor) return;
 
     const { board, afterNode } = anchor;
-    const tpl = this.extractNativeRowClasses(board);
+    let tpl: NativeRowClasses | null;
+    if (this.cachedBoardEl === board && this.cachedClasses) {
+      tpl = this.cachedClasses;
+    } else {
+      tpl = this.extractNativeRowClasses(board);
+      if (tpl) {
+        this.cachedBoardEl = board;
+        this.cachedClasses = tpl;
+      }
+    }
     if (!tpl) return;
 
     // 1. Watchlist Row
@@ -410,7 +448,7 @@ export class HomeBoardRows {
 
       return `
         <div class="${escapeHtml(tpl.metaItemClass)}">
-          <a tabindex="0" title="${escapeHtml(item.tooltip)}" id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemLinkClass)}" href="${href}">
+          <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemLinkClass)}" href="${href}">
             <div class="${escapeHtml(tpl.posterContainerClass)}">
               <div class="${escapeHtml(tpl.posterImageLayerClass)}">
                 ${posterHtml}
@@ -437,6 +475,9 @@ export class HomeBoardRows {
 
   dispose(): void {
     window.removeEventListener('hashchange', this.onRouteChange);
+    window.removeEventListener('popstate', this.onRouteChange);
+    window.removeEventListener('se:routechange', this.onRouteChange);
+    this.setObserverActive(false);
     this.observer?.disconnect();
     if (this.ensureTimer !== null) window.clearTimeout(this.ensureTimer);
     this.watchlistHost?.remove();

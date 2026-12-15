@@ -178,7 +178,7 @@ cp.spawn = function patchedSpawn(command, args, options) {
     const nextOptions =
       options && typeof options === 'object'
         ? (options.windowsHide === undefined ? { ...options, windowsHide: true } : options)
-        : options;
+        : { windowsHide: true };
     return origSpawn.call(this, command, cleanedArgs, nextOptions);
   }
   return origSpawn.call(this, command, args, options);

@@ -43,8 +43,8 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
 
   it('parses ffmpeg silencedetect logs into speech intervals', () => {
     const stderr = `
-[silencedetect @ 0000] silence_start: 0.000
-[silencedetect @ 0000] silence_end: 3.500 | silence_duration: 3.500
+[silencedetect @ 0000] silence_start: -0.0012
+[silencedetect @ 0000] silence_end: 3.500 | silence_duration: 3.501
 [silencedetect @ 0000] silence_start: 7.200
 [silencedetect @ 0000] silence_end: 10.000 | silence_duration: 2.800
 `;
@@ -53,6 +53,23 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
       { startSec: 103.5, endSec: 107.2 },
       { startSec: 110, endSec: 115 },
     ]);
+  });
+
+  it('recovers large offsets inside a narrow analysis window without truncating target cues', () => {
+    const reference = makeDialoguePattern();
+    // Target is 14.5s earlier -> needs +14.5s delay
+    const shifted = reference.map((iv) => ({
+      startSec: Math.max(0, iv.startSec - 14.5),
+      endSec: Math.max(0.2, iv.endSec - 14.5),
+    }));
+    const res = findBestSyncOffset(reference, shifted, {
+      stepSec: 0.05,
+      maxOffsetSec: 25,
+      windowStartSec: 40,
+      windowEndSec: 115,
+    });
+    expect(Math.abs(res.offsetSec - 14.5)).toBeLessThanOrEqual(0.06);
+    expect(res.confidence).toBeGreaterThan(0.5);
   });
 
   it('recovers positive and negative subtitle shifts within +-0.05s with high confidence', () => {

@@ -588,6 +588,7 @@ function registerIpcHandlers(
   ipcMain.handle('se:app:relaunch', (event) => {
     assertMainWindowSender(event);
     nextEpisodePreloader?.cancel();
+    subtitleSyncService?.dispose();
     watchPartyService?.dispose();
     updaterService?.dispose();
     stopWatchingExtensions?.();
@@ -1072,6 +1073,7 @@ app.on('second-instance', (_event, commandLine) => {
   }
 });
 
+if (gotLock) {
 app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData');
   const settingsStore = new SettingsStore(userDataDir);
@@ -1127,6 +1129,7 @@ app.whenReady().then(async () => {
     },
     () => {
       nextEpisodePreloader?.cancel();
+      subtitleSyncService?.dispose();
       watchPartyService?.dispose();
       stopWatchingExtensions?.();
       mpvController?.dispose();
@@ -1179,9 +1182,11 @@ app.whenReady().then(async () => {
     }
   });
 });
+}
 
 app.on('before-quit', () => {
   nextEpisodePreloader?.cancel();
+  subtitleSyncService?.dispose();
   watchPartyService?.dispose();
   updaterService?.dispose();
   mpvController?.dispose();
@@ -1191,6 +1196,7 @@ app.on('before-quit', () => {
 
 app.on('window-all-closed', () => {
   nextEpisodePreloader?.cancel();
+  subtitleSyncService?.dispose();
   watchPartyService?.dispose();
   updaterService?.dispose();
   stopWatchingExtensions?.();

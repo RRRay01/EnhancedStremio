@@ -57,7 +57,7 @@ export function snappyUncompress(src: Buffer): Buffer {
     throw new Error(`Invalid Snappy uncompressed length: ${uncompressedLen}`);
   }
 
-  const out = Buffer.allocUnsafe(uncompressedLen);
+  const out = Buffer.alloc(uncompressedLen);
   let outPos = 0;
 
   while (pos < src.length) {
@@ -68,11 +68,17 @@ export function snappyUncompress(src: Buffer): Buffer {
       let len = (tag >>> 2) + 1;
       if (len > 60) {
         const extra = len - 60;
+        if (pos + extra > src.length) {
+          throw new Error('Truncated Snappy literal length');
+        }
         len = 0;
         for (let i = 0; i < extra; i++) {
           len |= (src[pos++] ?? 0) << (i * 8);
         }
-        len += 1;
+        len = (len >>> 0) + 1;
+      }
+      if (len <= 0 || pos + len > src.length || outPos + len > out.length) {
+        throw new Error(`Invalid Snappy literal bounds: len=${len} pos=${pos} outPos=${outPos}`);
       }
       src.copy(out, outPos, pos, pos + len);
       pos += len;
@@ -81,13 +87,16 @@ export function snappyUncompress(src: Buffer): Buffer {
       let len: number;
       let offset: number;
       if (tagType === 1) {
+        if (pos + 1 > src.length) throw new Error('Truncated Snappy copy1');
         len = ((tag >>> 2) & 0x07) + 4;
         offset = ((tag & 0xe0) << 3) | (src[pos++] ?? 0);
       } else if (tagType === 2) {
+        if (pos + 2 > src.length) throw new Error('Truncated Snappy copy2');
         len = (tag >>> 2) + 1;
         offset = (src[pos] ?? 0) | ((src[pos + 1] ?? 0) << 8);
         pos += 2;
       } else {
+        if (pos + 4 > src.length) throw new Error('Truncated Snappy copy4');
         len = (tag >>> 2) + 1;
         offset =
           ((src[pos] ?? 0) |
@@ -97,8 +106,8 @@ export function snappyUncompress(src: Buffer): Buffer {
           0;
         pos += 4;
       }
-      if (offset <= 0 || offset > outPos) {
-        throw new Error(`Invalid Snappy back-reference offset ${offset} at ${outPos}`);
+      if (offset <= 0 || offset > outPos || outPos + len > out.length) {
+        throw new Error(`Invalid Snappy back-reference offset ${offset} len ${len} at ${outPos}`);
       }
       for (let i = 0; i < len; i++) {
         out[outPos] = out[outPos - offset];
@@ -124,6 +133,15 @@ function readVarint(buf: Buffer, offset: number): { value: number; next: number 
 }
 
 function readSstableBlock(fileBuf: Buffer, offset: number, size: number): Buffer {
+  if (
+    !Number.isSafeInteger(offset) ||
+    !Number.isSafeInteger(size) ||
+    offset < 0 ||
+    size < 0 ||
+    offset + size >= fileBuf.length
+  ) {
+    throw new Error(`Invalid LevelDB block bounds: offset=${offset}, size=${size}`);
+  }
   const compressionType = fileBuf[offset + size];
   const raw = fileBuf.subarray(offset, offset + size);
   if (compressionType === 0) return raw;
@@ -196,6 +214,9 @@ function readLdbRecords(filePath: string): ParsedLocalStorageRecord[] {
   if (buf.length < 48) return [];
 
   const footer = buf.subarray(buf.length - 48);
+  // Verify LevelDB table magic number (0xdb4775248b80fb57 little-endian)
+  const magic = footer.readBigUInt64LE(40);
+  if (magic !== 0xdb4775248b80fb57n) return [];
   const metaOff = readVarint(footer, 0);
   const metaSize = readVarint(footer, metaOff.next);
   const idxOff = readVarint(footer, metaSize.next);
@@ -288,6 +309,7 @@ function readWalRecords(filePath: string): ParsedLocalStorageRecord[] {
 
     for (let i = 0; i < count && pos < batch.length; i++) {
       const opType = batch[pos++];
+      if (opType !== 0 && opType !== 1) break;
       const keyLen = readVarint(batch, pos);
       pos = keyLen.next;
       if (pos + keyLen.value > batch.length) break;
@@ -375,7 +397,12 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
   }
 
   const latestByKey = new Map<string, ParsedLocalStorageRecord>();
-  const files = readdirSync(dir);
+  let files: string[];
+  try {
+    files = readdirSync(dir);
+  } catch {
+    return { found: false, storageEntries: {} };
+  }
 
   for (const filename of files) {
     const fullPath = join(dir, filename);

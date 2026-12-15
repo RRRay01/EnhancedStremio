@@ -17,6 +17,10 @@ const ANILIST_URL = 'https://graphql.anilist.co';
 const ARM_BASE = 'https://arm.haglund.dev/api/v2';
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const REQUEST_TIMEOUT_MS = 6000;
+const MAX_REC_CACHE_ENTRIES = 60;
+const MAX_META_CACHE_ENTRIES = 250;
+const MAX_CATALOG_CACHE_ENTRIES = 40;
+const MAX_ARM_CACHE_ENTRIES = 300;
 
 interface CacheEntry {
   fetchedAt: number;
@@ -79,6 +83,8 @@ export class RecommendationService {
   private readonly cache = new Map<string, CacheEntry>();
   private readonly metaCache = new Map<string, MetaCandidate>();
   private readonly catalogCache = new Map<string, { fetchedAt: number; metas: MetaCandidate[] }>();
+  private readonly armImdbToMal = new Map<string, number | null>();
+  private readonly armMalToImdb = new Map<number, string | null>();
 
   constructor(userDataDir: string) {
     this.cachePath = join(userDataDir, 'recommendations-cache.json');
@@ -110,6 +116,16 @@ export class RecommendationService {
     }
   }
 
+  private setBounded<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+    map.delete(key);
+    map.set(key, value);
+    while (map.size > maxSize) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+      else break;
+    }
+  }
+
   private async fetchMeta(type: 'movie' | 'series', imdbId: string): Promise<MetaCandidate | null> {
     const key = `${type}:${imdbId}`;
     const existing = this.metaCache.get(key);
@@ -119,7 +135,7 @@ export class RecommendationService {
       `${CINEMETA_BASE}/meta/${encodeURIComponent(type)}/${encodeURIComponent(imdbId)}.json`,
     );
     const meta = json?.meta ? toMetaCandidate(json.meta, type) : null;
-    if (meta) this.metaCache.set(key, meta);
+    if (meta) this.setBounded(this.metaCache, key, meta, MAX_META_CACHE_ENTRIES);
     return meta;
   }
 
@@ -136,10 +152,18 @@ export class RecommendationService {
     const json = await fetchJson<{ metas?: RawCinemetaMeta[] }>(
       `${CINEMETA_BASE}/catalog/${encodeURIComponent(type)}/top/genre=${encodeURIComponent(genre)}.json`,
     );
-    const metas = (json?.metas ?? [])
+    if (!json) return [];
+    const metas = (json.metas ?? [])
       .map((m) => toMetaCandidate(m, type))
       .filter((m): m is MetaCandidate => m !== null);
-    this.catalogCache.set(key, { fetchedAt: Date.now(), metas });
+    if (metas.length > 0) {
+      this.setBounded(
+        this.catalogCache,
+        key,
+        { fetchedAt: Date.now(), metas },
+        MAX_CATALOG_CACHE_ENTRIES,
+      );
+    }
     return metas;
   }
 
@@ -147,13 +171,23 @@ export class RecommendationService {
     imdbId: string,
     seedType: 'movie' | 'series',
   ): Promise<RecommendationItem[]> {
-    // 1. Map IMDb -> MAL ID via ARM
-    const arm = await fetchJson<Array<{ myanimelist?: number | null }>>(
-      `${ARM_BASE}/imdb?id=${encodeURIComponent(imdbId)}`,
-    );
-    const malId = Array.isArray(arm)
-      ? arm.find((row) => typeof row.myanimelist === 'number' && row.myanimelist > 0)?.myanimelist
-      : null;
+    // 1. Map IMDb -> MAL ID via ARM (bounded cache)
+    const imdbKey = imdbId.toLowerCase();
+    let malId: number | null;
+    if (this.armImdbToMal.has(imdbKey)) {
+      malId = this.armImdbToMal.get(imdbKey) ?? null;
+    } else {
+      const arm = await fetchJson<Array<{ myanimelist?: number | null }>>(
+        `${ARM_BASE}/imdb?id=${encodeURIComponent(imdbId)}`,
+      );
+      malId = Array.isArray(arm)
+        ? (arm.find((row) => typeof row.myanimelist === 'number' && row.myanimelist > 0)
+            ?.myanimelist ?? null)
+        : null;
+      if (arm !== null) {
+        this.setBounded(this.armImdbToMal, imdbKey, malId, MAX_ARM_CACHE_ENTRIES);
+      }
+    }
     if (!malId) return [];
 
     // 2. Query AniList community-voted recommendations (100% keyless)
@@ -211,13 +245,23 @@ export class RecommendationService {
       nodes.slice(0, 10).map(async (node, idx): Promise<RecommendationItem | null> => {
         const rec = node.mediaRecommendation;
         if (!rec?.idMal) return null;
-        const back = await fetchJson<{ imdb?: string | null }>(
-          `${ARM_BASE}/ids?source=myanimelist&id=${rec.idMal}`,
-        );
-        const recImdb = typeof back?.imdb === 'string' && /^tt\d+$/i.test(back.imdb) ? back.imdb : null;
+        let recImdb: string | null;
+        if (this.armMalToImdb.has(rec.idMal)) {
+          recImdb = this.armMalToImdb.get(rec.idMal) ?? null;
+        } else {
+          const back = await fetchJson<{ imdb?: string | null }>(
+            `${ARM_BASE}/ids?source=myanimelist&id=${rec.idMal}`,
+          );
+          recImdb =
+            typeof back?.imdb === 'string' && /^tt\d+$/i.test(back.imdb) ? back.imdb : null;
+          if (back !== null) {
+            this.setBounded(this.armMalToImdb, rec.idMal, recImdb, MAX_ARM_CACHE_ENTRIES);
+          }
+        }
         if (!recImdb || recImdb.toLowerCase() === imdbId.toLowerCase()) return null;
 
-        const recType: 'movie' | 'series' = rec.format === 'MOVIE' ? 'movie' : seedType;
+        const recType: 'movie' | 'series' =
+          rec.format === 'MOVIE' ? 'movie' : rec.format ? 'series' : seedType;
         const name = rec.title?.english || rec.title?.romaji || recImdb;
         const score = 100 - idx * 3 + Math.min(20, (node.rating ?? 0) / 100);
         const genres = Array.isArray(rec.genres) ? rec.genres.slice(0, 3) : [];
@@ -304,16 +348,24 @@ export class RecommendationService {
       cached: false,
       fetchedAt: Date.now(),
     };
-    this.cache.set(key, { fetchedAt: Date.now(), response });
-    this.saveCache();
+    if (merged.length > 0) {
+      this.setBounded(
+        this.cache,
+        key,
+        { fetchedAt: Date.now(), response },
+        MAX_REC_CACHE_ENTRIES,
+      );
+      this.saveCache();
+    }
     return response;
   }
 
   async getPersonalizedRecommendations(
     snapshot: StremioLibrarySnapshot,
   ): Promise<RecommendationResponse> {
-    // Build a stable cache key from the user's top 8 library IDs
+    // Build a stable cache key from the user's top 8 deduplicated library IDs (highest weight wins!)
     const seedEntries: Array<{ id: string; type: 'movie' | 'series'; weight: number }> = [];
+    const seenSeeds = new Set<string>();
     const excludeIds = new Set<string>();
 
     const collect = (
@@ -324,9 +376,13 @@ export class RecommendationService {
       let added = 0;
       for (const item of items) {
         if (!item.id || !/^tt\d+$/i.test(item.id)) continue;
-        excludeIds.add(item.id.toLowerCase());
+        const normId = item.id.toLowerCase();
+        excludeIds.add(normId);
         const t = item.type === 'movie' ? 'movie' : item.type === 'series' ? 'series' : null;
         if (t && added < maxSeeds) {
+          const seedKey = `${t}:${normId}`;
+          if (seenSeeds.has(seedKey)) continue;
+          seenSeeds.add(seedKey);
           seedEntries.push({ id: item.id, type: t, weight });
           added++;
         }
@@ -377,9 +433,7 @@ export class RecommendationService {
       return { ...cached.response, items: filtered, cached: true };
     }
 
-    const uniqueSeeds = Array.from(
-      new Map(seedEntries.map((s) => [`${s.type}:${s.id}`, s])).values(),
-    ).slice(0, 8);
+    const uniqueSeeds = seedEntries.slice(0, 8);
 
     const metas = await Promise.all(
       uniqueSeeds.map(async (s) => {
@@ -425,8 +479,15 @@ export class RecommendationService {
       cached: false,
       fetchedAt: Date.now(),
     };
-    this.cache.set(cacheKey, { fetchedAt: Date.now(), response });
-    this.saveCache();
+    if (merged.length > 0) {
+      this.setBounded(
+        this.cache,
+        cacheKey,
+        { fetchedAt: Date.now(), response },
+        MAX_REC_CACHE_ENTRIES,
+      );
+      this.saveCache();
+    }
     return response;
   }
 }

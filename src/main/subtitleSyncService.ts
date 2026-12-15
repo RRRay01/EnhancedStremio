@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -94,24 +94,36 @@ function fetchExternalSubtitleText(rawUrl: string, redirectsLeft = 5): Promise<s
           if (total <= MAX_BYTES) {
             chunks.push(chunk);
           } else {
-            res.destroy();
+            req.destroy();
+            done(null);
           }
+        });
+        res.on('aborted', () => done(null));
+        res.on('close', () => {
+          if (!res.complete) done(null);
         });
         res.on('end', () => {
           try {
             let buf: Buffer = Buffer.concat(chunks);
             const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+            const maxOut = MAX_BYTES * 4;
             if (enc.includes('gzip') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
-              buf = gunzipSync(buf);
+              buf = gunzipSync(buf, { maxOutputLength: maxOut });
             } else if (enc.includes('deflate')) {
-              buf = inflateSync(buf);
+              buf = inflateSync(buf, { maxOutputLength: maxOut });
             }
-            const text =
-              buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe
-                ? buf.subarray(2).toString('utf16le')
-                : buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff
-                  ? Buffer.from(buf.subarray(2)).swap16().toString('utf16le')
-                  : buf.toString('utf8');
+            let text: string;
+            if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+              const payload = buf.subarray(2);
+              text = payload.subarray(0, payload.length & ~1).toString('utf16le');
+            } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+              const payload = buf.subarray(2);
+              const even = Buffer.from(payload.subarray(0, payload.length & ~1));
+              even.swap16();
+              text = even.toString('utf16le');
+            } else {
+              text = buf.toString('utf8');
+            }
             done(text.length > 40 ? text : null);
           } catch {
             done(null);
@@ -130,28 +142,35 @@ function fetchExternalSubtitleText(rawUrl: string, redirectsLeft = 5): Promise<s
   });
 }
 
+const MAX_FFMPEG_BUFFER_BYTES = 4 * 1024 * 1024;
+
 function runFfmpegCapture(
   ffmpegPath: string,
   args: string[],
   timeoutMs: number,
+  onChild?: (child: ChildProcess | null) => void,
 ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
   return new Promise((resolve) => {
     const child = spawn(ffmpegPath, args, {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    onChild?.(child);
 
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let outBytes = 0;
+    let errBytes = 0;
     let settled = false;
 
     const finish = (code: number | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      onChild?.(null);
       resolve({
-        stdout: Buffer.concat(outChunks).toString('utf8'),
-        stderr: Buffer.concat(errChunks).toString('utf8'),
+        stdout: Buffer.concat(outChunks, outBytes).toString('utf8'),
+        stderr: Buffer.concat(errChunks, errBytes).toString('utf8'),
         exitCode: code,
       });
     };
@@ -166,10 +185,18 @@ function runFfmpegCapture(
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (outChunks.length < 2048) outChunks.push(chunk);
+      if (outBytes < MAX_FFMPEG_BUFFER_BYTES) {
+        const take = Math.min(chunk.byteLength, MAX_FFMPEG_BUFFER_BYTES - outBytes);
+        outChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+        outBytes += take;
+      }
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (errChunks.length < 2048) errChunks.push(chunk);
+      if (errBytes < MAX_FFMPEG_BUFFER_BYTES) {
+        const take = Math.min(chunk.byteLength, MAX_FFMPEG_BUFFER_BYTES - errBytes);
+        errChunks.push(take === chunk.byteLength ? chunk : chunk.subarray(0, take));
+        errBytes += take;
+      }
     });
     child.on('error', () => finish(-1));
     child.on('close', (code) => finish(code));
@@ -199,15 +226,37 @@ export interface ActiveSyncMediaSource {
  */
 export class SubtitleSyncService {
   private readonly ffmpegPath: string | null;
+  private activeChild: ChildProcess | null = null;
+  private runSeq = 0;
 
   constructor(private readonly getActiveMediaSource: () => ActiveSyncMediaSource) {
     this.ffmpegPath = findLocalFfmpegPath();
+  }
+
+  private killActiveChild(): void {
+    if (this.activeChild) {
+      try {
+        this.activeChild.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      this.activeChild = null;
+    }
+  }
+
+  dispose(): void {
+    this.runSeq++;
+    this.killActiveChild();
+    ipv4HttpAgent.destroy();
+    ipv4HttpsAgent.destroy();
   }
 
   async autoSync(
     request: SubtitleSyncRequest,
     overrideSource?: ActiveSyncMediaSource,
   ): Promise<SubtitleSyncResult> {
+    const mySeq = ++this.runSeq;
+    this.killActiveChild();
     const source = overrideSource ?? this.getActiveMediaSource();
     if (!source.mediaUrl) {
       return {
@@ -258,7 +307,11 @@ export class SubtitleSyncService {
       }
     }
 
-    if (targetIntervals.length < 5 && source.externalSubUrl) {
+    if (
+      targetIntervals.length < 5 &&
+      source.externalSubUrl &&
+      source.externalSubUrl !== request.subtitleUrl
+    ) {
       hadAnySource = true;
       const parsed = await tryFetchSubUrl(source.externalSubUrl);
       if (parsed.length > targetIntervals.length) {
@@ -315,6 +368,16 @@ export class SubtitleSyncService {
       const candidateStarts = primaryStart < 180 ? [primaryStart, 180] : [primaryStart];
 
       for (const winStart of candidateStarts) {
+        if (mySeq !== this.runSeq) {
+          return {
+            ok: false,
+            offsetSec: 0,
+            confidence: 0,
+            method: 'none',
+            matchedCues: 0,
+            message: 'Auto-sync superseded by a newer request.',
+          };
+        }
         const extracted = await runFfmpegCapture(
           this.ffmpegPath,
           [
@@ -337,6 +400,9 @@ export class SubtitleSyncService {
             'pipe:1',
           ],
           20_000,
+          (child) => {
+            if (mySeq === this.runSeq) this.activeChild = child;
+          },
         );
 
         const refIntervals = parseSubtitleIntervals(extracted.stdout);
@@ -363,6 +429,16 @@ export class SubtitleSyncService {
     }
 
     // Method 2: Audio speech/silence cross-correlation fallback
+    if (mySeq !== this.runSeq) {
+      return {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: 'Auto-sync superseded by a newer request.',
+      };
+    }
     const audioRun = await runFfmpegCapture(
       this.ffmpegPath,
       [
@@ -382,6 +458,9 @@ export class SubtitleSyncService {
         '-',
       ],
       20_000,
+      (child) => {
+        if (mySeq === this.runSeq) this.activeChild = child;
+      },
     );
 
     const speechIntervals = parseFfmpegSilenceDetect(

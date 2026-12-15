@@ -117,7 +117,13 @@ export class NextEpisodePreloader {
       if (!res.ok) return null;
       const data = (await res.json()) as CinemetaMetaResponse;
       if (data.meta) {
+        this.metaCache.delete(imdbId);
         this.metaCache.set(imdbId, { fetchedAt: Date.now(), meta: data.meta });
+        while (this.metaCache.size > 32) {
+          const oldest = this.metaCache.keys().next().value;
+          if (oldest !== undefined) this.metaCache.delete(oldest);
+          else break;
+        }
       }
       return data.meta ?? null;
     } catch {
@@ -200,6 +206,8 @@ export class NextEpisodePreloader {
         {
           preferredBingeGroup: request.currentBingeGroup,
           preferredAddonId: request.currentAddonId,
+          signal: controller.signal,
+          skipBackgroundWarmup: true,
         },
       );
       if (controller.signal.aborted) return this.getState();

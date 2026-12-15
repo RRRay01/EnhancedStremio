@@ -48,6 +48,7 @@ export class SubtitleFixer {
   private lastCapturedExternalSubText: string | null = null;
   private externalSubDelaySec = 0;
   private onExternalSubtitleCaptured?: (text: string) => void;
+  private sizeMenuSyncTimer: number | null = null;
 
   constructor(
     initialSettings: AppSettings,
@@ -215,10 +216,10 @@ export class SubtitleFixer {
           fixer.activeAssWorker = this;
           fixer.lastRawAssContent = msg.subContent;
           window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
-          if (fixer.assFontSizePercent !== 100) {
+          if (fixer.assFontSizePercent !== 100 || fixer.externalSubDelaySec !== 0) {
             forward({
               ...msg,
-              subContent: scaleAssFontSizes(msg.subContent, fixer.assFontSizePercent),
+              subContent: fixer.transformAssContent(msg.subContent),
             });
             return;
           }
@@ -226,10 +227,10 @@ export class SubtitleFixer {
           fixer.activeAssWorker = this;
           fixer.lastRawAssContent = msg.content;
           window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
-          if (fixer.assFontSizePercent !== 100) {
+          if (fixer.assFontSizePercent !== 100 || fixer.externalSubDelaySec !== 0) {
             forward({
               ...msg,
-              content: scaleAssFontSizes(msg.content, fixer.assFontSizePercent),
+              content: fixer.transformAssContent(msg.content),
             });
             return;
           }
@@ -248,13 +249,21 @@ export class SubtitleFixer {
     };
   }
 
+  private transformAssContent(raw: string): string {
+    const scaled =
+      this.assFontSizePercent !== 100 ? scaleAssFontSizes(raw, this.assFontSizePercent) : raw;
+    return this.externalSubDelaySec !== 0
+      ? this.shiftAssContentTimestamps(scaled, this.externalSubDelaySec)
+      : scaled;
+  }
+
   private pushAssSizeToActiveWorker(): void {
     if (!this.activeAssWorker || !this.lastRawAssContent || !this.origWorkerPostMessage) return;
     try {
-      const scaled = scaleAssFontSizes(this.lastRawAssContent, this.assFontSizePercent);
+      const transformed = this.transformAssContent(this.lastRawAssContent);
       this.origWorkerPostMessage.call(this.activeAssWorker, {
         target: 'set-track',
-        content: scaled,
+        content: transformed,
       });
       this.origWorkerPostMessage.call(this.activeAssWorker, {
         target: 'video',
@@ -294,11 +303,15 @@ export class SubtitleFixer {
    */
   private installNativeSizeMenuPatcher(): void {
     const scheduleSync = () => {
-      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 30);
-      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 150);
-      window.setTimeout(() => this.syncNativeSizeMenuOverlay(), 350);
+      if (!this.activeAssWorker) return;
+      if (this.sizeMenuSyncTimer !== null) {
+        window.clearTimeout(this.sizeMenuSyncTimer);
+      }
+      this.sizeMenuSyncTimer = window.setTimeout(() => {
+        this.sizeMenuSyncTimer = null;
+        this.syncNativeSizeMenuOverlay();
+      }, 90);
     };
-    window.addEventListener('mousedown', scheduleSync, true);
     window.addEventListener('click', scheduleSync, true);
     window.addEventListener('keyup', scheduleSync, true);
   }
@@ -483,6 +496,13 @@ export class SubtitleFixer {
     }
   }
 
+  resetForNewMedia(): void {
+    this.lastCapturedExternalSubText = null;
+    this.externalSubDelaySec = 0;
+    this.activeAssWorker = null;
+    this.lastRawAssContent = null;
+  }
+
   setOnExternalSubtitleCaptured(cb: (text: string) => void): void {
     this.onExternalSubtitleCaptured = cb;
   }
@@ -555,17 +575,14 @@ export class SubtitleFixer {
 
     if (this.activeAssWorker && this.lastRawAssContent && this.origWorkerPostMessage) {
       try {
-        const scaled = scaleAssFontSizes(this.lastRawAssContent, this.assFontSizePercent);
-        const shifted = this.shiftAssContentTimestamps(scaled, this.externalSubDelaySec);
+        const transformed = this.transformAssContent(this.lastRawAssContent);
         this.origWorkerPostMessage.call(this.activeAssWorker, {
           target: 'set-track',
-          content: shifted,
+          content: transformed,
         });
         this.origWorkerPostMessage.call(this.activeAssWorker, {
           target: 'video',
           currentTime: this.lastAssTimeSec,
-          isPaused: true,
-          rate: 1,
         });
       } catch {
         // Ignore terminated worker
@@ -644,12 +661,15 @@ export class SubtitleFixer {
       state?: Record<string, unknown>;
     } = {};
 
-    const roots = [
-      document.querySelector<HTMLElement>('[class*="player-container"]'),
-      document.querySelector<HTMLElement>('[class*="video-container"]'),
-      document.getElementById('app'),
-      document.body?.firstElementChild as HTMLElement | null,
-    ].filter((el): el is HTMLElement => Boolean(el));
+    const playerRoot =
+      document.querySelector<HTMLElement>('[class*="player-container"]') ??
+      document.querySelector<HTMLElement>('[class*="video-container"]');
+    const roots = playerRoot
+      ? [playerRoot]
+      : [
+          document.getElementById('app'),
+          document.body?.firstElementChild as HTMLElement | null,
+        ].filter((el): el is HTMLElement => Boolean(el));
 
     const getFiber = (el: HTMLElement): Record<string, unknown> | null => {
       const key = Object.keys(el).find(
@@ -664,7 +684,8 @@ export class SubtitleFixer {
     for (const el of roots) {
       let cur = getFiber(el);
       let climb = 0;
-      while (cur && climb < 40) {
+      const maxClimb = playerRoot ? 15 : 8;
+      while (cur && climb < maxClimb) {
         if (!visited.has(cur)) {
           visited.add(cur);
           queue.push(cur);
@@ -674,9 +695,10 @@ export class SubtitleFixer {
       }
     }
 
+    let head = 0;
     let steps = 0;
-    while (queue.length > 0 && steps < 3000) {
-      const fiber = queue.shift()!;
+    while (head < queue.length && steps < 3000) {
+      const fiber = queue[head++];
       steps++;
 
       const props = fiber.memoizedProps as Record<string, unknown> | null | undefined;
@@ -737,19 +759,21 @@ export class SubtitleFixer {
   }
 
   private formatVttTime(sec: number): string {
-    const clamped = Math.max(0, sec);
-    const h = Math.floor(clamped / 3600);
-    const m = Math.floor((clamped % 3600) / 60);
-    const s = (clamped % 60).toFixed(3).padStart(6, '0');
-    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${s}`;
+    const totalMs = Math.max(0, Math.round(sec * 1000));
+    const h = Math.floor(totalMs / 3_600_000);
+    const m = Math.floor((totalMs % 3_600_000) / 60_000);
+    const s = Math.floor((totalMs % 60_000) / 1000);
+    const ms = totalMs % 1000;
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(ms).padStart(3, '0')}`;
   }
 
   private formatAssTime(sec: number): string {
-    const clamped = Math.max(0, sec);
-    const h = Math.floor(clamped / 3600);
-    const m = Math.floor((clamped % 3600) / 60);
-    const s = (clamped % 60).toFixed(2).padStart(5, '0');
-    return `${h}:${String(m).padStart(2, '0')}:${s}`;
+    const totalCs = Math.max(0, Math.round(sec * 100));
+    const h = Math.floor(totalCs / 360_000);
+    const m = Math.floor((totalCs % 360_000) / 6000);
+    const s = Math.floor((totalCs % 6000) / 100);
+    const cs = totalCs % 100;
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
   }
 
   private parseAssTime(raw: string): number | null {
@@ -775,8 +799,10 @@ export class SubtitleFixer {
         const s = this.parseAssTime(fields[1]);
         const e = this.parseAssTime(fields[2]);
         if (s === null || e === null) return line;
-        fields[1] = this.formatAssTime(s + offsetSec);
-        fields[2] = this.formatAssTime(Math.max(s + offsetSec + 0.05, e + offsetSec));
+        const nextStart = Math.max(0, s + offsetSec);
+        const nextEnd = Math.max(nextStart + 0.05, e + offsetSec);
+        fields[1] = this.formatAssTime(nextStart);
+        fields[2] = this.formatAssTime(nextEnd);
         return `${line.slice(0, prefixIdx + 1)}${fields.join(',')}`;
       })
       .join('\n');

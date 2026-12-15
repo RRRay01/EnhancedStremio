@@ -108,25 +108,48 @@ export class PluginRuntime {
         const onCleanup = (fn: () => void) => {
           if (typeof fn === 'function') pluginCleanups.push(fn);
         };
+        const runCleanups = () => {
+          for (const fn of pluginCleanups) {
+            try {
+              fn();
+            } catch (err) {
+              console.error(`[StremioEnhanced] Plugin "${id}" cleanup error:`, err);
+            }
+          }
+        };
+
+        // Per-plugin API wrapper that auto-tracks playback & library subscriptions for guaranteed cleanup
+        const scopedApi: PublicStremioEnhancedAPI = Object.freeze({
+          ...publicApi,
+          playback: Object.freeze({
+            ...publicApi.playback,
+            on: (event: PlaybackEventName, listener: PlaybackListener) => {
+              const unsub = tracker.on(event, listener);
+              pluginCleanups.push(unsub);
+              return unsub;
+            },
+          }),
+          library: Object.freeze({
+            ...publicApi.library,
+            on: (event: 'sync', listener: LibraryListener) => {
+              const unsub = publicApi.library.on(event, listener);
+              pluginCleanups.push(unsub);
+              return unsub;
+            },
+          }),
+        });
 
         try {
-          const maybeCleanup = factory(publicApi, onCleanup);
+          const maybeCleanup = factory(scopedApi, onCleanup);
           if (typeof maybeCleanup === 'function') {
             pluginCleanups.push(maybeCleanup as () => void);
           }
           if (pluginCleanups.length > 0) {
-            this.cleanups.set(id, () => {
-              for (const fn of pluginCleanups) {
-                try {
-                  fn();
-                } catch (err) {
-                  console.error(`[StremioEnhanced] Plugin "${id}" cleanup error:`, err);
-                }
-              }
-            });
+            this.cleanups.set(id, runCleanups);
           }
           this.activeIds.add(id);
         } catch (err) {
+          runCleanups();
           const message = err instanceof Error ? err.message : String(err);
           this.errors.set(id, message);
           console.error(`[StremioEnhanced] Plugin "${id}" threw an error:`, err);

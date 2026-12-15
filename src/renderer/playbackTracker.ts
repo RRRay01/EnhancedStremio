@@ -54,6 +54,12 @@ export class PlaybackTracker {
 
   private pollTimer: number | null = null;
   private mutationObserver: MutationObserver | null = null;
+  private readonly onRouteChange = () => {
+    this.syncRouteAndVideo();
+  };
+  private origFetch: typeof window.fetch | null = null;
+  private origPushState: typeof history.pushState | null = null;
+  private origReplaceState: typeof history.replaceState | null = null;
 
   constructor(bridge: EnhancedBridgeAPI, initialSettings: AppSettings) {
     this.bridge = bridge;
@@ -76,15 +82,19 @@ export class PlaybackTracker {
   }
 
   private onMpvPlaybackUpdate(state: MpvPlaybackState): void {
+    const wasActive = Boolean(this.mpvState?.active);
     this.mpvState = state;
     if (!state.active) {
-      if (!this.videoEl) {
+      if (!this.videoEl && (wasActive || !this.paused || this.mpvChapters.length > 0)) {
         this.paused = true;
         this.mpvChapters = [];
         this.emit('state');
       }
       return;
     }
+
+    // Native libmpv is active: disable the HTML5 <video> MutationObserver immediately
+    this.setVideoObserverEnabled(false);
 
     const prevTime = this.currentTime;
     const prevDur = this.duration;
@@ -97,12 +107,15 @@ export class PlaybackTracker {
     const chaptersChanged =
       state.chapters.length !== this.mpvChapters.length ||
       state.chapters.some((c, i) => c.time !== this.mpvChapters[i]?.time || c.title !== this.mpvChapters[i]?.title);
+    const durationJustLoaded = prevDur === 0 && state.duration > 0;
     if (chaptersChanged) {
       this.mpvChapters = state.chapters;
+    }
+    if (chaptersChanged || (durationJustLoaded && this.mpvChapters.length > 0)) {
       this.recomputeMergedSegments();
     }
 
-    if (prevDur === 0 && state.duration > 0) {
+    if (durationJustLoaded) {
       void this.fetchSegmentsIfNeeded(false);
     }
 
@@ -111,7 +124,7 @@ export class PlaybackTracker {
     if (Math.abs(this.currentTime - prevTime) >= 0.05 || Math.abs(this.duration - prevDur) >= 0.5) {
       this.emit('timeupdate');
     }
-    if (this.paused !== prevPaused || chaptersChanged) {
+    if (this.paused !== prevPaused || chaptersChanged || durationJustLoaded) {
       this.emit('state');
     }
   }
@@ -181,6 +194,23 @@ export class PlaybackTracker {
     return true;
   }
 
+  setPaused(paused: boolean): boolean {
+    if (this.mpvState?.active) {
+      this.paused = paused;
+      void this.bridge.mpvSetPaused(paused);
+      this.emit('state');
+      return true;
+    }
+    const video = this.findActiveVideo();
+    if (!video) return false;
+    if (paused) {
+      video.pause();
+    } else {
+      void video.play().catch(() => {});
+    }
+    return true;
+  }
+
   async refreshSegments(): Promise<void> {
     if (!this.media) return;
     this.lastLookupKey = '';
@@ -202,6 +232,7 @@ export class PlaybackTracker {
 
   private installFetchObserver(): void {
     const originalFetch = window.fetch.bind(window);
+    this.origFetch = window.fetch;
     window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
       const response = await originalFetch(input, init);
       try {
@@ -250,15 +281,25 @@ export class PlaybackTracker {
             }
           }
 
+          this.metaTitleCache.delete(idKey);
           this.metaTitleCache.set(idKey, {
             title: typeof metaObj.name === 'string' ? metaObj.name : undefined,
             episodes,
           });
+          while (this.metaTitleCache.size > 100) {
+            const oldest = this.metaTitleCache.keys().next().value;
+            if (oldest !== undefined) this.metaTitleCache.delete(oldest);
+            else break;
+          }
 
           if (this.media) {
+            const prevTitle = this.media.title;
+            const prevEp = this.media.episodeTitle;
             this.enrichMediaTitle(this.media);
-            this.emit('media');
-            this.emit('state');
+            if (this.media.title !== prevTitle || this.media.episodeTitle !== prevEp) {
+              this.emit('media');
+              this.emit('state');
+            }
           }
         })
         .catch(() => {
@@ -296,29 +337,33 @@ export class PlaybackTracker {
   }
 
   private installNavigationHooks(): void {
-    const onRouteChange = () => {
-      this.syncRouteAndVideo();
-    };
+    window.addEventListener('hashchange', this.onRouteChange);
+    window.addEventListener('popstate', this.onRouteChange);
 
-    window.addEventListener('hashchange', onRouteChange);
-    window.addEventListener('popstate', onRouteChange);
-
-    const origPushState = history.pushState.bind(history);
+    this.origPushState = history.pushState;
+    const origPush = history.pushState.bind(history);
     history.pushState = (...args) => {
-      origPushState(...args);
-      onRouteChange();
+      origPush(...args);
+      this.onRouteChange();
+      window.dispatchEvent(new Event('se:routechange'));
     };
 
-    const origReplaceState = history.replaceState.bind(history);
+    this.origReplaceState = history.replaceState;
+    const origReplace = history.replaceState.bind(history);
     history.replaceState = (...args) => {
-      origReplaceState(...args);
-      onRouteChange();
+      origReplace(...args);
+      this.onRouteChange();
+      window.dispatchEvent(new Event('se:routechange'));
     };
   }
 
   private installVideoObserver(): void {
     this.mutationObserver = new MutationObserver(() => {
-      if (!this.isPlayerRoute || (this.videoEl && this.videoEl.isConnected)) {
+      if (
+        !this.isPlayerRoute ||
+        this.mpvState?.active ||
+        (this.videoEl && this.videoEl.isConnected)
+      ) {
         this.setVideoObserverEnabled(false);
         return;
       }
@@ -403,12 +448,14 @@ export class PlaybackTracker {
   private syncRouteAndVideo(force = false): void {
     const currentHash = window.location.hash;
     if (!force && currentHash === this.lastHash) {
-      if (this.isPlayerRoute && (!this.videoEl || !this.videoEl.isConnected)) {
+      if (this.isPlayerRoute && !this.mpvState?.active && (!this.videoEl || !this.videoEl.isConnected)) {
         const foundVideo = this.findActiveVideo();
         if (foundVideo !== this.videoEl) {
           this.attachVideo(foundVideo);
         }
         this.setVideoObserverEnabled(!foundVideo);
+      } else if (this.mpvState?.active) {
+        this.setVideoObserverEnabled(false);
       }
       return;
     }
@@ -420,6 +467,7 @@ export class PlaybackTracker {
 
     if (!this.isPlayerRoute) {
       this.setVideoObserverEnabled(false);
+      this.lastObservedStreamMedia = null;
       if (this.videoEl) {
         this.attachVideo(null);
       }
@@ -442,6 +490,11 @@ export class PlaybackTracker {
       this.setMedia(resolvedMedia);
     }
 
+    if (this.mpvState?.active) {
+      this.setVideoObserverEnabled(false);
+      return;
+    }
+
     const foundVideo = this.findActiveVideo();
     if (foundVideo !== this.videoEl) {
       this.attachVideo(foundVideo);
@@ -455,6 +508,9 @@ export class PlaybackTracker {
     this.media = copy;
     this.remoteSegments = [];
     this.segments = [];
+    this.mpvChapters = [];
+    this.currentTime = 0;
+    this.duration = 0;
     this.activeSegment = null;
     this.lastLookupKey = '';
     this.lastSourcesQueried = [];
@@ -488,6 +544,9 @@ export class PlaybackTracker {
       this.recomputeMergedSegments();
       this.emit('state');
     } catch (err) {
+      if (seq === this.lookupSeq) {
+        this.lastLookupKey = '';
+      }
       console.error('[StremioEnhanced] Skip segment lookup failed:', err);
     }
   }
@@ -533,10 +592,16 @@ export class PlaybackTracker {
 
   private tick(): void {
     this.syncRouteAndVideo();
-    if (this.isPlayerRoute && this.videoEl) {
-      this.readVideoMetrics();
+    if (this.isPlayerRoute) {
+      if (this.videoEl) {
+        this.readVideoMetrics();
+      }
       if (this.media && !this.media.title) {
+        const prevTitle = this.media.title;
         this.enrichMediaTitle(this.media);
+        if (this.media.title !== prevTitle) {
+          this.emit('media');
+        }
       }
     }
   }
@@ -545,6 +610,20 @@ export class PlaybackTracker {
     if (this.pollTimer !== null) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
+    }
+    window.removeEventListener('hashchange', this.onRouteChange);
+    window.removeEventListener('popstate', this.onRouteChange);
+    if (this.origFetch) {
+      window.fetch = this.origFetch;
+      this.origFetch = null;
+    }
+    if (this.origPushState) {
+      history.pushState = this.origPushState;
+      this.origPushState = null;
+    }
+    if (this.origReplaceState) {
+      history.replaceState = this.origReplaceState;
+      this.origReplaceState = null;
     }
     this.unsubMpv?.();
     this.unsubMpv = null;

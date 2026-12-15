@@ -156,31 +156,42 @@ export class StreamingServerManager {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`${baseUrl}/settings`, { signal: controller.signal });
-      clearTimeout(timer);
-      if (!res.ok) return this.activeTranscodeProfile;
+      let values: StremioServerSettingsValues | undefined;
+      try {
+        const res = await fetch(`${baseUrl}/settings`, { signal: controller.signal });
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return this.activeTranscodeProfile;
+        }
+        const data = (await res.json()) as {
+          values?: StremioServerSettingsValues;
+        };
+        values = data?.values;
+      } finally {
+        clearTimeout(timer);
+      }
 
-      const data = (await res.json()) as {
-        values?: StremioServerSettingsValues;
-      };
-      const values = data?.values;
       const currentProfile = values?.transcodeProfile ?? null;
       const patch = computeOptimalServerSettingsPatch(values);
 
       if (Object.keys(patch).length > 0) {
         const postController = new AbortController();
         const postTimer = setTimeout(() => postController.abort(), 2500);
-        const postRes = await fetch(`${baseUrl}/settings`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(patch),
-          signal: postController.signal,
-        });
-        clearTimeout(postTimer);
-        if (postRes.ok) {
-          this.activeTranscodeProfile =
-            'transcodeProfile' in patch ? (patch.transcodeProfile ?? null) : currentProfile;
-          return this.activeTranscodeProfile;
+        try {
+          const postRes = await fetch(`${baseUrl}/settings`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(patch),
+            signal: postController.signal,
+          });
+          await postRes.body?.cancel().catch(() => {});
+          if (postRes.ok) {
+            this.activeTranscodeProfile =
+              'transcodeProfile' in patch ? (patch.transcodeProfile ?? null) : currentProfile;
+            return this.activeTranscodeProfile;
+          }
+        } finally {
+          clearTimeout(postTimer);
         }
       }
 
@@ -282,17 +293,20 @@ export class StreamingServerManager {
     // 4. Wait until 127.0.0.1:11470 responds so Stremio Web connects immediately on load
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
+      if (!this.child) break;
       const status = await probeStreamingServer('http://127.0.0.1:11470', 600);
       if (status.online) {
         const profile = await this.syncSafeTranscodeProfile();
+        const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
         return {
           ...status,
-          managedByApp: true,
+          managedByApp: managed,
           serverDir: install.installDir,
           transcodeProfile: profile,
-          keyframeSeekFixActive: this.keyframeSeekFixActive,
+          keyframeSeekFixActive: managed && this.keyframeSeekFixActive,
         };
       }
+      if (!this.child) break;
       await new Promise((r) => setTimeout(r, 250));
     }
 

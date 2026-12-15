@@ -197,6 +197,15 @@ export class LocalStreamProxy {
     return this.port;
   }
 
+  getCachedFinalUrl(rawUrl: string): string | null {
+    const id = this.urlToId.get(rawUrl);
+    if (!id) return null;
+    const state = this.streams.get(id);
+    if (!state?.meta) return null;
+    if (Date.now() - state.meta.resolvedAt >= METADATA_TTL_MS) return null;
+    return state.meta.finalUrl;
+  }
+
   canProxyUrl(rawUrl: string): boolean {
     return (
       Boolean(this.server && this.port > 0) &&
@@ -555,7 +564,7 @@ export class LocalStreamProxy {
 
     res.on('end', () => {
       if (!inFlight.done) {
-        if (inFlight.bytesReceived > 0) {
+        if (inFlight.bytesReceived >= expectedLen) {
           finishSuccess();
         } else {
           finishFail();
@@ -786,7 +795,7 @@ export class LocalStreamProxy {
       void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, signal)
         .then(({ res, finalUrl }) => {
           const status = res.statusCode ?? 0;
-          if (status !== 206 && status !== 200) {
+          if (status !== 206 && !(status === 200 && start === 0)) {
             res.resume();
             scheduleRetryOrFail(status);
             return;
@@ -820,7 +829,7 @@ export class LocalStreamProxy {
           });
           res.on('end', () => {
             if (!inFlight.done) {
-              if (inFlight.bytesReceived > 0) finishSuccess();
+              if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail();
             }
           });
@@ -1086,6 +1095,12 @@ export class LocalStreamProxy {
         if (val !== undefined) passHeaders[h] = val;
       }
       res.writeHead(upRes.statusCode ?? 200, passHeaders);
+      upRes.on('error', () => {
+        if (!res.destroyed) res.destroy();
+      });
+      res.on('error', () => {
+        if (!upRes.destroyed) upRes.destroy();
+      });
       upRes.pipe(res);
     } catch {
       if (!res.headersSent) {

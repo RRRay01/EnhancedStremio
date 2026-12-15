@@ -15,7 +15,12 @@ const MAX_CACHE_ENTRIES = 250;
 const FETCH_TIMEOUT_MS = 5000;
 const USER_AGENT = 'StremioEnhancedCustom/1.0 (+https://github.com/local/stremio-enhanced)';
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<unknown | null> {
+interface FetchOutcome {
+  data: unknown | null;
+  transientError: boolean;
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<FetchOutcome> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -27,10 +32,14 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = FETCH_TIMEOUT_MS): 
       },
       signal: controller.signal,
     });
-    if (!response.ok) return null;
-    return await response.json();
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      const transientError = response.status === 429 || response.status >= 500;
+      return { data: null, transientError };
+    }
+    return { data: await response.json(), transientError: false };
   } catch {
-    return null;
+    return { data: null, transientError: true };
   } finally {
     clearTimeout(timer);
   }
@@ -62,6 +71,7 @@ function extractMalIdFromArm(data: unknown, season?: number): number | null {
 export class SkipSegmentService {
   private readonly segmentCache = new Map<string, CacheEntry<SkipLookupResponse>>();
   private readonly malIdCache = new Map<string, CacheEntry<number | null>>();
+  private readonly inFlightLookups = new Map<string, Promise<SkipLookupResponse>>();
 
   private getCached<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
     const entry = cache.get(key);
@@ -94,11 +104,11 @@ export class SkipSegmentService {
       const cached = this.getCached(this.malIdCache, cacheKey);
       if (cached !== undefined) return cached;
 
-      const data = await fetchJsonWithTimeout(
+      const { data, transientError } = await fetchJsonWithTimeout(
         `https://arm.haglund.dev/api/v2/ids?source=kitsu&id=${encodeURIComponent(String(media.kitsuId))}`,
       );
       const malId = extractMalIdFromArm(data);
-      this.setCached(this.malIdCache, cacheKey, malId);
+      if (!transientError) this.setCached(this.malIdCache, cacheKey, malId);
       return malId;
     }
 
@@ -107,11 +117,11 @@ export class SkipSegmentService {
       const cached = this.getCached(this.malIdCache, cacheKey);
       if (cached !== undefined) return cached;
 
-      const data = await fetchJsonWithTimeout(
+      const { data, transientError } = await fetchJsonWithTimeout(
         `https://arm.haglund.dev/api/v2/ids?source=anilist&id=${encodeURIComponent(String(media.anilistId))}`,
       );
       const malId = extractMalIdFromArm(data);
-      this.setCached(this.malIdCache, cacheKey, malId);
+      if (!transientError) this.setCached(this.malIdCache, cacheKey, malId);
       return malId;
     }
 
@@ -120,19 +130,21 @@ export class SkipSegmentService {
       const cached = this.getCached(this.malIdCache, cacheKey);
       if (cached !== undefined) return cached;
 
-      const data = await fetchJsonWithTimeout(
+      const { data, transientError } = await fetchJsonWithTimeout(
         `https://arm.haglund.dev/api/v2/imdb?id=${encodeURIComponent(media.imdbId)}`,
       );
       const malId = extractMalIdFromArm(data, media.season);
-      this.setCached(this.malIdCache, cacheKey, malId);
+      if (!transientError) this.setCached(this.malIdCache, cacheKey, malId);
       return malId;
     }
 
     return null;
   }
 
-  private async queryIntroDb(media: MediaContext): Promise<SkipSegment[]> {
-    if (!media.imdbId) return [];
+  private async queryIntroDb(
+    media: MediaContext,
+  ): Promise<{ segments: SkipSegment[]; transientError: boolean }> {
+    if (!media.imdbId) return { segments: [], transientError: false };
 
     const params = new URLSearchParams({ imdb_id: media.imdbId });
     if (media.season !== undefined && media.episode !== undefined) {
@@ -141,25 +153,32 @@ export class SkipSegmentService {
     } else if (media.type === 'movie') {
       params.set('is_movie', 'true');
     } else {
-      return [];
+      return { segments: [], transientError: false };
     }
 
-    const data = await fetchJsonWithTimeout(`https://api.introdb.app/segments?${params.toString()}`);
-    return normalizeIntroDbResponse(data);
+    const { data, transientError } = await fetchJsonWithTimeout(
+      `https://api.introdb.app/segments?${params.toString()}`,
+    );
+    return { segments: normalizeIntroDbResponse(data), transientError };
   }
 
-  private async queryAniSkip(media: MediaContext, duration?: number): Promise<SkipSegment[]> {
-    if (media.episode === undefined) return [];
+  private async queryAniSkip(
+    media: MediaContext,
+    duration?: number,
+  ): Promise<{ segments: SkipSegment[]; transientError: boolean }> {
+    if (!Number.isInteger(media.episode) || (media.episode ?? 0) <= 0) {
+      return { segments: [], transientError: false };
+    }
     const malId = await this.resolveMalId(media);
-    if (!malId) return [];
+    if (!malId) return { segments: [], transientError: false };
 
     const epLength = duration && Number.isFinite(duration) && duration > 0 ? Math.round(duration) : 0;
     const url =
       `https://api.aniskip.com/v2/skip-times/${malId}/${media.episode}` +
       `?types=op&types=ed&types=recap&episodeLength=${epLength}`;
 
-    const data = await fetchJsonWithTimeout(url);
-    return normalizeAniSkipResponse(data);
+    const { data, transientError } = await fetchJsonWithTimeout(url);
+    return { segments: normalizeAniSkipResponse(data), transientError };
   }
 
   async lookup(request: SkipLookupRequest): Promise<SkipLookupResponse> {
@@ -172,35 +191,78 @@ export class SkipSegmentService {
       return { ...cached, cached: true };
     }
 
-    const sourcesQueried: string[] = [];
-    let introDbSegments: SkipSegment[] = [];
-    let aniSkipSegments: SkipSegment[] = [];
-
-    if (media.imdbId) {
-      sourcesQueried.push('introdb');
-      introDbSegments = await this.queryIntroDb(media);
+    // Reuse a prewarmed (duration=0) entry if it already found segments (e.g. from NextEpisodePreloader / IntroDB)
+    if (durationBucket > 0) {
+      const prewarmed = this.getCached(this.segmentCache, `${media.rawId}:0`);
+      if (prewarmed && prewarmed.segments.length > 0) {
+        return { ...prewarmed, cached: true };
+      }
     }
 
-    const shouldQueryAniSkip =
-      media.episode !== undefined &&
-      (media.malId !== undefined ||
-        media.kitsuId !== undefined ||
-        media.anilistId !== undefined ||
-        introDbSegments.length === 0);
-
-    if (shouldQueryAniSkip) {
-      sourcesQueried.push('aniskip');
-      aniSkipSegments = await this.queryAniSkip(media, duration);
+    const existingInFlight = this.inFlightLookups.get(cacheKey);
+    if (existingInFlight) {
+      return existingInFlight;
     }
 
-    const merged = mergeSegments(introDbSegments, aniSkipSegments);
-    const result: SkipLookupResponse = {
-      segments: merged,
-      cached: false,
-      sourcesQueried,
-    };
+    const task = (async (): Promise<SkipLookupResponse> => {
+      const sourcesQueried: string[] = [];
+      let introDbSegments: SkipSegment[] = [];
+      let aniSkipSegments: SkipSegment[] = [];
+      let hadTransientError = false;
 
-    this.setCached(this.segmentCache, cacheKey, result);
-    return result;
+      const hasExplicitAnimeId =
+        media.episode !== undefined &&
+        (media.malId !== undefined || media.kitsuId !== undefined || media.anilistId !== undefined);
+
+      if (media.imdbId && hasExplicitAnimeId) {
+        sourcesQueried.push('introdb', 'aniskip');
+        const [introRes, aniRes] = await Promise.all([
+          this.queryIntroDb(media),
+          this.queryAniSkip(media, duration),
+        ]);
+        introDbSegments = introRes.segments;
+        aniSkipSegments = aniRes.segments;
+        hadTransientError = introRes.transientError || aniRes.transientError;
+      } else {
+        if (media.imdbId) {
+          sourcesQueried.push('introdb');
+          const introRes = await this.queryIntroDb(media);
+          introDbSegments = introRes.segments;
+          hadTransientError = hadTransientError || introRes.transientError;
+        }
+
+        const shouldQueryAniSkip =
+          media.episode !== undefined &&
+          (hasExplicitAnimeId || introDbSegments.length === 0);
+
+        if (shouldQueryAniSkip) {
+          sourcesQueried.push('aniskip');
+          const aniRes = await this.queryAniSkip(media, duration);
+          aniSkipSegments = aniRes.segments;
+          hadTransientError = hadTransientError || aniRes.transientError;
+        }
+      }
+
+      const merged = mergeSegments(introDbSegments, aniSkipSegments);
+      const result: SkipLookupResponse = {
+        segments: merged,
+        cached: false,
+        sourcesQueried,
+      };
+
+      if (merged.length > 0 || !hadTransientError) {
+        this.setCached(this.segmentCache, cacheKey, result);
+      }
+      return result;
+    })();
+
+    this.inFlightLookups.set(cacheKey, task);
+    try {
+      return await task;
+    } finally {
+      if (this.inFlightLookups.get(cacheKey) === task) {
+        this.inFlightLookups.delete(cacheKey);
+      }
+    }
   }
 }

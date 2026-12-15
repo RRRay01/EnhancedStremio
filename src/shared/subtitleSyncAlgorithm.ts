@@ -97,14 +97,17 @@ export function parseFfmpegSilenceDetect(
   let pendingStart: number | null = null;
 
   for (const line of stderr.split(/\r?\n/)) {
-    const startMatch = /silence_start:\s*([0-9.]+)/.exec(line);
+    const startMatch = /silence_start:\s*(-?[0-9.]+)/.exec(line);
     if (startMatch) {
-      pendingStart = Number(startMatch[1]);
+      const val = Number(startMatch[1]);
+      if (Number.isFinite(val)) {
+        pendingStart = Math.max(0, val);
+      }
       continue;
     }
-    const endMatch = /silence_end:\s*([0-9.]+)/.exec(line);
+    const endMatch = /silence_end:\s*(-?[0-9.]+)/.exec(line);
     if (endMatch) {
-      const end = Number(endMatch[1]);
+      const end = Math.max(0, Number(endMatch[1]));
       const start = pendingStart ?? Math.max(0, end - 0.5);
       if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
         silences.push({ start, end });
@@ -166,9 +169,15 @@ export function findBestSyncOffset(
     return { offsetSec: 0, confidence: 0, matchedCues: 0 };
   }
 
+  const maxLagBins = Math.round(maxOffsetSec / stepSec);
   const numBins = Math.min(60_000, Math.ceil((winEnd - winStart) / stepSec) + 1);
-  const refGrid = new Uint8Array(numBins);
-  const tgtGrid = new Uint8Array(numBins);
+  const tgtTotalBins = numBins + 2 * maxLagBins;
+  const refWords = Math.ceil(numBins / 32);
+  const tgtWords = Math.ceil(tgtTotalBins / 32);
+
+  const refBits = new Uint32Array(refWords);
+  const tgtBits = new Uint32Array(tgtWords);
+  const tgtPrefix = new Int32Array(tgtTotalBins + 1);
 
   let refOnes = 0;
   for (const iv of referenceIntervals) {
@@ -176,8 +185,10 @@ export function findBestSyncOffset(
     const b0 = Math.max(0, Math.floor((iv.startSec - winStart) / stepSec));
     const b1 = Math.min(numBins - 1, Math.ceil((iv.endSec - winStart) / stepSec));
     for (let b = b0; b <= b1; b++) {
-      if (refGrid[b] === 0) {
-        refGrid[b] = 1;
+      const w = b >>> 5;
+      const mask = 1 << (b & 31);
+      if ((refBits[w] & mask) === 0) {
+        refBits[w] |= mask;
         refOnes++;
       }
     }
@@ -188,11 +199,14 @@ export function findBestSyncOffset(
   for (const iv of targetIntervals) {
     if (iv.endSec < winStart - maxOffsetSec || iv.startSec > winEnd + maxOffsetSec) continue;
     relevantTargetCues++;
-    const b0 = Math.max(0, Math.floor((iv.startSec - winStart) / stepSec));
-    const b1 = Math.min(numBins - 1, Math.ceil((iv.endSec - winStart) / stepSec));
+    const b0 = Math.max(0, Math.floor((iv.startSec - winStart) / stepSec) + maxLagBins);
+    const b1 = Math.min(tgtTotalBins - 1, Math.ceil((iv.endSec - winStart) / stepSec) + maxLagBins);
     for (let b = b0; b <= b1; b++) {
-      if (tgtGrid[b] === 0) {
-        tgtGrid[b] = 1;
+      const w = b >>> 5;
+      const mask = 1 << (b & 31);
+      if ((tgtBits[w] & mask) === 0) {
+        tgtBits[w] |= mask;
+        tgtPrefix[b + 1] = 1;
         tgtOnes++;
       }
     }
@@ -202,25 +216,50 @@ export function findBestSyncOffset(
     return { offsetSec: 0, confidence: 0, matchedCues: 0 };
   }
 
-  const maxLagBins = Math.round(maxOffsetSec / stepSec);
+  for (let i = 1; i <= tgtTotalBins; i++) {
+    tgtPrefix[i] += tgtPrefix[i - 1];
+  }
+
   const scores: number[] = new Array(maxLagBins * 2 + 1).fill(0);
 
-  // Positive lag `k` shifts target RIGHT by `k` bins: compare ref[b] with tgt[b - k]
+  // Positive lag `k` shifts target RIGHT by `k` bins: compare ref[b] with tgt[b - k + maxLagBins]
   let bestLag = 0;
   let bestScore = -1;
   let sumScores = 0;
   let sumSq = 0;
 
   for (let lag = -maxLagBins; lag <= maxLagBins; lag++) {
-    const startB = Math.max(0, lag);
-    const endB = Math.min(numBins, numBins + lag);
+    const tgtStart = maxLagBins - lag; // Always in [0, 2 * maxLagBins]
+    const wordShift = tgtStart >>> 5;
+    const bitShift = tgtStart & 31;
     let overlap = 0;
-    for (let b = startB; b < endB; b++) {
-      if (refGrid[b] === 1 && tgtGrid[b - lag] === 1) {
-        overlap++;
+
+    if (bitShift === 0) {
+      for (let w = 0; w < refWords; w++) {
+        let v = refBits[w] & tgtBits[w + wordShift];
+        if (v !== 0) {
+          v = v - ((v >>> 1) & 0x55555555);
+          v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+          overlap += (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+        }
+      }
+    } else {
+      const invShift = 32 - bitShift;
+      for (let w = 0; w < refWords; w++) {
+        const tw = w + wordShift;
+        const aligned = (tgtBits[tw] >>> bitShift) | ((tgtBits[tw + 1] ?? 0) << invShift);
+        let v = refBits[w] & aligned;
+        if (v !== 0) {
+          v = v - ((v >>> 1) & 0x55555555);
+          v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+          overlap += (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+        }
       }
     }
-    const dice = (2 * overlap) / (refOnes + tgtOnes);
+
+    const tgtWinOnes = tgtPrefix[tgtStart + numBins] - tgtPrefix[tgtStart];
+    const denom = refOnes + tgtWinOnes;
+    const dice = denom > 0 ? (2 * overlap) / denom : 0;
     scores[lag + maxLagBins] = dice;
     sumScores += dice;
     sumSq += dice * dice;

@@ -86,7 +86,11 @@ export class StreamUrlResolver {
     const timeoutMs = options?.timeoutMs ?? 6000;
     const bgSignal = this.backgroundAbort.signal;
 
-    const task = (async (): Promise<ResolvedStreamEntry | null> => {
+    let task!: Promise<ResolvedStreamEntry | null>;
+    task = (async (): Promise<ResolvedStreamEntry | null> => {
+      if (bgSignal.aborted || options?.signal?.aborted) {
+        return null;
+      }
       const controller = new AbortController();
       const onExternalAbort = () => controller.abort();
       bgSignal.addEventListener('abort', onExternalAbort, { once: true });
@@ -146,7 +150,9 @@ export class StreamUrlResolver {
         clearTimeout(timer);
         bgSignal.removeEventListener('abort', onExternalAbort);
         options?.signal?.removeEventListener('abort', onExternalAbort);
-        this.inFlight.delete(rawUrl);
+        if (this.inFlight.get(rawUrl) === task) {
+          this.inFlight.delete(rawUrl);
+        }
       }
     })();
 

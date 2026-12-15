@@ -115,6 +115,28 @@ interface KoffiMpvBindings {
   endFileStruct: unknown;
 }
 
+let cachedKoffiStructs: { eventStruct: unknown; endFileStruct: unknown } | null = null;
+
+function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
+  eventStruct: unknown;
+  endFileStruct: unknown;
+} {
+  if (cachedKoffiStructs) return cachedKoffiStructs;
+  cachedKoffiStructs = {
+    eventStruct: koffi.struct('mpv_event_se', {
+      event_id: 'int',
+      error: 'int',
+      reply_userdata: 'uint64',
+      data: 'void*',
+    }),
+    endFileStruct: koffi.struct('mpv_event_end_file_se', {
+      reason: 'int',
+      error: 'int',
+    }),
+  };
+  return cachedKoffiStructs;
+}
+
 export class MpvController {
   private bindings: KoffiMpvBindings | null = null;
   private ctx: unknown = null;
@@ -155,6 +177,15 @@ export class MpvController {
   private assFontSizePercent = 100;
   private assStylingActive = false;
   private lastPlaybackJson = '';
+  private cachedChaptersRaw: string | null = null;
+  private cachedChapters: MpvChapter[] = [];
+  private cachedVideoParamsRaw: string | null = null;
+  private cachedWidth: number | undefined;
+  private cachedHeight: number | undefined;
+  private cachedVideoCodec: string | undefined;
+  private cachedAudioCodec: string | undefined;
+  private cachedHwdec: string | undefined;
+  private cachedMediaMetaTracksRaw: string | null = null;
   private lastPlaybackState: MpvPlaybackState = {
     active: false,
     playing: false,
@@ -226,18 +257,7 @@ export class MpvController {
 
       const mpv_free = lib.func('void mpv_free(void*)');
       const MpvDisposableStr = koffi.disposable('str', mpv_free);
-
-      const eventStruct = koffi.struct('mpv_event_se', {
-        event_id: 'int',
-        error: 'int',
-        reply_userdata: 'uint64',
-        data: 'void*',
-      });
-
-      const endFileStruct = koffi.struct('mpv_event_end_file_se', {
-        reason: 'int',
-        error: 'int',
-      });
+      const { eventStruct, endFileStruct } = getOrCreateKoffiStructs(koffi);
 
       const bindings: KoffiMpvBindings = {
         koffi,
@@ -633,6 +653,7 @@ export class MpvController {
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
           this.lastEmittedRaw.clear();
+          this.resetCachedFileMeta();
 
           // Route remote HTTP(S) Debrid/TorBox streams through LocalStreamProxy (single-shot 302 resolve,
           // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and 4-conn striped read-ahead)
@@ -684,6 +705,7 @@ export class MpvController {
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();
+          this.resetCachedFileMeta();
           this.publishPlaybackState({
             active: false,
             playing: false,
@@ -835,11 +857,26 @@ export class MpvController {
     }
   }
 
+  private resetCachedFileMeta(): void {
+    this.cachedChaptersRaw = null;
+    this.cachedChapters = [];
+    this.cachedVideoParamsRaw = null;
+    this.cachedWidth = undefined;
+    this.cachedHeight = undefined;
+    this.cachedVideoCodec = undefined;
+    this.cachedAudioCodec = undefined;
+    this.cachedHwdec = undefined;
+    this.cachedMediaMetaTracksRaw = null;
+  }
+
   private pollObservedProperties(forceEmitPlayback: boolean): void {
     if (!this.ctx) return;
 
+    // Avoid polling 15+ Koffi FFI string properties 8x/sec while idling on Home/Details
+    if (!this.hasActiveFile && !forceEmitPlayback) return;
+
     for (const prop of this.observedProps) {
-      if (prop === 'mpv-version') continue;
+      if (prop === 'mpv-version' || prop === 'ffmpeg-version') continue;
       const raw = this.getPropString(prop);
       const prev = this.lastEmittedRaw.get(prop);
       if (raw !== prev) {
@@ -860,39 +897,58 @@ export class MpvController {
       const pauseRaw = this.lastEmittedRaw.get('pause') ?? this.getPropString('pause');
       const cacheRaw =
         this.lastEmittedRaw.get('paused-for-cache') ?? this.getPropString('paused-for-cache');
-      const chaptersRaw =
-        this.lastEmittedRaw.get('chapter-list') ?? this.getPropString('chapter-list');
-      const vpRaw = this.lastEmittedRaw.get('video-params') ?? this.getPropString('video-params');
-      const pathRaw = this.lastEmittedRaw.get('path') ?? this.getPropString('path');
+      const chaptersRaw = this.lastEmittedRaw.get('chapter-list') ?? null;
+      const vpRaw = this.lastEmittedRaw.get('video-params') ?? null;
+      const tracksRaw = this.lastEmittedRaw.get('track-list') ?? null;
+      const pathRaw = this.lastEmittedRaw.get('path') ?? null;
 
       const currentTime = timeRaw ? Number(timeRaw) : 0;
       const duration = durRaw ? Number(durRaw) : 0;
       const paused = pauseRaw === 'yes' || pauseRaw === 'true';
       const buffering = cacheRaw === 'yes' || cacheRaw === 'true';
 
-      let chapters: MpvChapter[] = [];
-      if (chaptersRaw) {
-        try {
-          const parsed = JSON.parse(chaptersRaw) as Array<{ title?: string; time?: number }>;
-          if (Array.isArray(parsed)) {
-            chapters = parsed
-              .filter((c) => typeof c.time === 'number' && Number.isFinite(c.time))
-              .map((c) => ({ title: typeof c.title === 'string' ? c.title : '', time: c.time! }));
+      if (chaptersRaw !== this.cachedChaptersRaw) {
+        this.cachedChaptersRaw = chaptersRaw;
+        this.cachedChapters = [];
+        if (chaptersRaw) {
+          try {
+            const parsed = JSON.parse(chaptersRaw) as Array<{ title?: string; time?: number }>;
+            if (Array.isArray(parsed)) {
+              this.cachedChapters = parsed
+                .filter((c) => typeof c.time === 'number' && Number.isFinite(c.time))
+                .map((c) => ({ title: typeof c.title === 'string' ? c.title : '', time: c.time! }));
+            }
+          } catch {
+            // Ignore malformed chapter list
           }
-        } catch {
-          // Ignore malformed chapter list
         }
       }
 
-      let width: number | undefined;
-      let height: number | undefined;
-      if (vpRaw) {
-        try {
-          const vp = JSON.parse(vpRaw) as { w?: number; h?: number };
-          if (typeof vp.w === 'number') width = vp.w;
-          if (typeof vp.h === 'number') height = vp.h;
-        } catch {
-          // Ignore
+      if (vpRaw !== this.cachedVideoParamsRaw) {
+        this.cachedVideoParamsRaw = vpRaw;
+        this.cachedWidth = undefined;
+        this.cachedHeight = undefined;
+        if (vpRaw) {
+          try {
+            const vp = JSON.parse(vpRaw) as { w?: number; h?: number };
+            if (typeof vp.w === 'number') this.cachedWidth = vp.w;
+            if (typeof vp.h === 'number') this.cachedHeight = vp.h;
+          } catch {
+            // Ignore
+          }
+        }
+        this.cachedVideoCodec = this.getPropString('video-codec') ?? undefined;
+        this.cachedHwdec = this.getPropString('hwdec-current') ?? undefined;
+      }
+
+      if (tracksRaw !== this.cachedMediaMetaTracksRaw) {
+        this.cachedMediaMetaTracksRaw = tracksRaw;
+        this.cachedAudioCodec = this.getPropString('audio-codec-name') ?? undefined;
+        if (!this.cachedVideoCodec) {
+          this.cachedVideoCodec = this.getPropString('video-codec') ?? undefined;
+        }
+        if (!this.cachedHwdec) {
+          this.cachedHwdec = this.getPropString('hwdec-current') ?? undefined;
         }
       }
 
@@ -903,12 +959,12 @@ export class MpvController {
         buffering,
         currentTime: Number.isFinite(currentTime) ? currentTime : 0,
         duration: Number.isFinite(duration) ? duration : 0,
-        videoCodec: this.getPropString('video-codec') ?? undefined,
-        audioCodec: this.getPropString('audio-codec-name') ?? undefined,
-        hwdec: this.getPropString('hwdec-current') ?? undefined,
-        width,
-        height,
-        chapters,
+        videoCodec: this.cachedVideoCodec,
+        audioCodec: this.cachedAudioCodec,
+        hwdec: this.cachedHwdec,
+        width: this.cachedWidth,
+        height: this.cachedHeight,
+        chapters: this.cachedChapters,
         path: pathRaw ?? undefined,
       };
       this.publishPlaybackState(nextState, forceEmitPlayback);

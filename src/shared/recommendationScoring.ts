@@ -55,9 +55,13 @@ export function scoreSimilarCandidate(
   const candGenres = normalizeSet(candidate.genres);
 
   const sharedGenres: string[] = [];
+  const seenShared = new Set<string>();
   for (const g of candidate.genres ?? []) {
-    if (seedGenres.has(g.trim().toLowerCase())) {
-      sharedGenres.push(g.trim());
+    const clean = g.trim();
+    const key = clean.toLowerCase();
+    if (key && seedGenres.has(key) && !seenShared.has(key)) {
+      seenShared.add(key);
+      sharedGenres.push(clean);
     }
   }
 
@@ -169,6 +173,7 @@ export function buildTasteProfile(
   excludeIds: ReadonlySet<string>,
 ): TasteProfile {
   const genreWeights = new Map<string, number>();
+  const genreLabels = new Map<string, string>();
   let seriesScore = 0;
   let movieScore = 0;
 
@@ -177,16 +182,18 @@ export function buildTasteProfile(
     else movieScore += weight;
 
     for (const rawGenre of meta.genres ?? []) {
-      const g = rawGenre.trim();
-      if (!g) continue;
-      genreWeights.set(g, (genreWeights.get(g) ?? 0) + weight);
+      const clean = rawGenre.trim();
+      const key = clean.toLowerCase();
+      if (!key) continue;
+      if (!genreLabels.has(key)) genreLabels.set(key, clean);
+      genreWeights.set(key, (genreWeights.get(key) ?? 0) + weight);
     }
   }
 
   const topGenres = Array.from(genreWeights.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
-    .map(([g]) => g);
+    .map(([key]) => genreLabels.get(key) ?? key);
 
   return {
     genreWeights,
@@ -212,11 +219,16 @@ export function rankForTasteProfile(
     seen.add(normId);
 
     const matchedGenres: string[] = [];
+    const seenGenres = new Set<string>();
     let genreAffinity = 0;
     for (const g of cand.genres ?? []) {
-      const w = profile.genreWeights.get(g.trim()) ?? 0;
+      const clean = g.trim();
+      const key = clean.toLowerCase();
+      if (!key || seenGenres.has(key)) continue;
+      seenGenres.add(key);
+      const w = profile.genreWeights.get(key) ?? 0;
       if (w > 0) {
-        matchedGenres.push(g.trim());
+        matchedGenres.push(clean);
         genreAffinity += w / maxGenreWeight;
       }
     }

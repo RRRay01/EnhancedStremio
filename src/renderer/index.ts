@@ -26,28 +26,39 @@ async function bootstrap(): Promise<void> {
 
   window.__seRuntimeBootstrapped = true;
 
-  const [
-    initialSettings,
-    initialLibrary,
-    assFallbackFont,
-    initialUpdateStatus,
-    initialWatchParty,
-  ] = await Promise.all([
-    bridge.getSettings(),
-    bridge.getLibrarySnapshot(),
-    bridge.getAssFallbackFont().catch(() => null),
-    bridge.getUpdateStatus().catch(() => ({ phase: 'idle' as const, currentVersion: '1.0.0' })),
-    bridge.getWatchPartyState().catch(() => ({
-      status: 'idle' as const,
-      isHost: false,
-      hostOnlyControl: true,
-      clientId: '',
-      nickname: 'Viewer',
-      members: [],
-      remotePlayback: null,
-      chat: [],
-    })),
-  ]);
+  let initialSettings;
+  let initialLibrary;
+  let assFallbackFont;
+  let initialUpdateStatus;
+  let initialWatchParty;
+  try {
+    [
+      initialSettings,
+      initialLibrary,
+      assFallbackFont,
+      initialUpdateStatus,
+      initialWatchParty,
+    ] = await Promise.all([
+      bridge.getSettings(),
+      bridge.getLibrarySnapshot(),
+      bridge.getAssFallbackFont().catch(() => null),
+      bridge.getUpdateStatus().catch(() => ({ phase: 'idle' as const, currentVersion: '1.0.0' })),
+      bridge.getWatchPartyState().catch(() => ({
+        status: 'idle' as const,
+        isHost: false,
+        hostOnlyControl: true,
+        clientId: '',
+        nickname: 'Viewer',
+        members: [],
+        remotePlayback: null,
+        chat: [],
+      })),
+    ]);
+  } catch (err) {
+    window.__seRuntimeBootstrapped = false;
+    console.error('[StremioEnhanced] Startup IPC bootstrap failed:', err);
+    return;
+  }
 
   let currentSettings = initialSettings;
   const subtitleFixer = new SubtitleFixer(initialSettings, assFallbackFont, bridge);
@@ -88,14 +99,22 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  const onPlaybackTick = () => {
-    const snap = tracker.getSnapshot();
+  const onPlaybackTick = (snap: import('../shared/types').PlaybackSnapshot) => {
     nextEpisodeCard.onPlaybackUpdate(snap);
     watchPartyUI.onPlaybackUpdate(snap);
   };
   tracker.on('timeupdate', onPlaybackTick);
   tracker.on('state', onPlaybackTick);
   tracker.on('segment', onPlaybackTick);
+
+  let lastMediaRawId = '';
+  tracker.on('media', (snap) => {
+    const nextId = snap.media?.rawId ?? '';
+    if (nextId !== lastMediaRawId) {
+      lastMediaRawId = nextId;
+      subtitleFixer.resetForNewMedia();
+    }
+  });
 
   const mountUI = () => {
     tracker.start();

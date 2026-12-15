@@ -87,7 +87,8 @@ const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
   { provider: 'Cached', regex: /⚡/ },
 ];
 
-const UNCACHED_DEBRID_REGEX = /\[?\b(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|⏳|-)\]?|⏳/i;
+const UNCACHED_DEBRID_REGEX =
+  /\[(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|⏳|-)\]|\b(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|⏳)|⏳/i;
 
 export function getLanguageSpec(code: string): LanguageSpec {
   const norm = code.trim().toLowerCase();
@@ -108,9 +109,6 @@ export function matchesPreferredLanguage(
 
   for (const alias of spec.isoAliases) {
     if (lang === alias || lang.startsWith(`${alias}-`) || lang.startsWith(`${alias}_`)) {
-      return true;
-    }
-    if (title.includes(alias)) {
       return true;
     }
   }
@@ -175,13 +173,13 @@ export function detectCachedDebrid(
   stream: StremioStreamRaw,
   combinedText: string,
 ): { isCached: boolean; provider?: string } {
-  if (UNCACHED_DEBRID_REGEX.test(combinedText)) {
-    return { isCached: false };
-  }
   for (const pat of CACHED_DEBRID_PATTERNS) {
     if (pat.regex.test(combinedText)) {
       return { isCached: true, provider: pat.provider };
     }
+  }
+  if (UNCACHED_DEBRID_REGEX.test(combinedText)) {
+    return { isCached: false };
   }
   // Direct HTTPS URL without a torrent infoHash is an instant HTTP/Debrid stream
   if (
@@ -365,7 +363,18 @@ export function buildStremioPlayerHashUrl(params: {
   if (Array.isArray(params.stream.sources)) cleanStream.sources = params.stream.sources;
   if (params.stream.behaviorHints) cleanStream.behaviorHints = params.stream.behaviorHints;
 
-  const streamBase64 = Buffer.from(JSON.stringify(cleanStream), 'utf8').toString('base64');
+  const jsonStr = JSON.stringify(cleanStream);
+  let streamBase64: string;
+  if (typeof Buffer !== 'undefined') {
+    streamBase64 = Buffer.from(jsonStr, 'utf8').toString('base64');
+  } else {
+    const bytes = new TextEncoder().encode(jsonStr);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) {
+      bin += String.fromCharCode(bytes[i]);
+    }
+    streamBase64 = btoa(bin);
+  }
   const metaTransport = encodeURIComponent('https://v3-cinemeta.strem.io/manifest.json');
   const addonTransport = encodeURIComponent(
     params.addonTransportUrl ??

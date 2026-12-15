@@ -6,10 +6,18 @@ function segmentKey(mediaId: string | undefined, seg: SkipSegment): string {
   return `${mediaId ?? 'unknown'}:${seg.type}:${seg.startSec.toFixed(1)}-${seg.endSec.toFixed(1)}`;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName.toLowerCase();
-  return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+function isEditableTarget(event: KeyboardEvent): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const candidates: Array<EventTarget | null> =
+    path.length > 0 ? [path[0], event.target] : [event.target];
+  for (const target of candidates) {
+    if (!(target instanceof HTMLElement)) continue;
+    const tag = target.tagName.toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export class SkipOverlay {
@@ -292,7 +300,7 @@ export class SkipOverlay {
 
   private handleKeyDown = (event: KeyboardEvent): void => {
     if (!this.currentSegment || !this.settings.skip.enabled) return;
-    if (this.isPanelOpenFn() || isEditableTarget(event.target)) return;
+    if (this.isPanelOpenFn() || isEditableTarget(event)) return;
     if (event.ctrlKey || event.altKey || event.metaKey) return;
 
     const configured = this.settings.skip.hotkey.toLowerCase();
@@ -335,7 +343,8 @@ export class SkipOverlay {
 
     if (shouldAutoSkip) {
       if (segChanged || this.autoSkipTimer === null) {
-        this.startAutoSkipCountdown(key, seg);
+        this.startAutoSkipCountdown(key);
+        if (!this.currentSegment) return;
       }
     } else {
       this.clearAutoSkip();
@@ -343,10 +352,12 @@ export class SkipOverlay {
       this.progressBarEl.style.width = '0%';
     }
 
-    this.skipCard.classList.add('visible');
+    if (this.currentSegment) {
+      this.skipCard.classList.add('visible');
+    }
   }
 
-  private startAutoSkipCountdown(key: string, seg: SkipSegment): void {
+  private startAutoSkipCountdown(key: string): void {
     this.clearAutoSkip();
     const delaySec = Math.max(0, this.settings.skip.autoSkipDelaySec);
 
@@ -366,7 +377,9 @@ export class SkipOverlay {
       this.progressBarEl.style.width = `${pct.toFixed(1)}%`;
       this.skipMetaEl.textContent = `Auto in ${remaining}s`;
 
-      if (elapsed < this.autoSkipDelayMs && this.currentSegment === seg) {
+      const stillSameSeg =
+        this.currentSegment !== null && segmentKey(this.currentMediaId, this.currentSegment) === key;
+      if (elapsed < this.autoSkipDelayMs && stillSameSeg) {
         this.autoSkipRaf = requestAnimationFrame(updateProgress);
       }
     };

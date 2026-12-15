@@ -110,37 +110,67 @@ export class StremioDataService {
   private localImport: LocalStremioImportResult = { found: false, storageEntries: {} };
   private streamAddonEndpoints: StreamAddonEndpoint[] = [];
   private hydratedFromLocal = false;
+  private syncSeq = 0;
 
   constructor(userDataDir: string, skipService?: SkipSegmentService) {
     this.cacheFilePath = join(userDataDir, 'stremio-library-cache.json');
     this.skipService = skipService;
     this.snapshot = this.loadCachedSnapshot();
+    this.hydratedFromLocal = Boolean(this.snapshot.hydratedFromLocal);
   }
 
-  private mergeFresherLocalStates(
-    cloudItems: StremioLibraryItem[],
-    localSource: unknown,
-  ): void {
-    if (!localSource) return;
-    const localClassified = classifyLibraryItems(localSource);
-    const localById = new Map<string, StremioLibraryItem>();
-    for (const item of [
-      ...localClassified.watching,
-      ...localClassified.watchlist,
-      ...localClassified.watched,
-    ]) {
-      localById.set(item.id, item);
+  private mergeFresherLocalRawItems(cloudRawItems: unknown[], localSource: unknown): unknown[] {
+    if (!localSource) return cloudRawItems;
+    const localEntries: Array<Record<string, unknown>> = Array.isArray(localSource)
+      ? (localSource as Array<Record<string, unknown>>)
+      : localSource &&
+          typeof localSource === 'object' &&
+          'items' in localSource &&
+          (localSource as { items?: unknown }).items &&
+          typeof (localSource as { items?: unknown }).items === 'object'
+        ? Object.values((localSource as { items: Record<string, Record<string, unknown>> }).items)
+        : [];
+    if (localEntries.length === 0) return cloudRawItems;
+
+    const localById = new Map<string, Record<string, unknown>>();
+    for (const entry of localEntries) {
+      const id = typeof entry?._id === 'string' ? entry._id : typeof entry?.id === 'string' ? entry.id : '';
+      if (id) localById.set(id, entry);
     }
 
-    for (const item of cloudItems) {
-      const local = localById.get(item.id);
-      if (!local) continue;
-      const cloudTs = Date.parse(item.state.lastWatched ?? item.modifiedAt ?? '') || 0;
-      const localTs = Date.parse(local.state.lastWatched ?? local.modifiedAt ?? '') || 0;
-      if (localTs > cloudTs || (localTs === cloudTs && local.state.timeOffsetMs > item.state.timeOffsetMs)) {
-        item.state = { ...local.state };
+    const readTs = (entry: Record<string, unknown>): number => {
+      const st = entry.state as Record<string, unknown> | undefined;
+      return (
+        Date.parse(String(st?.lastWatched ?? entry._mtime ?? entry.mtime ?? '')) || 0
+      );
+    };
+    const readOffset = (entry: Record<string, unknown>): number => {
+      const st = entry.state as Record<string, unknown> | undefined;
+      return typeof st?.timeOffset === 'number' ? st.timeOffset : 0;
+    };
+
+    const merged = cloudRawItems.map((raw) => {
+      if (!raw || typeof raw !== 'object') return raw;
+      const obj = raw as Record<string, unknown>;
+      const id = typeof obj._id === 'string' ? obj._id : typeof obj.id === 'string' ? obj.id : '';
+      const local = id ? localById.get(id) : undefined;
+      if (!local) return raw;
+      const cloudTs = readTs(obj);
+      const localTs = readTs(local);
+      if (localTs > cloudTs || (localTs === cloudTs && readOffset(local) > readOffset(obj))) {
+        return {
+          ...obj,
+          _mtime: local._mtime ?? obj._mtime,
+          state:
+            local.state && typeof local.state === 'object'
+              ? { ...(obj.state as Record<string, unknown> | undefined), ...(local.state as Record<string, unknown>) }
+              : obj.state,
+        };
       }
-    }
+      return raw;
+    });
+
+    return merged;
   }
 
   private async enrichWatchingSkipSegments(items: StremioLibraryItem[]): Promise<void> {
@@ -238,7 +268,15 @@ export class StremioDataService {
     activeSessionAddons?: unknown;
     activeSessionLibraryRecent?: unknown;
   }): Promise<StremioLibrarySnapshot> {
-    this.localImport = importLocalStremioData();
+    const seq = ++this.syncSeq;
+
+    // Avoid redundant synchronous LevelDB disk scans when active web session data is already supplied
+    const hasActiveSessionData = Boolean(
+      options?.activeSessionAuthKey?.trim() && options?.activeSessionLibraryRecent,
+    );
+    if (!hasActiveSessionData || !this.localImport.found) {
+      this.localImport = importLocalStremioData();
+    }
 
     const authKey = options?.activeSessionAuthKey?.trim() || this.localImport.authKey;
     const baseUser: StremioUserSummary | null =
@@ -277,14 +315,15 @@ export class StremioDataService {
       ]);
 
       if (Array.isArray(cloudItems)) {
-        const classified = classifyLibraryItems(cloudItems);
         const fresherLocal =
           options?.activeSessionLibraryRecent ?? this.localImport.libraryRecent;
-        this.mergeFresherLocalStates(
-          [...classified.watching, ...classified.watchlist, ...classified.watched],
-          fresherLocal,
-        );
+        const mergedRaw = this.mergeFresherLocalRawItems(cloudItems, fresherLocal);
+        const classified = classifyLibraryItems(mergedRaw);
         await this.enrichWatchingSkipSegments(classified.watching);
+
+        if (seq !== this.syncSeq) {
+          return this.getSnapshot();
+        }
 
         const cloudAddonsRaw =
           cloudAddonsResp && typeof cloudAddonsResp === 'object' && 'addons' in cloudAddonsResp
@@ -297,7 +336,10 @@ export class StremioDataService {
         }
         const user = normalizeUserSummary(cloudUserResp) ?? baseUser;
 
-        this.snapshot = {
+        if (seq !== this.syncSeq) {
+      return this.getSnapshot();
+    }
+    this.snapshot = {
           syncedAt: Date.now(),
           source: 'cloud',
           localStremioFound: this.localImport.found,
@@ -322,7 +364,13 @@ export class StremioDataService {
     if (fallbackLibrarySource) {
       const classified = classifyLibraryItems(fallbackLibrarySource);
       await this.enrichWatchingSkipSegments(classified.watching);
-      this.snapshot = {
+      if (seq !== this.syncSeq) {
+        return this.getSnapshot();
+      }
+      if (seq !== this.syncSeq) {
+      return this.getSnapshot();
+    }
+    this.snapshot = {
         syncedAt: Date.now(),
         source: options?.activeSessionLibraryRecent ? 'web-session' : 'local-stremio',
         localStremioFound: this.localImport.found,
@@ -339,6 +387,9 @@ export class StremioDataService {
       return this.getSnapshot();
     }
 
+    if (seq !== this.syncSeq) {
+      return this.getSnapshot();
+    }
     this.snapshot = {
       ...EMPTY_LIBRARY_SNAPSHOT,
       syncedAt: Date.now(),

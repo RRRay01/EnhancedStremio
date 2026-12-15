@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildStremioPlayerHashUrl,
+  detectCachedDebrid,
   getStreamUniqueId,
   matchesPreferredLanguage,
   rankStreams,
@@ -13,7 +14,21 @@ describe('streamScorer', () => {
     expect(matchesPreferredLanguage({ language: 'ar-SA', title: '' }, 'ara')).toBe(true);
     expect(matchesPreferredLanguage({ language: 'und', title: 'العربية (Saudi Arabia)' }, 'ara')).toBe(true);
     expect(matchesPreferredLanguage({ language: 'eng', title: 'English' }, 'ara')).toBe(false);
+    expect(matchesPreferredLanguage({ language: 'eng', title: 'Hearing Impaired' }, 'ara')).toBe(false);
+    expect(matchesPreferredLanguage({ language: 'eng', title: 'Standard Commentary' }, 'ara')).toBe(false);
+    expect(matchesPreferredLanguage({ language: 'und', title: 'Default Track 1' }, 'deu')).toBe(false);
     expect(matchesPreferredLanguage({ language: 'en', title: 'English' }, 'eng')).toBe(true);
+  });
+
+  it('does not misclassify WEB-DL-GROUP releases as uncached debrid', () => {
+    const stream: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL-GROUP.mkv',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/example/show.mkv',
+    };
+    const res = detectCachedDebrid(stream, `${stream.name} ${stream.title}`);
+    expect(res.isCached).toBe(true);
+    expect(res.provider).toBe('RD+');
   });
 
   it('ranks verified embedded preferred-language ASS subtitles above everything else', () => {

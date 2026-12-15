@@ -15,6 +15,7 @@ export async function probeStreamingServer(
       method: 'GET',
       signal: controller.signal,
     });
+    await response.body?.cancel().catch(() => {});
     return {
       online: response.ok,
       url: baseUrl,

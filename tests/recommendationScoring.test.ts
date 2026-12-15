@@ -107,4 +107,32 @@ describe('recommendationScoring', () => {
     expect(recs.length).toBe(1);
     expect(recs[0].id).toBe('tt9335498');
   });
+
+  it('handles case-insensitive genre weights and deduplicates repeated genres', () => {
+    const profile = buildTasteProfile(
+      [
+        {
+          weight: 3,
+          meta: {
+            id: 'tt0000001',
+            type: 'series',
+            name: 'Seed',
+            genres: ['Sci-Fi', 'Action'],
+          },
+        },
+      ],
+      new Set(['tt0000001']),
+    );
+    const recs = rankForTasteProfile(profile, [
+      {
+        id: 'tt0000002',
+        type: 'series',
+        name: 'Lowercase Sci-fi Match',
+        genres: ['sci-fi', 'SCI-FI'],
+        imdbRating: '8.2',
+      },
+    ]);
+    expect(recs.length).toBe(1);
+    expect(recs[0].id).toBe('tt0000002');
+  });
 });

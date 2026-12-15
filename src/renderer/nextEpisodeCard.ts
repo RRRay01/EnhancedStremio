@@ -25,6 +25,9 @@ export class NextEpisodeCard {
   private autoPlayTimer: number | null = null;
   private autoPlayRemaining = 0;
   private unsubState: (() => void) | null = null;
+  private lastPaused = false;
+  private lastRenderedSig = '';
+  private readonly onFullscreenChange = () => this.attachToViewport();
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -143,16 +146,18 @@ export class NextEpisodeCard {
     `;
     this.cardEl = this.shadow.getElementById('card') as HTMLDivElement;
 
-    this.mount();
+    this.attachToViewport();
+    document.addEventListener('fullscreenchange', this.onFullscreenChange);
     this.unsubState = this.bridge.onNextEpisodeChanged((state) => {
       this.preloadState = state;
+      this.syncAutoPlayCountdown();
       this.renderIfVisible();
     });
   }
 
-  private mount(): void {
-    const parent = document.body || document.documentElement;
-    if (parent && !this.host.isConnected) {
+  private attachToViewport(): void {
+    const parent = document.fullscreenElement || document.documentElement;
+    if (parent && this.host.parentElement !== parent) {
       parent.appendChild(this.host);
     }
   }
@@ -161,14 +166,18 @@ export class NextEpisodeCard {
     this.settings = settings;
     if (!settings.player.preloadNextEpisode) {
       this.hideAndCancel();
+      return;
     }
+    this.syncAutoPlayCountdown();
+    this.updatePlayButtonLabel();
   }
 
   private lastShouldShow = false;
   private lastCurrentVideoId = '';
 
   onPlaybackUpdate(snap: PlaybackSnapshot): void {
-    this.mount();
+    this.attachToViewport();
+    this.lastPaused = snap.paused;
     if (!this.settings.player.preloadNextEpisode || !snap.isPlayerRoute || !snap.media) {
       this.hideAndCancel();
       return;
@@ -189,6 +198,7 @@ export class NextEpisodeCard {
     const currentVideoId = `${m.imdbId}:${m.season}:${m.episode}`;
     if (currentVideoId !== this.lastCurrentVideoId) {
       this.lastCurrentVideoId = currentVideoId;
+      this.lastRenderedSig = '';
       this.clearAutoPlayTimer();
     }
 
@@ -216,29 +226,59 @@ export class NextEpisodeCard {
       Boolean(this.preloadState.nextEpisode) &&
       this.preloadState.forVideoId === currentVideoId;
 
-    if (shouldShow !== this.lastShouldShow) {
-      this.lastShouldShow = shouldShow;
-      if (shouldShow && this.settings.player.autoPlayNextEpisode && this.preloadState.status === 'ready') {
-        this.startAutoPlayCountdown();
-      } else if (!shouldShow) {
-        this.clearAutoPlayTimer();
-      }
+    const visibilityChanged = shouldShow !== this.lastShouldShow;
+    this.lastShouldShow = shouldShow;
+    this.syncAutoPlayCountdown();
+    if (visibilityChanged) {
       this.renderIfVisible();
+    }
+  }
+
+  private syncAutoPlayCountdown(): void {
+    const canAutoPlay =
+      this.lastShouldShow &&
+      this.settings.player.autoPlayNextEpisode &&
+      this.preloadState.status === 'ready' &&
+      Boolean(this.preloadState.playerHashUrl) &&
+      !this.lastPaused;
+
+    if (canAutoPlay) {
+      if (this.autoPlayTimer === null) {
+        this.startAutoPlayCountdown();
+      }
+    } else if (this.autoPlayTimer !== null) {
+      this.clearAutoPlayTimer();
+      this.updatePlayButtonLabel();
     }
   }
 
   private startAutoPlayCountdown(): void {
     if (this.autoPlayTimer !== null) return;
     this.autoPlayRemaining = 10;
+    this.updatePlayButtonLabel();
     this.autoPlayTimer = window.setInterval(() => {
+      if (this.lastPaused || !this.lastShouldShow) {
+        this.clearAutoPlayTimer();
+        this.updatePlayButtonLabel();
+        return;
+      }
       this.autoPlayRemaining--;
       if (this.autoPlayRemaining <= 0) {
         this.clearAutoPlayTimer();
         this.playNext();
       } else {
-        this.renderIfVisible();
+        this.updatePlayButtonLabel();
       }
     }, 1000);
+  }
+
+  private updatePlayButtonLabel(): void {
+    const playBtn = this.cardEl.querySelector<HTMLButtonElement>('[data-action="play-next"]');
+    if (!playBtn) return;
+    playBtn.textContent =
+      this.autoPlayRemaining > 0
+        ? `▶ Play Next (${this.autoPlayRemaining}s)`
+        : '▶ Play Next Episode';
   }
 
   private clearAutoPlayTimer(): void {
@@ -251,6 +291,7 @@ export class NextEpisodeCard {
 
   private hideAndCancel(): void {
     this.lastShouldShow = false;
+    this.lastRenderedSig = '';
     this.clearAutoPlayTimer();
     this.cardEl.classList.remove('visible');
     if (this.triggeredVideoId) {
@@ -261,13 +302,13 @@ export class NextEpisodeCard {
 
   private playNext(): void {
     const target = this.preloadState.playerHashUrl;
+    if (!target) return;
     this.clearAutoPlayTimer();
     this.dismissedVideoId = this.lastCurrentVideoId;
     this.lastShouldShow = false;
+    this.lastRenderedSig = '';
     this.cardEl.classList.remove('visible');
-    if (target) {
-      window.location.hash = target;
-    }
+    window.location.hash = target;
   }
 
   private renderIfVisible(): void {
@@ -279,6 +320,16 @@ export class NextEpisodeCard {
     const ep = this.preloadState.nextEpisode;
     const epCode = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
     const isReady = this.preloadState.status === 'ready';
+    const hasTarget = Boolean(this.preloadState.playerHashUrl);
+    const sig = `${ep.videoId}|${this.preloadState.status}|${this.preloadState.bytesPreloaded ?? 0}|${hasTarget}`;
+
+    this.cardEl.classList.add('visible');
+    if (sig === this.lastRenderedSig) {
+      this.updatePlayButtonLabel();
+      return;
+    }
+    this.lastRenderedSig = sig;
+
     const mb =
       this.preloadState.bytesPreloaded && this.preloadState.bytesPreloaded > 0
         ? ` · ${(this.preloadState.bytesPreloaded / (1024 * 1024)).toFixed(1)} MB`
@@ -292,7 +343,6 @@ export class NextEpisodeCard {
         ? `▶ Play Next (${this.autoPlayRemaining}s)`
         : '▶ Play Next Episode';
 
-    this.cardEl.classList.add('visible');
     this.cardEl.innerHTML = `
       <div class="top">
         ${ep.thumbnail ? `<img class="thumb" src="${escapeHtml(ep.thumbnail)}" alt="" />` : ''}
@@ -303,7 +353,7 @@ export class NextEpisodeCard {
         </div>
       </div>
       <div class="actions">
-        <button class="btn primary" data-action="play-next">${escapeHtml(playLabel)}</button>
+        <button class="btn primary" data-action="play-next" ${hasTarget ? '' : 'disabled'}>${escapeHtml(playLabel)}</button>
         <button class="btn" data-action="dismiss">Dismiss</button>
       </div>
     `;
@@ -314,12 +364,14 @@ export class NextEpisodeCard {
     this.cardEl.querySelector('[data-action="dismiss"]')?.addEventListener('click', () => {
       this.dismissedVideoId = this.lastCurrentVideoId;
       this.lastShouldShow = false;
+      this.lastRenderedSig = '';
       this.clearAutoPlayTimer();
       this.cardEl.classList.remove('visible');
     });
   }
 
   dispose(): void {
+    document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     this.clearAutoPlayTimer();
     this.unsubState?.();
     this.host.remove();
