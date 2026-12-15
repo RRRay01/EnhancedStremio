@@ -767,8 +767,10 @@ export class EnhancedPanel {
       });
       this.lastSubSyncResult = res;
       if (res.ok) {
-        this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
-        void this.bridge.mpvSetSubDelay(res.offsetSec);
+        const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
+        if (!appliedViaStremio) {
+          void this.bridge.mpvSetSubDelay(res.offsetSec);
+        }
       }
       return res;
     } catch (err) {
@@ -1322,14 +1324,18 @@ export class EnhancedPanel {
         const delta = Number(btn.dataset.subNudge || 0);
         const cur = this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0;
         const next = Math.round((cur + delta) * 100) / 100;
-        this.subtitleFixer?.setExternalSubtitleDelaySec(next);
-        void this.bridge.mpvSetSubDelay(next);
+        const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(next);
+        if (!appliedViaStremio) {
+          void this.bridge.mpvSetSubDelay(next);
+        }
         this.renderTab();
       });
     }
     this.bodyEl.querySelector('[data-sub-reset]')?.addEventListener('click', () => {
-      this.subtitleFixer?.setExternalSubtitleDelaySec(0);
-      void this.bridge.mpvSetSubDelay(0);
+      const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(0);
+      if (!appliedViaStremio) {
+        void this.bridge.mpvSetSubDelay(0);
+      }
       this.lastSubSyncResult = null;
       this.renderTab();
     });

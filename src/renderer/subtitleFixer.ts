@@ -525,14 +525,23 @@ export class SubtitleFixer {
   }
 
   /**
-   * Applies an exact additive offset (seconds) to active external VTT/ASS subtitles.
-   * Restores pristine original cue timings when `offsetSec === 0`.
+   * Applies an exact additive offset (seconds) to active external subtitles.
+   * Primary path: dispatches `extraSubtitlesDelay` (ms) directly to Stremio Web's
+   * `useVideo` / `withHTMLSubtitles` controller via its React fiber so HTML SRT/VTT
+   * overlays, SubtitlesOctopus ASS, libmpv external ASS, and Stremio's Delay UI all
+   * stay in sync without double-shifting.
+   * Fallback path: shifts HTML5 VTTCues / SubtitlesOctopus worker directly.
    */
-  setExternalSubtitleDelaySec(offsetSec: number): void {
+  setExternalSubtitleDelaySec(offsetSec: number): boolean {
     const clean = Number.isFinite(offsetSec)
       ? Math.max(-60, Math.min(60, Math.round(offsetSec * 100) / 100))
       : 0;
     this.externalSubDelaySec = Object.is(clean, -0) ? 0 : clean;
+
+    const appliedViaStremio = this.applyDelayToStremioVideo(this.externalSubDelaySec);
+    if (appliedViaStremio) {
+      return true;
+    }
 
     for (const video of Array.from(document.querySelectorAll('video'))) {
       for (const track of Array.from(video.textTracks || [])) {
@@ -562,6 +571,122 @@ export class SubtitleFixer {
         // Ignore terminated worker
       }
     }
+    return false;
+  }
+
+  /**
+   * Locates Stremio Web's live `useVideo` / `StremioVideo` controller on the active
+   * Player React fiber tree and dispatches `extraSubtitlesDelay` in milliseconds.
+   */
+  private applyDelayToStremioVideo(offsetSec: number): boolean {
+    const delayMs = Math.round(offsetSec * 1000);
+    const roots = [
+      document.querySelector<HTMLElement>('[class*="player-container"]'),
+      document.querySelector<HTMLElement>('[class*="video-container"]'),
+      document.getElementById('app'),
+      document.body?.firstElementChild as HTMLElement | null,
+    ].filter((el): el is HTMLElement => Boolean(el));
+
+    const getFiber = (el: HTMLElement): Record<string, unknown> | null => {
+      const key = Object.keys(el).find(
+        (k) => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'),
+      );
+      return key ? ((el as unknown as Record<string, unknown>)[key] as Record<string, unknown>) : null;
+    };
+
+    const visited = new Set<unknown>();
+    const queue: Array<Record<string, unknown>> = [];
+
+    for (const el of roots) {
+      let cur = getFiber(el);
+      let climb = 0;
+      while (cur && climb < 40) {
+        if (!visited.has(cur)) {
+          visited.add(cur);
+          queue.push(cur);
+        }
+        cur = (cur.return as Record<string, unknown> | null) ?? null;
+        climb++;
+      }
+    }
+
+    let steps = 0;
+    while (queue.length > 0 && steps < 3000) {
+      const fiber = queue.shift()!;
+      steps++;
+
+      // 1. Check memoizedProps (e.g. SubtitlesMenu or Player child)
+      const props = fiber.memoizedProps as Record<string, unknown> | null | undefined;
+      if (props && typeof props.onExtraSubtitlesDelayChanged === 'function') {
+        try {
+          (props.onExtraSubtitlesDelayChanged as (ms: number) => void)(delayMs);
+          return true;
+        } catch {
+          // Continue searching
+        }
+      }
+
+      // 2. Check hooks linked list for useVideo() controller or StremioVideo ref
+      let hook = fiber.memoizedState as Record<string, unknown> | null | undefined;
+      let hookSteps = 0;
+      while (hook && typeof hook === 'object' && hookSteps < 80) {
+        hookSteps++;
+        const val = hook.memoizedState as Record<string, unknown> | null | undefined;
+        const candidate =
+          val && typeof val === 'object' && 'current' in val
+            ? (val.current as Record<string, unknown> | null | undefined)
+            : val;
+
+        if (candidate && typeof candidate === 'object') {
+          // Case A: useVideo() return object (`{ setSubtitlesDelay, state: { extraSubtitlesDelay, ... } }`)
+          if (
+            typeof candidate.setSubtitlesDelay === 'function' &&
+            candidate.state &&
+            typeof candidate.state === 'object' &&
+            'extraSubtitlesDelay' in (candidate.state as Record<string, unknown>)
+          ) {
+            try {
+              (candidate.setSubtitlesDelay as (ms: number) => void)(delayMs);
+              return true;
+            } catch {
+              // Continue searching
+            }
+          }
+
+          // Case B: Raw StremioVideo instance (`e.current = new StremioVideo()`)
+          if (
+            typeof candidate.dispatch === 'function' &&
+            typeof candidate.on === 'function' &&
+            typeof candidate.destroy === 'function'
+          ) {
+            try {
+              (candidate.dispatch as (action: Record<string, unknown>) => void)({
+                type: 'setProp',
+                propName: 'extraSubtitlesDelay',
+                propValue: delayMs,
+              });
+              return true;
+            } catch {
+              // Continue searching
+            }
+          }
+        }
+        hook = hook.next as Record<string, unknown> | null | undefined;
+      }
+
+      const child = fiber.child as Record<string, unknown> | null | undefined;
+      if (child && !visited.has(child)) {
+        visited.add(child);
+        queue.push(child);
+      }
+      const sibling = fiber.sibling as Record<string, unknown> | null | undefined;
+      if (sibling && !visited.has(sibling)) {
+        visited.add(sibling);
+        queue.push(sibling);
+      }
+    }
+
+    return false;
   }
 
   private formatVttTime(sec: number): string {

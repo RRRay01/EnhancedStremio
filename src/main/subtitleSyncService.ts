@@ -106,7 +106,12 @@ function fetchExternalSubtitleText(rawUrl: string, redirectsLeft = 5): Promise<s
             } else if (enc.includes('deflate')) {
               buf = inflateSync(buf);
             }
-            const text = buf.toString('utf8');
+            const text =
+              buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe
+                ? buf.subarray(2).toString('utf16le')
+                : buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff
+                  ? Buffer.from(buf.subarray(2)).swap16().toString('utf16le')
+                  : buf.toString('utf8');
             done(text.length > 40 ? text : null);
           } catch {
             done(null);
