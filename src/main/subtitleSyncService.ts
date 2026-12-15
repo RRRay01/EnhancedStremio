@@ -220,16 +220,53 @@ export class SubtitleSyncService {
       };
     }
 
-    let subtitleText =
-      typeof request.subtitleText === 'string' && request.subtitleText.trim().length > 40
-        ? request.subtitleText
-        : null;
+    const tryFetchSubUrl = async (rawUrl: string): Promise<ReturnType<typeof parseSubtitleIntervals>> => {
+      const direct = await fetchExternalSubtitleText(rawUrl);
+      if (direct) {
+        const parsed = parseSubtitleIntervals(direct);
+        if (parsed.length >= 5) return parsed;
+      }
+      // Fallback via Stremio's local streaming server converter (handles .zip, .gz, CP1256, UTF-16, SUB/IDX, etc.)
+      if (!/^http:\/\/(?:127\.0\.0\.1|localhost):11470\/subtitles\.vtt/i.test(rawUrl)) {
+        const convertedUrl = `http://127.0.0.1:11470/subtitles.vtt?from=${encodeURIComponent(rawUrl)}`;
+        const converted = await fetchExternalSubtitleText(convertedUrl);
+        if (converted) {
+          const parsed = parseSubtitleIntervals(converted);
+          if (parsed.length >= 5) return parsed;
+        }
+      }
+      return [];
+    };
 
-    if (!subtitleText && source.externalSubUrl) {
-      subtitleText = await fetchExternalSubtitleText(source.externalSubUrl);
+    let targetIntervals: ReturnType<typeof parseSubtitleIntervals> = [];
+    let hadAnySource = false;
+
+    if (typeof request.subtitleUrl === 'string' && /^https?:\/\//i.test(request.subtitleUrl)) {
+      hadAnySource = true;
+      targetIntervals = await tryFetchSubUrl(request.subtitleUrl);
     }
 
-    if (!subtitleText) {
+    if (
+      targetIntervals.length < 5 &&
+      typeof request.subtitleText === 'string' &&
+      request.subtitleText.trim().length > 40
+    ) {
+      hadAnySource = true;
+      const parsed = parseSubtitleIntervals(request.subtitleText);
+      if (parsed.length > targetIntervals.length) {
+        targetIntervals = parsed;
+      }
+    }
+
+    if (targetIntervals.length < 5 && source.externalSubUrl) {
+      hadAnySource = true;
+      const parsed = await tryFetchSubUrl(source.externalSubUrl);
+      if (parsed.length > targetIntervals.length) {
+        targetIntervals = parsed;
+      }
+    }
+
+    if (!hadAnySource) {
       return {
         ok: false,
         offsetSec: 0,
@@ -242,7 +279,6 @@ export class SubtitleSyncService {
       };
     }
 
-    const targetIntervals = parseSubtitleIntervals(subtitleText);
     if (targetIntervals.length < 5) {
       return {
         ok: false,

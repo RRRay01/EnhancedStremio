@@ -753,8 +753,10 @@ export class EnhancedPanel {
     }
 
     // In HTML5 mode, subtitleFixer captures external subtitle text;
-    // in native libmpv mode, Main Process fetches the active external subtitle URL directly from libmpv.
+    // we also pass the active external subtitle URL straight from Stremio's useVideo() state
+    // so Main Process can fetch/convert it reliably even for extensionless addon URLs.
     const subtitleText = this.subtitleFixer?.getCapturedSubtitleText() ?? '';
+    const subtitleUrl = this.subtitleFixer?.getActiveExternalSubtitleUrl() ?? undefined;
 
     this.subSyncRunning = true;
     if (this.isOpen && this.activeTab === 'now') this.renderTab();
@@ -762,6 +764,7 @@ export class EnhancedPanel {
       const snap = this.tracker.getSnapshot();
       const res = await this.bridge.autoSyncSubtitles({
         subtitleText,
+        subtitleUrl,
         currentTimeSec: snap.currentTime,
         durationSec: snap.duration > 0 ? snap.duration : undefined,
       });

@@ -70,7 +70,7 @@ export function parseSubtitleIntervals(rawText: string): TimeInterval[] {
 
   // SRT / WebVTT format
   const rangeRegex =
-    /(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{2,3})/;
+    /(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?(?:[.,]\d{1,3})?)/;
   for (const line of lines) {
     const m = rangeRegex.exec(line);
     if (!m) continue;

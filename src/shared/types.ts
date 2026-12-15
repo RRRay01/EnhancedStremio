@@ -336,6 +336,7 @@ export interface RecommendationResponse {
 
 export interface SubtitleSyncRequest {
   subtitleText: string;
+  subtitleUrl?: string;
   currentTimeSec: number;
   durationSec?: number;
   isEmbedded?: boolean;

@@ -575,11 +575,75 @@ export class SubtitleFixer {
   }
 
   /**
+   * Reads the currently selected external subtitle URL directly from Stremio Web's
+   * `useVideo()` React state (`selectedExtraSubtitlesTrackId` + `extraSubtitlesTracks`).
+   */
+  getActiveExternalSubtitleUrl(): string | null {
+    const ctrl = this.findStremioVideoController();
+    const state = ctrl.state;
+    if (!state) return null;
+    const selectedId = state.selectedExtraSubtitlesTrackId;
+    if (typeof selectedId !== 'string' || !selectedId) return null;
+    const tracks = Array.isArray(state.extraSubtitlesTracks)
+      ? (state.extraSubtitlesTracks as Array<{ id?: string; url?: string; fallbackUrl?: string }>)
+      : [];
+    const active = tracks.find((t) => t && t.id === selectedId);
+    const url = active?.url || active?.fallbackUrl;
+    return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+  }
+
+  /**
    * Locates Stremio Web's live `useVideo` / `StremioVideo` controller on the active
    * Player React fiber tree and dispatches `extraSubtitlesDelay` in milliseconds.
    */
   private applyDelayToStremioVideo(offsetSec: number): boolean {
     const delayMs = Math.round(offsetSec * 1000);
+    const ctrl = this.findStremioVideoController();
+
+    if (ctrl.onExtraSubtitlesDelayChanged) {
+      try {
+        ctrl.onExtraSubtitlesDelayChanged(delayMs);
+        return true;
+      } catch {
+        // Try next handle
+      }
+    }
+    if (ctrl.setSubtitlesDelay) {
+      try {
+        ctrl.setSubtitlesDelay(delayMs);
+        return true;
+      } catch {
+        // Try next handle
+      }
+    }
+    if (ctrl.dispatch) {
+      try {
+        ctrl.dispatch({
+          type: 'setProp',
+          propName: 'extraSubtitlesDelay',
+          propValue: delayMs,
+        });
+        return true;
+      } catch {
+        // Failed
+      }
+    }
+    return false;
+  }
+
+  private findStremioVideoController(): {
+    onExtraSubtitlesDelayChanged?: (ms: number) => void;
+    setSubtitlesDelay?: (ms: number) => void;
+    dispatch?: (action: Record<string, unknown>) => void;
+    state?: Record<string, unknown>;
+  } {
+    const result: {
+      onExtraSubtitlesDelayChanged?: (ms: number) => void;
+      setSubtitlesDelay?: (ms: number) => void;
+      dispatch?: (action: Record<string, unknown>) => void;
+      state?: Record<string, unknown>;
+    } = {};
+
     const roots = [
       document.querySelector<HTMLElement>('[class*="player-container"]'),
       document.querySelector<HTMLElement>('[class*="video-container"]'),
@@ -615,18 +679,11 @@ export class SubtitleFixer {
       const fiber = queue.shift()!;
       steps++;
 
-      // 1. Check memoizedProps (e.g. SubtitlesMenu or Player child)
       const props = fiber.memoizedProps as Record<string, unknown> | null | undefined;
-      if (props && typeof props.onExtraSubtitlesDelayChanged === 'function') {
-        try {
-          (props.onExtraSubtitlesDelayChanged as (ms: number) => void)(delayMs);
-          return true;
-        } catch {
-          // Continue searching
-        }
+      if (!result.onExtraSubtitlesDelayChanged && props && typeof props.onExtraSubtitlesDelayChanged === 'function') {
+        result.onExtraSubtitlesDelayChanged = props.onExtraSubtitlesDelayChanged as (ms: number) => void;
       }
 
-      // 2. Check hooks linked list for useVideo() controller or StremioVideo ref
       let hook = fiber.memoizedState as Record<string, unknown> | null | undefined;
       let hookSteps = 0;
       while (hook && typeof hook === 'object' && hookSteps < 80) {
@@ -638,40 +695,30 @@ export class SubtitleFixer {
             : val;
 
         if (candidate && typeof candidate === 'object') {
-          // Case A: useVideo() return object (`{ setSubtitlesDelay, state: { extraSubtitlesDelay, ... } }`)
           if (
             typeof candidate.setSubtitlesDelay === 'function' &&
             candidate.state &&
             typeof candidate.state === 'object' &&
             'extraSubtitlesDelay' in (candidate.state as Record<string, unknown>)
           ) {
-            try {
-              (candidate.setSubtitlesDelay as (ms: number) => void)(delayMs);
-              return true;
-            } catch {
-              // Continue searching
-            }
+            result.setSubtitlesDelay = candidate.setSubtitlesDelay as (ms: number) => void;
+            result.state = candidate.state as Record<string, unknown>;
           }
 
-          // Case B: Raw StremioVideo instance (`e.current = new StremioVideo()`)
           if (
+            !result.dispatch &&
             typeof candidate.dispatch === 'function' &&
             typeof candidate.on === 'function' &&
             typeof candidate.destroy === 'function'
           ) {
-            try {
-              (candidate.dispatch as (action: Record<string, unknown>) => void)({
-                type: 'setProp',
-                propName: 'extraSubtitlesDelay',
-                propValue: delayMs,
-              });
-              return true;
-            } catch {
-              // Continue searching
-            }
+            result.dispatch = candidate.dispatch as (action: Record<string, unknown>) => void;
           }
         }
         hook = hook.next as Record<string, unknown> | null | undefined;
+      }
+
+      if (result.setSubtitlesDelay && result.state) {
+        return result;
       }
 
       const child = fiber.child as Record<string, unknown> | null | undefined;
@@ -686,7 +733,7 @@ export class SubtitleFixer {
       }
     }
 
-    return false;
+    return result;
   }
 
   private formatVttTime(sec: number): string {
@@ -768,15 +815,21 @@ export class SubtitleFixer {
             : input instanceof URL
               ? input.href
               : input.url;
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
         const looksLikeSub =
           /\/subtitles\.vtt\b/i.test(url) ||
-          /\.(?:vtt|srt|ass|ssa)(?:$|[?#])/i.test(url);
+          /\.(?:vtt|srt|ass|ssa)(?:$|[?#])/i.test(url) ||
+          ct.includes('text/vtt') ||
+          ct.includes('x-subrip') ||
+          ct.includes('text/x-ssa') ||
+          (ct.includes('text/plain') && /sub|caption/i.test(url));
         if (looksLikeSub && res.ok) {
           void res
             .clone()
             .text()
             .then((text) => {
-              if (text && text.length > 40) {
+              const cueHits = text ? (text.match(/-->|^\s*Dialogue\s*:/gim)?.length ?? 0) : 0;
+              if (text && cueHits >= 5) {
                 fixer.lastCapturedExternalSubText = text;
                 fixer.externalSubDelaySec = 0;
                 fixer.onExternalSubtitleCaptured?.(text);
