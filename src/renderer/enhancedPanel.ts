@@ -1,7 +1,10 @@
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
+import { SUBTITLE_PRESET_LIST } from '../shared/subtitlePresets';
 import type {
+  AnimeUpscalePreset,
   AppSettings,
+  DownloadListResponse,
   EnhancedBridgeAPI,
   ExtensionKind,
   ExtensionListResponse,
@@ -12,6 +15,7 @@ import type {
   StreamingServerStatus,
   StremioLibraryItem,
   StremioLibrarySnapshot,
+  SubtitleStylePresetId,
   SubtitleSyncResult,
   UpdateStatus,
   WatchPartyState,
@@ -20,7 +24,7 @@ import type { PlaybackTracker } from './playbackTracker';
 import type { PluginRuntime } from './pluginRuntime';
 import type { SubtitleFixer } from './subtitleFixer';
 
-type PanelTab = 'now' | 'party' | 'library' | 'skip' | 'plugins' | 'themes';
+type PanelTab = 'now' | 'downloads' | 'party' | 'library' | 'skip' | 'plugins' | 'themes';
 type LibrarySubTab = 'watching' | 'watchlist' | 'watched' | 'addons';
 
 const SEGMENT_ORDER: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
@@ -48,6 +52,8 @@ export class EnhancedPanel {
   private mpvStatus: MpvRuntimeStatus | null = null;
   private subSyncRunning = false;
   private lastSubSyncResult: SubtitleSyncResult | null = null;
+  private downloadsState: DownloadListResponse = { directory: '', items: [] };
+  private activeOfflineFilePath: string | null = null;
   private partyJoinDraftCode = '';
   private partyCopyFeedback = '';
 
@@ -605,6 +611,7 @@ export class EnhancedPanel {
 
         <div class="tabs">
           <button class="tab-btn active" data-tab="now" type="button">Now</button>
+          <button class="tab-btn" data-tab="downloads" type="button">Offline</button>
           <button class="tab-btn" data-tab="party" type="button">Party</button>
           <button class="tab-btn" data-tab="library" type="button">Library</button>
           <button class="tab-btn" data-tab="skip" type="button">Settings</button>
@@ -716,6 +723,14 @@ export class EnhancedPanel {
 
     void this.refreshExtensions();
     void this.refreshServerStatus();
+    void this.bridge.getDownloads().then((d) => {
+      this.downloadsState = d;
+      if (this.isOpen && this.activeTab === 'downloads') this.renderTab();
+    }).catch(() => {});
+    this.bridge.onDownloadsChanged((d) => {
+      this.downloadsState = d;
+      if (this.isOpen && this.activeTab === 'downloads') this.renderTab();
+    });
   }
 
   isPanelOpen(): boolean {
@@ -947,6 +962,9 @@ export class EnhancedPanel {
     switch (this.activeTab) {
       case 'now':
         this.renderNowPlayingTab();
+        break;
+      case 'downloads':
+        this.renderDownloadsTab();
         break;
       case 'party':
         this.renderWatchPartyTab();
@@ -1804,6 +1822,151 @@ export class EnhancedPanel {
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
 
+  private formatBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${bytes} B`;
+  }
+
+  private renderDownloadsTab(): void {
+    const dl = this.downloadsState;
+    const activeCount = dl.items.filter((i) => i.status === 'downloading' || i.status === 'queued').length;
+
+    const itemsHtml =
+      dl.items.length === 0
+        ? `<div class="empty">No offline downloads yet. Click <b>↓ Offline</b> on any Recommended Stream to download it for offline playback.</div>`
+        : dl.items
+            .map((item) => {
+              const pct =
+                item.totalBytes > 0
+                  ? Math.min(100, Math.round((item.bytesDownloaded / item.totalBytes) * 100))
+                  : item.status === 'completed'
+                    ? 100
+                    : 0;
+              const speedStr =
+                item.status === 'downloading' && item.speedBytesPerSec > 0
+                  ? ` · ${this.formatBytes(item.speedBytesPerSec)}/s`
+                  : '';
+              const etaStr =
+                item.status === 'downloading' && item.etaSeconds
+                  ? ` · ${Math.floor(item.etaSeconds / 60)}m ${item.etaSeconds % 60}s left`
+                  : '';
+              const statusPillClass =
+                item.status === 'completed'
+                  ? 'ok'
+                  : item.status === 'downloading'
+                    ? 'warn'
+                    : item.status === 'error'
+                      ? 'err'
+                      : 'muted';
+              const isPlayingOffline = this.activeOfflineFilePath === item.filePath;
+              return `
+                <div class="ext-card" style="margin-top:8px;">
+                  <div class="row">
+                    <div style="font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px;" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                    <span class="pill ${statusPillClass}">${escapeHtml(item.status)}</span>
+                  </div>
+                  <div class="ext-meta" style="margin-top:4px;">
+                    ${this.formatBytes(item.bytesDownloaded)}${item.totalBytes > 0 ? ` / ${this.formatBytes(item.totalBytes)} (${pct}%)` : ''}${speedStr}${etaStr}
+                    ${item.subtitlePaths.length > 0 ? ` · ${item.subtitlePaths.length} sub saved` : ''}
+                  </div>
+                  ${item.error ? `<div style="font-size:11px;color:#fca5a5;margin-top:3px;">${escapeHtml(item.error)}</div>` : ''}
+                  ${
+                    item.status === 'downloading' || item.status === 'paused'
+                      ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`
+                      : ''
+                  }
+                  <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+                    ${
+                      item.status === 'completed'
+                        ? isPlayingOffline
+                          ? `<button class="btn" data-dl-stop-offline="1">■ Stop Offline</button>`
+                          : `<button class="btn primary" data-dl-play="${escapeHtml(item.id)}">▶ Play Offline</button>`
+                        : ''
+                    }
+                    ${
+                      item.status === 'downloading' || item.status === 'queued'
+                        ? `<button class="btn" data-dl-pause="${escapeHtml(item.id)}">Pause</button>`
+                        : ''
+                    }
+                    ${
+                      item.status === 'paused' || item.status === 'error'
+                        ? `<button class="btn primary" data-dl-resume="${escapeHtml(item.id)}">Resume</button>`
+                        : ''
+                    }
+                    ${
+                      item.status === 'downloading' || item.status === 'queued' || item.status === 'paused'
+                        ? `<button class="btn" data-dl-cancel="${escapeHtml(item.id)}">Cancel</button>`
+                        : `<button class="btn" data-dl-delete="${escapeHtml(item.id)}">Delete</button>`
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    this.bodyEl.innerHTML = `
+      <div class="card">
+        <div class="card-title">
+          <span>Offline Downloads (${dl.items.length}${activeCount > 0 ? ` · ${activeCount} active` : ''})</span>
+          <div style="display:flex;gap:6px;">
+            <button class="btn" data-dl-choose-dir>Folder</button>
+            <button class="btn" data-dl-open-folder>Open</button>
+          </div>
+        </div>
+        <div class="setting-hint" style="margin-bottom:8px;word-break:break-all;">${escapeHtml(dl.directory || 'Default Videos folder')}</div>
+        ${itemsHtml}
+      </div>
+    `;
+
+    this.bodyEl.querySelector('[data-dl-open-folder]')?.addEventListener('click', () => {
+      void this.bridge.openDownloadsFolder();
+    });
+    this.bodyEl.querySelector('[data-dl-choose-dir]')?.addEventListener('click', () => {
+      void this.bridge.chooseDownloadDirectory();
+    });
+    this.bodyEl.querySelector('[data-dl-stop-offline]')?.addEventListener('click', () => {
+      this.activeOfflineFilePath = null;
+      void this.bridge.mpvStopLocalFile();
+      this.renderTab();
+    });
+
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-play]'))) {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.dlPlay;
+        const item = this.downloadsState.items.find((i) => i.id === id);
+        if (!item) return;
+        const res = await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
+        if (res.ok) {
+          this.activeOfflineFilePath = item.filePath;
+          this.close();
+        }
+      });
+    }
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-pause]'))) {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.dlPause) void this.bridge.pauseDownload(btn.dataset.dlPause);
+      });
+    }
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-resume]'))) {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.dlResume) void this.bridge.resumeDownload(btn.dataset.dlResume);
+      });
+    }
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-cancel]'))) {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.dlCancel) void this.bridge.cancelDownload(btn.dataset.dlCancel);
+      });
+    }
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-delete]'))) {
+      btn.addEventListener('click', () => {
+        if (btn.dataset.dlDelete) void this.bridge.removeDownload(btn.dataset.dlDelete, true);
+      });
+    }
+  }
+
   private renderSkipTab(): void {
     const s = this.settings.skip;
 
@@ -1950,10 +2113,69 @@ export class EnhancedPanel {
             <span class="slider"></span>
           </label>
         </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Fast Stream Lookups: <span data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups}</span></div>
+            <div class="setting-hint">Pure-Node EBML header probes per title (5–20, no ffprobe spawn)</div>
+          </div>
+          <input type="range" min="5" max="20" step="1" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider style="width:110px; accent-color:#7c5bf5;" />
+        </div>
       </div>
 
       <div class="card">
-        <div class="card-title"><span>Subtitle Rendering Fix</span></div>
+        <div class="card-title"><span>Anime Upscaling (Anime4K GPU)</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Upscaling Shader Preset</div>
+            <div class="setting-hint">Real-time GLSL shaders on libmpv gpu-next (Hotkey: Ctrl+Shift+U)</div>
+          </div>
+          <select data-anime-upscale-preset style="background:#1c1a2e; color:#f4f4f8; border:1px solid rgba(255,255,255,0.16); border-radius:7px; padding:5px 8px; font-size:12px;">
+            <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
+            <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
+            <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
+            <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
+            <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Enable for Anime Only</div>
+            <div class="setting-hint">Automatically activates Anime4K on anime and turns it off for live-action</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-anime-upscale-auto ${this.settings.player.animeUpscaleAutoForAnime ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Subtitles &amp; Smart Assist</span></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Subtitle Style Preset</div>
+            <div class="setting-hint">Bundled Cairo &amp; Tajawal Arabic fonts (also inside Stremio's Subtitles menu)</div>
+          </div>
+          <select data-sub-style-preset style="background:#1c1a2e; color:#f4f4f8; border:1px solid rgba(255,255,255,0.16); border-radius:7px; padding:5px 8px; font-size:12px;">
+            ${SUBTITLE_PRESET_LIST.map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${this.settings.subtitles.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
+            ).join('')}
+          </select>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
+            <div class="setting-hint">Auto-selects the best preferred-language track on play; press V to cycle next</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-smart-pick ${this.settings.subtitles.smartAutoPick ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
         <div class="setting-row">
           <div>
             <div class="setting-label">Fix Overlapping &amp; Positioned Subtitles</div>
@@ -2118,6 +2340,48 @@ export class EnhancedPanel {
       const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({
         subtitles: { ...this.settings.subtitles, autoSyncExternalOnLoad: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLSelectElement>('[data-sub-style-preset]')?.addEventListener('change', (e) => {
+      const stylePreset = (e.target as HTMLSelectElement).value as SubtitleStylePresetId;
+      void this.bridge.mpvSetSubtitleStylePreset(stylePreset);
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, stylePreset },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-smart-pick]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, smartAutoPick: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLSelectElement>('[data-anime-upscale-preset]')?.addEventListener('change', (e) => {
+      const animeUpscalePreset = (e.target as HTMLSelectElement).value as AnimeUpscalePreset;
+      void this.bridge.mpvSetAnimeUpscale(animeUpscalePreset);
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, animeUpscalePreset },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-anime-upscale-auto]')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, animeUpscaleAutoForAnime: checked },
+      });
+    });
+
+    const probeSlider = this.bodyEl.querySelector<HTMLInputElement>('[data-probe-lookups-slider]');
+    probeSlider?.addEventListener('input', () => {
+      const lbl = this.bodyEl.querySelector<HTMLElement>('[data-probe-lookups-label]');
+      if (lbl) lbl.textContent = probeSlider.value;
+    });
+    probeSlider?.addEventListener('change', () => {
+      const maxProbeLookups = Number(probeSlider.value);
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, maxProbeLookups },
       });
     });
 

@@ -6,6 +6,7 @@ import { PlaybackTracker } from './playbackTracker';
 import { PluginRuntime } from './pluginRuntime';
 import { SkipOverlay } from './skipOverlay';
 import { StreamPickerUI } from './streamPicker';
+import { SubtitleAssist } from './subtitleAssist';
 import { SubtitleFixer } from './subtitleFixer';
 import { UpdateBanner } from './updateBanner';
 import { WatchPartyUI } from './watchPartyUI';
@@ -87,7 +88,34 @@ async function bootstrap(): Promise<void> {
   const watchPartyUI = new WatchPartyUI(bridge, tracker, initialWatchParty, () => {
     panel.openWatchPartyTab();
   });
+  const subtitleAssist = new SubtitleAssist(bridge, tracker, subtitleFixer, initialSettings);
   panelRef = panel;
+
+  const triggerAutoSyncWithStatus = async (): Promise<{ ok: boolean; label: string }> => {
+    const res = await panel.runAutoSyncSubtitles();
+    if (res.ok) {
+      const sign = res.offsetSec >= 0 ? '+' : '';
+      return {
+        ok: true,
+        label:
+          Math.abs(res.offsetSec) < 0.05
+            ? 'Already in sync ✓'
+            : `Synced ${sign}${res.offsetSec.toFixed(2)}s ✓`,
+      };
+    }
+    return { ok: false, label: res.message || 'Auto-sync failed' };
+  };
+
+  subtitleAssist.setOnRunAutoSync(async () => {
+    const res = await triggerAutoSyncWithStatus();
+    watchPartyUI.showToast(res.label);
+  });
+
+  subtitleFixer.setSubtitleMenuCallbacks({
+    onRequestAutoSync: triggerAutoSyncWithStatus,
+    onRequestCycleNextSub: () => subtitleAssist.cycleNextSubtitle(),
+    onSubtitleMenuRendered: (menuRoot) => subtitleAssist.annotateNativeSubtitleVariants(menuRoot),
+  });
 
   subtitleFixer.setOnExternalSubtitleCaptured(() => {
     if (currentSettings.subtitles.autoSyncExternalOnLoad && tracker.getSnapshot().isPlayerRoute) {
@@ -124,6 +152,7 @@ async function bootstrap(): Promise<void> {
     homeBoardRows.mount();
     moreLikeThisRow.mount();
     watchPartyUI.mount();
+    subtitleAssist.mount();
     void bridge.notifyRuntimeReady();
   };
 
@@ -143,6 +172,7 @@ async function bootstrap(): Promise<void> {
     nextEpisodeCard.updateSettings(nextSettings);
     homeBoardRows.updateSettings(nextSettings);
     moreLikeThisRow.updateSettings(nextSettings);
+    subtitleAssist.updateSettings(nextSettings);
   });
 
   bridge.onExtensionsChanged((list) => {

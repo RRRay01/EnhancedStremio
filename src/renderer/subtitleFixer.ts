@@ -5,10 +5,13 @@ import {
   type CueAlign,
   type OriginalCueMetadata,
 } from '../shared/subtitleLogic';
+import { getSubtitlePreset, SUBTITLE_PRESET_LIST } from '../shared/subtitlePresets';
+import type { SubtitleTrackCandidate } from '../shared/subtitleRanker';
 import type {
   AppSettings,
   AssFallbackFontResponse,
   EnhancedBridgeAPI,
+  SubtitleStylePresetId,
 } from '../shared/types';
 
 /**
@@ -36,6 +39,8 @@ export class SubtitleFixer {
   private origPosDesc: PropertyDescriptor | undefined;
   private origAlignDesc: PropertyDescriptor | undefined;
   private styleEl: HTMLStyleElement | null = null;
+  private presetStyleEl: HTMLStyleElement | null = null;
+  private bundledFontsLoaded = false;
 
   // Active SubtitlesOctopus worker state for live ASS font resizing
   private origWorkerPostMessage: typeof Worker.prototype.postMessage | null = null;
@@ -48,6 +53,10 @@ export class SubtitleFixer {
   private lastCapturedExternalSubText: string | null = null;
   private externalSubDelaySec = 0;
   private onExternalSubtitleCaptured?: (text: string) => void;
+  private onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
+  private onRequestCycleNextSub?: () => void;
+  private onSubtitleMenuRendered?: (menuRoot: Element) => void;
+  private lastSyncStatusLabel = '';
   private sizeMenuSyncTimer: number | null = null;
 
   constructor(
@@ -71,6 +80,8 @@ export class SubtitleFixer {
     this.installAssWorkerSizeHook();
     this.installNativeSizeMenuPatcher();
     this.installExternalSubtitleCaptureHook();
+    void this.loadBundledFonts();
+    this.applyStylePresetCss(this.settings.subtitles.stylePreset);
 
     if (typeof window.VTTCue === 'undefined') return;
 
@@ -303,17 +314,218 @@ export class SubtitleFixer {
    */
   private installNativeSizeMenuPatcher(): void {
     const scheduleSync = () => {
-      if (!this.activeAssWorker) return;
       if (this.sizeMenuSyncTimer !== null) {
         window.clearTimeout(this.sizeMenuSyncTimer);
       }
       this.sizeMenuSyncTimer = window.setTimeout(() => {
         this.sizeMenuSyncTimer = null;
         this.syncNativeSizeMenuOverlay();
-      }, 90);
+      }, 100);
     };
     window.addEventListener('click', scheduleSync, true);
     window.addEventListener('keyup', scheduleSync, true);
+  }
+
+  setSubtitleMenuCallbacks(callbacks: {
+    onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
+    onRequestCycleNextSub?: () => void;
+    onSubtitleMenuRendered?: (menuRoot: Element) => void;
+  }): void {
+    this.onRequestAutoSync = callbacks.onRequestAutoSync;
+    this.onRequestCycleNextSub = callbacks.onRequestCycleNextSub;
+    this.onSubtitleMenuRendered = callbacks.onSubtitleMenuRendered;
+  }
+
+  private async loadBundledFonts(): Promise<void> {
+    if (this.bundledFontsLoaded || !this.bridge || typeof FontFace === 'undefined') return;
+    this.bundledFontsLoaded = true;
+    try {
+      const fonts = await this.bridge.getBundledFonts();
+      for (const f of fonts) {
+        if (!f.bytes || f.bytes.byteLength === 0) continue;
+        const copy = new Uint8Array(f.bytes);
+        const face = new FontFace(f.family, copy.buffer, { weight: '400 800', style: 'normal' });
+        await face.load();
+        document.fonts.add(face);
+      }
+    } catch {
+      // Non-fatal; falls back to Windows Segoe UI / Tahoma / Arial
+    }
+  }
+
+  private applyStylePresetCss(presetId: SubtitleStylePresetId): void {
+    const preset = getSubtitlePreset(presetId);
+    const css = preset.buildCss();
+    if (!css) {
+      this.presetStyleEl?.remove();
+      this.presetStyleEl = null;
+      return;
+    }
+    if (!this.presetStyleEl && document.head) {
+      this.presetStyleEl = document.createElement('style');
+      this.presetStyleEl.id = 'se-subtitle-preset-style';
+      document.head.appendChild(this.presetStyleEl);
+    }
+    if (this.presetStyleEl) {
+      this.presetStyleEl.textContent = css;
+    }
+  }
+
+  private injectEnhancedSubtitlesControls(settingsContainer: HTMLElement): void {
+    const menuRoot = settingsContainer.parentElement ?? settingsContainer;
+    this.onSubtitleMenuRendered?.(menuRoot);
+
+    const existing = settingsContainer.querySelector<HTMLElement>('.se-inline-sub-controls');
+    if (existing) {
+      const select = existing.querySelector<HTMLSelectElement>('select.se-preset-select');
+      if (select && select.value !== this.settings.subtitles.stylePreset) {
+        select.value = this.settings.subtitles.stylePreset;
+      }
+      const statusEl = existing.querySelector<HTMLElement>('.se-inline-sync-status');
+      if (statusEl && this.lastSyncStatusLabel) {
+        statusEl.textContent = this.lastSyncStatusLabel;
+      }
+      return;
+    }
+
+    const box = document.createElement('div');
+    box.className = 'se-inline-sub-controls';
+    Object.assign(box.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '8px',
+      marginTop: '12px',
+      paddingTop: '10px',
+      borderTop: '1px solid rgba(255, 255, 255, 0.12)',
+      width: '100%',
+    });
+
+    const header = document.createElement('div');
+    header.textContent = 'Enhanced Subtitles';
+    Object.assign(header.style, {
+      fontSize: '12px',
+      fontWeight: '700',
+      letterSpacing: '0.03em',
+      color: '#c4b5fd',
+    });
+
+    const btnRow = document.createElement('div');
+    Object.assign(btnRow.style, {
+      display: 'flex',
+      gap: '6px',
+      flexWrap: 'wrap',
+    });
+
+    const makeActionBtn = (label: string, primary = false): HTMLButtonElement => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = label;
+      Object.assign(btn.style, {
+        flex: '1 1 auto',
+        padding: '7px 10px',
+        borderRadius: '8px',
+        border: primary
+          ? '1px solid rgba(167, 139, 250, 0.65)'
+          : '1px solid rgba(255, 255, 255, 0.16)',
+        background: primary ? 'rgba(123, 91, 245, 0.42)' : 'rgba(255, 255, 255, 0.08)',
+        color: '#ffffff',
+        fontSize: '12px',
+        fontWeight: '600',
+        cursor: 'pointer',
+      });
+      btn.addEventListener('mousedown', (e) => e.stopPropagation());
+      return btn;
+    };
+
+    const syncBtn = makeActionBtn('⚡ Auto-Sync', true);
+    const nextBtn = makeActionBtn('Next Sub (V)');
+    const statusEl = document.createElement('div');
+    statusEl.className = 'se-inline-sync-status';
+    statusEl.textContent = this.lastSyncStatusLabel;
+    Object.assign(statusEl.style, {
+      fontSize: '11px',
+      color: '#a7f3d0',
+      minHeight: '14px',
+      display: this.lastSyncStatusLabel ? 'block' : 'none',
+    });
+
+    syncBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.onRequestAutoSync) return;
+      syncBtn.disabled = true;
+      syncBtn.textContent = 'Syncing…';
+      statusEl.style.display = 'block';
+      statusEl.style.color = '#fde68a';
+      statusEl.textContent = 'Analyzing audio & subtitle cues…';
+      void this.onRequestAutoSync()
+        .then((res) => {
+          this.lastSyncStatusLabel = res.label;
+          statusEl.textContent = res.label;
+          statusEl.style.color = res.ok ? '#86efac' : '#fca5a5';
+        })
+        .finally(() => {
+          syncBtn.disabled = false;
+          syncBtn.textContent = '⚡ Auto-Sync';
+        });
+    });
+
+    nextBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.onRequestCycleNextSub?.();
+    });
+
+    btnRow.append(syncBtn, nextBtn);
+
+    const presetRow = document.createElement('div');
+    Object.assign(presetRow.style, {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '4px',
+    });
+
+    const presetLabel = document.createElement('div');
+    presetLabel.textContent = 'Style Preset';
+    Object.assign(presetLabel.style, {
+      fontSize: '12px',
+      color: 'rgba(255, 255, 255, 0.78)',
+    });
+
+    const select = document.createElement('select');
+    select.className = 'se-preset-select';
+    Object.assign(select.style, {
+      width: '100%',
+      padding: '6px 8px',
+      borderRadius: '8px',
+      border: '1px solid rgba(255, 255, 255, 0.18)',
+      background: '#161426',
+      color: '#ffffff',
+      fontSize: '12px',
+      cursor: 'pointer',
+    });
+    for (const p of SUBTITLE_PRESET_LIST) {
+      const opt = document.createElement('option');
+      opt.value = p.id;
+      opt.textContent = p.name;
+      if (p.id === this.settings.subtitles.stylePreset) opt.selected = true;
+      select.appendChild(opt);
+    }
+    select.addEventListener('mousedown', (e) => e.stopPropagation());
+    select.addEventListener('click', (e) => e.stopPropagation());
+    select.addEventListener('change', (e) => {
+      e.stopPropagation();
+      const nextPreset = select.value as SubtitleStylePresetId;
+      this.applyStylePresetCss(nextPreset);
+      void this.bridge?.mpvSetSubtitleStylePreset(nextPreset);
+      void this.bridge?.updateSettings({
+        subtitles: { ...this.settings.subtitles, stylePreset: nextPreset },
+      });
+    });
+
+    presetRow.append(presetLabel, select);
+    box.append(header, btnRow, statusEl, presetRow);
+    settingsContainer.appendChild(box);
   }
 
   private syncNativeSizeMenuOverlay(): void {
@@ -321,6 +533,8 @@ export class SubtitleFixer {
       '[class*="subtitles-settings-container"]',
     );
     if (!settingsContainer) return;
+
+    this.injectEnhancedSubtitlesControls(settingsContainer);
 
     const existingOverlay = settingsContainer.querySelector<HTMLElement>('.se-ass-size-stepper');
     if (!this.activeAssWorker) {
@@ -474,6 +688,8 @@ export class SubtitleFixer {
       this.pushAssSizeToActiveWorker();
       this.syncNativeSizeMenuOverlay();
     }
+
+    this.applyStylePresetCss(next.subtitles.stylePreset);
   }
 
   private syncCueBidiStyle(): void {
@@ -501,6 +717,111 @@ export class SubtitleFixer {
     this.externalSubDelaySec = 0;
     this.activeAssWorker = null;
     this.lastRawAssContent = null;
+    this.lastSyncStatusLabel = '';
+  }
+
+  getAvailableSubtitleTracks(): SubtitleTrackCandidate[] {
+    const ctrl = this.findStremioVideoController();
+    const state = ctrl.state;
+    if (!state) return [];
+
+    const result: SubtitleTrackCandidate[] = [];
+    const embedded = state.subtitlesTracks;
+    if (Array.isArray(embedded)) {
+      for (const raw of embedded) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Record<string, unknown>;
+        const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
+        if (!id) continue;
+        const label = typeof r.label === 'string' ? r.label : undefined;
+        const codec = typeof r.codec === 'string' ? r.codec : undefined;
+        result.push({
+          id,
+          kind: 'embedded',
+          lang: typeof r.lang === 'string' ? r.lang : 'und',
+          label,
+          origin: typeof r.origin === 'string' ? r.origin : 'Embedded',
+          codec,
+          isAss:
+            /\bass\b|\bssa\b/i.test(codec ?? '') ||
+            /\bass\b/i.test(label ?? '') ||
+            Boolean(r.embedded && r.isAss),
+        });
+      }
+    }
+
+    const extra = state.extraSubtitlesTracks;
+    if (Array.isArray(extra)) {
+      for (const raw of extra) {
+        if (!raw || typeof raw !== 'object') continue;
+        const r = raw as Record<string, unknown>;
+        const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
+        if (!id) continue;
+        const url = typeof r.url === 'string' ? r.url : undefined;
+        result.push({
+          id,
+          kind: 'external',
+          lang: typeof r.lang === 'string' ? r.lang : 'und',
+          label: typeof r.label === 'string' ? r.label : undefined,
+          origin: typeof r.origin === 'string' ? r.origin : 'External',
+          url,
+          isAss: Boolean(url && /\.(?:ass|ssa)(?:$|[?#])/i.test(url)),
+        });
+      }
+    }
+
+    return result;
+  }
+
+  getActiveSelectedSubtitleId(): string | null {
+    const ctrl = this.findStremioVideoController();
+    const state = ctrl.state;
+    if (!state) return null;
+    if (typeof state.selectedSubtitlesTrackId === 'string' && state.selectedSubtitlesTrackId) {
+      return state.selectedSubtitlesTrackId;
+    }
+    if (
+      typeof state.selectedExtraSubtitlesTrackId === 'string' &&
+      state.selectedExtraSubtitlesTrackId
+    ) {
+      return state.selectedExtraSubtitlesTrackId;
+    }
+    return null;
+  }
+
+  selectSubtitleTrack(kind: 'embedded' | 'external', trackId: string): boolean {
+    const ctrl = this.findStremioVideoController();
+    if (ctrl.dispatch) {
+      try {
+        if (kind === 'embedded') {
+          ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: null });
+          ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: trackId });
+        } else {
+          ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: null });
+          ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: trackId });
+        }
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (kind === 'embedded' && ctrl.setSelectedSubtitlesTrack) {
+      try {
+        ctrl.setSelectedSubtitlesTrack(trackId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (kind === 'external' && ctrl.setSelectedExtraSubtitlesTrack) {
+      try {
+        ctrl.setSelectedExtraSubtitlesTrack(trackId);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   setOnExternalSubtitleCaptured(cb: (text: string) => void): void {
@@ -651,12 +972,16 @@ export class SubtitleFixer {
   private findStremioVideoController(): {
     onExtraSubtitlesDelayChanged?: (ms: number) => void;
     setSubtitlesDelay?: (ms: number) => void;
+    setSelectedSubtitlesTrack?: (id: string | null) => void;
+    setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
     dispatch?: (action: Record<string, unknown>) => void;
     state?: Record<string, unknown>;
   } {
     const result: {
       onExtraSubtitlesDelayChanged?: (ms: number) => void;
       setSubtitlesDelay?: (ms: number) => void;
+      setSelectedSubtitlesTrack?: (id: string | null) => void;
+      setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
       dispatch?: (action: Record<string, unknown>) => void;
       state?: Record<string, unknown>;
     } = {};
@@ -724,6 +1049,16 @@ export class SubtitleFixer {
             'extraSubtitlesDelay' in (candidate.state as Record<string, unknown>)
           ) {
             result.setSubtitlesDelay = candidate.setSubtitlesDelay as (ms: number) => void;
+            if (typeof candidate.setSelectedSubtitlesTrack === 'function') {
+              result.setSelectedSubtitlesTrack = candidate.setSelectedSubtitlesTrack as (
+                id: string | null,
+              ) => void;
+            }
+            if (typeof candidate.setSelectedExtraSubtitlesTrack === 'function') {
+              result.setSelectedExtraSubtitlesTrack = candidate.setSelectedExtraSubtitlesTrack as (
+                id: string | null,
+              ) => void;
+            }
             result.state = candidate.state as Record<string, unknown>;
           }
 

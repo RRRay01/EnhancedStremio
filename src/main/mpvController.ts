@@ -1,6 +1,62 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { MpvChapter, MpvPlaybackState, MpvRuntimeStatus } from '../shared/types';
+import { getSubtitlePreset } from '../shared/subtitlePresets';
+import type {
+  AnimeUpscalePreset,
+  MpvChapter,
+  MpvPlaybackState,
+  MpvRuntimeStatus,
+  SubtitleStylePresetId,
+} from '../shared/types';
+
+const ANIME4K_SHADER_CHAINS: Record<AnimeUpscalePreset, string[]> = {
+  off: [],
+  mode_a: [
+    'Anime4K_Clamp_Highlights.glsl',
+    'Anime4K_Restore_CNN_M.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
+    'Anime4K_AutoDownscalePre_x4.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+  ],
+  mode_aa: [
+    'Anime4K_Clamp_Highlights.glsl',
+    'Anime4K_Restore_CNN_VL.glsl',
+    'Anime4K_Upscale_CNN_x2_VL.glsl',
+    'Anime4K_Restore_CNN_M.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
+    'Anime4K_AutoDownscalePre_x4.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+  ],
+  mode_b: [
+    'Anime4K_Clamp_Highlights.glsl',
+    'Anime4K_Restore_CNN_Soft_M.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
+    'Anime4K_AutoDownscalePre_x4.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+  ],
+  mode_ca: [
+    'Anime4K_Clamp_Highlights.glsl',
+    'Anime4K_Upscale_Denoise_CNN_x2_VL.glsl',
+    'Anime4K_AutoDownscalePre_x2.glsl',
+    'Anime4K_AutoDownscalePre_x4.glsl',
+    'Anime4K_Restore_CNN_M.glsl',
+    'Anime4K_Upscale_CNN_x2_M.glsl',
+  ],
+};
+
+function resolveBundledResourceDir(subdir: 'shaders' | 'fonts'): string | null {
+  const candidates = [
+    process.resourcesPath ? join(process.resourcesPath, subdir) : '',
+    join(__dirname, '..', 'assets', subdir),
+    join(process.cwd(), 'assets', subdir),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  return null;
+}
 
 export function findLocalLibmpvPath(): string | null {
   const localAppData = process.env.LOCALAPPDATA ?? '';
@@ -349,8 +405,13 @@ export class MpvController {
         'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5',
       );
       bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
+      bindings.mpv_set_option_string(ctx, 'sub-ass-override', 'no');
       bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
       bindings.mpv_set_option_string(ctx, 'force-window', 'no');
+      const fontsDir = resolveBundledResourceDir('fonts');
+      if (fontsDir) {
+        bindings.mpv_set_option_string(ctx, 'sub-fonts-dir', fontsDir);
+      }
 
       const rc = bindings.mpv_initialize(ctx);
       if (rc < 0) {
@@ -981,6 +1042,69 @@ export class MpvController {
     this.lastPlaybackJson = key;
     this.lastPlaybackState = state;
     this.callbacks.onPlaybackStateChanged(state);
+  }
+
+  setAnimeUpscalePreset(preset: AnimeUpscalePreset): { ok: boolean; preset: AnimeUpscalePreset } {
+    if (!this.ctx || !this.bindings) {
+      return { ok: false, preset };
+    }
+    const files = ANIME4K_SHADER_CHAINS[preset] ?? [];
+    if (files.length === 0) {
+      this.runCommand(['change-list', 'glsl-shaders', 'clr', '']);
+      return { ok: true, preset: 'off' };
+    }
+    const shadersDir = resolveBundledResourceDir('shaders');
+    if (!shadersDir) {
+      return { ok: false, preset: 'off' };
+    }
+    const resolvedPaths = files
+      .map((f) => join(shadersDir, f))
+      .filter((full) => existsSync(full));
+    if (resolvedPaths.length === 0) {
+      return { ok: false, preset: 'off' };
+    }
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const rc = this.runCommand(['change-list', 'glsl-shaders', 'set', resolvedPaths.join(sep)]);
+    return { ok: rc >= 0, preset };
+  }
+
+  setSubtitleStylePreset(presetId: SubtitleStylePresetId): void {
+    if (!this.ctx || !this.bindings) return;
+    const preset = getSubtitlePreset(presetId);
+    for (const [prop, val] of Object.entries(preset.mpvProps)) {
+      this.setPropString(prop, val);
+    }
+  }
+
+  playLocalFile(filePath: string, subtitlePaths: string[] = []): { ok: boolean; error?: string } {
+    if (!this.ctx || !this.bindings) {
+      return { ok: false, error: 'Native libmpv is not initialized.' };
+    }
+    if (!filePath || !existsSync(filePath)) {
+      return { ok: false, error: 'Downloaded file not found on disk.' };
+    }
+    this.hideHostOccluders();
+    this.hasActiveFile = true;
+    this.videoReadyEmitted = false;
+    this.lastLoadMs = 0;
+    this.streamMode = undefined;
+    this.setPropString('pause', 'no');
+    const rc = this.runCommand(['loadfile', filePath, 'replace']);
+    if (rc < 0) {
+      return { ok: false, error: `libmpv loadfile failed (${rc}).` };
+    }
+    for (const subPath of subtitlePaths) {
+      if (subPath && existsSync(subPath)) {
+        this.runCommand(['sub-add', subPath, 'select']);
+      }
+    }
+    return { ok: true };
+  }
+
+  stopLocalFile(): void {
+    if (!this.ctx || !this.bindings) return;
+    this.runCommand(['stop']);
+    this.hasActiveFile = false;
   }
 
   dispose(): void {

@@ -1,6 +1,9 @@
 import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'electron';
 import type {
+  AnimeUpscalePreset,
   AppSettings,
+  DownloadListResponse,
+  DownloadStartRequest,
   EnhancedBridgeAPI,
   ExtensionKind,
   ExtensionListResponse,
@@ -8,8 +11,10 @@ import type {
   NextEpisodePreloadState,
   SkipLookupRequest,
   StreamPickerRequest,
+  StreamPickerResponse,
   StremioLibrarySnapshot,
   StremioStreamRaw,
+  SubtitleStylePresetId,
   SubtitleSyncRequest,
   UpdateStatus,
   WatchPartyRemoteAction,
@@ -49,7 +54,24 @@ const bridge: EnhancedBridgeAPI = {
   mpvSeek: (seconds: number) => ipcRenderer.invoke('se:mpv:seek', seconds),
   mpvSetPaused: (paused: boolean) => ipcRenderer.invoke('se:mpv:setPaused', paused),
   mpvSetSubDelay: (seconds: number) => ipcRenderer.invoke('se:mpv:setSubDelay', seconds),
+  mpvSetAnimeUpscale: (preset: AnimeUpscalePreset) =>
+    ipcRenderer.invoke('se:mpv:setAnimeUpscale', preset),
+  mpvSetSubtitleStylePreset: (preset: SubtitleStylePresetId) =>
+    ipcRenderer.invoke('se:mpv:setSubtitleStylePreset', preset),
+  mpvPlayLocalFile: (filePath: string, subtitlePaths?: string[]) =>
+    ipcRenderer.invoke('se:mpv:playLocalFile', filePath, subtitlePaths),
+  mpvStopLocalFile: () => ipcRenderer.invoke('se:mpv:stopLocalFile'),
+  getBundledFonts: () => ipcRenderer.invoke('se:subtitles:getBundledFonts'),
   relaunchApp: () => ipcRenderer.invoke('se:app:relaunch'),
+  getDownloads: () => ipcRenderer.invoke('se:downloads:list'),
+  startDownload: (request: DownloadStartRequest) => ipcRenderer.invoke('se:downloads:start', request),
+  pauseDownload: (id: string) => ipcRenderer.invoke('se:downloads:pause', id),
+  resumeDownload: (id: string) => ipcRenderer.invoke('se:downloads:resume', id),
+  cancelDownload: (id: string) => ipcRenderer.invoke('se:downloads:cancel', id),
+  removeDownload: (id: string, deleteFile?: boolean) =>
+    ipcRenderer.invoke('se:downloads:remove', id, deleteFile),
+  openDownloadsFolder: () => ipcRenderer.invoke('se:downloads:openFolder'),
+  chooseDownloadDirectory: () => ipcRenderer.invoke('se:downloads:chooseDir'),
 
   // Stream Recommended Picker (#4)
   getRecommendedStreams: (request: StreamPickerRequest) =>
@@ -132,6 +154,18 @@ const bridge: EnhancedBridgeAPI = {
     const handler = (_event: IpcRendererEvent, code: string) => listener(code);
     ipcRenderer.on('se:watchParty:invite', handler);
     return () => ipcRenderer.removeListener('se:watchParty:invite', handler);
+  },
+
+  onDownloadsChanged: (listener: (state: DownloadListResponse) => void) => {
+    const handler = (_event: IpcRendererEvent, state: DownloadListResponse) => listener(state);
+    ipcRenderer.on('se:downloads:changed', handler);
+    return () => ipcRenderer.removeListener('se:downloads:changed', handler);
+  },
+
+  onStreamsUpdated: (listener: (response: StreamPickerResponse) => void) => {
+    const handler = (_event: IpcRendererEvent, response: StreamPickerResponse) => listener(response);
+    ipcRenderer.on('se:streams:updated', handler);
+    return () => ipcRenderer.removeListener('se:streams:updated', handler);
   },
 };
 

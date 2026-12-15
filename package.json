@@ -57,6 +57,22 @@
       "!dist/**/*.map",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "assets/shaders",
+        "to": "shaders",
+        "filter": [
+          "*.glsl"
+        ]
+      },
+      {
+        "from": "assets/fonts",
+        "to": "fonts",
+        "filter": [
+          "*.ttf"
+        ]
+      }
+    ],
     "asarUnpack": [
       "node_modules/koffi/**/*",
       "node_modules/@koromix/**/*"

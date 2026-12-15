@@ -78,11 +78,23 @@ export interface SkipSettings {
   showUndoToast: boolean;
 }
 
+export type AnimeUpscalePreset = 'off' | 'mode_a' | 'mode_aa' | 'mode_b' | 'mode_ca';
+
+export type SubtitleStylePresetId =
+  | 'default'
+  | 'arabic_cinema'
+  | 'arabic_pill'
+  | 'netflix_yellow'
+  | 'clean_minimal'
+  | 'high_contrast';
+
 export interface PlayerSettings {
   useLibmpv: boolean;
   hardwareDecoding: boolean;
   preloadNextEpisode: boolean;
   autoPlayNextEpisode: boolean;
+  animeUpscalePreset: AnimeUpscalePreset;
+  animeUpscaleAutoForAnime: boolean;
 }
 
 export interface StreamPickerSettings {
@@ -90,6 +102,12 @@ export interface StreamPickerSettings {
   preferredSubLang: string;
   preferCachedDebrid: boolean;
   autoProbeTopStreams: boolean;
+  maxProbeLookups: number;
+}
+
+export interface DownloadSettings {
+  directory: string;
+  autoDownloadSubtitles: boolean;
 }
 
 export interface HomeSettings {
@@ -110,9 +128,12 @@ export interface AppSettings {
     fixOverlapsAndPosition: boolean;
     assFontSizePercent: number;
     autoSyncExternalOnLoad: boolean;
+    stylePreset: SubtitleStylePresetId;
+    smartAutoPick: boolean;
   };
   player: PlayerSettings;
   streamPicker: StreamPickerSettings;
+  downloads: DownloadSettings;
   home: HomeSettings;
   watchParty: WatchPartySettings;
   enabledPlugins: string[];
@@ -443,18 +464,27 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     fixOverlapsAndPosition: true,
     assFontSizePercent: 100,
     autoSyncExternalOnLoad: false,
+    stylePreset: 'arabic_cinema',
+    smartAutoPick: true,
   },
   player: {
     useLibmpv: true,
     hardwareDecoding: true,
     preloadNextEpisode: true,
     autoPlayNextEpisode: false,
+    animeUpscalePreset: 'mode_a',
+    animeUpscaleAutoForAnime: true,
   },
   streamPicker: {
     enabled: true,
     preferredSubLang: 'ara',
     preferCachedDebrid: true,
     autoProbeTopStreams: true,
+    maxProbeLookups: 12,
+  },
+  downloads: {
+    directory: '',
+    autoDownloadSubtitles: true,
   },
   home: {
     showWatchlistRow: true,
@@ -473,6 +503,56 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 export interface AssFallbackFontResponse {
   name: string;
   bytes: Uint8Array;
+}
+
+export interface BundledFontPayload {
+  family: string;
+  fileName: string;
+  bytes: Uint8Array;
+}
+
+export type DownloadStatus = 'queued' | 'downloading' | 'paused' | 'completed' | 'error' | 'cancelled';
+
+export interface DownloadItem {
+  id: string;
+  title: string;
+  imdbId?: string;
+  type?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  poster?: string;
+  sourceUrl: string;
+  filePath: string;
+  fileName: string;
+  subtitlePaths: string[];
+  status: DownloadStatus;
+  bytesDownloaded: number;
+  totalBytes: number;
+  speedBytesPerSec: number;
+  etaSeconds?: number;
+  createdAt: number;
+  completedAt?: number;
+  error?: string;
+}
+
+export interface DownloadStartRequest {
+  title: string;
+  imdbId?: string;
+  type?: 'movie' | 'series';
+  season?: number;
+  episode?: number;
+  poster?: string;
+  streamUrl?: string;
+  infoHash?: string;
+  fileIdx?: number;
+  filenameHint?: string;
+  subtitleUrl?: string;
+  subtitleLang?: string;
+}
+
+export interface DownloadListResponse {
+  directory: string;
+  items: DownloadItem[];
 }
 
 export type UpdatePhase =
@@ -525,7 +605,21 @@ export interface EnhancedBridgeAPI {
   mpvSeek(seconds: number): Promise<void>;
   mpvSetPaused(paused: boolean): Promise<void>;
   mpvSetSubDelay(seconds: number): Promise<void>;
+  mpvSetAnimeUpscale(preset: AnimeUpscalePreset): Promise<{ ok: boolean; preset: AnimeUpscalePreset }>;
+  mpvSetSubtitleStylePreset(preset: SubtitleStylePresetId): Promise<void>;
+  mpvPlayLocalFile(filePath: string, subtitlePaths?: string[]): Promise<{ ok: boolean; error?: string }>;
+  mpvStopLocalFile(): Promise<void>;
+  getBundledFonts(): Promise<BundledFontPayload[]>;
   relaunchApp(): Promise<void>;
+  // Offline Downloads
+  getDownloads(): Promise<DownloadListResponse>;
+  startDownload(request: DownloadStartRequest): Promise<DownloadItem>;
+  pauseDownload(id: string): Promise<DownloadItem | null>;
+  resumeDownload(id: string): Promise<DownloadItem | null>;
+  cancelDownload(id: string): Promise<boolean>;
+  removeDownload(id: string, deleteFile?: boolean): Promise<boolean>;
+  openDownloadsFolder(): Promise<void>;
+  chooseDownloadDirectory(): Promise<string | null>;
   // Stream Recommended Picker (#4)
   getRecommendedStreams(request: StreamPickerRequest): Promise<StreamPickerResponse>;
   prewarmStream(stream: StremioStreamRaw): Promise<{ ok: boolean }>;
@@ -574,4 +668,6 @@ export interface EnhancedBridgeAPI {
   onWatchPartyChanged(listener: (state: WatchPartyState) => void): () => void;
   onWatchPartyAction(listener: (action: WatchPartyRemoteAction) => void): () => void;
   onWatchPartyInvite(listener: (code: string) => void): () => void;
+  onDownloadsChanged(listener: (state: DownloadListResponse) => void): () => void;
+  onStreamsUpdated(listener: (response: StreamPickerResponse) => void): () => void;
 }

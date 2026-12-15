@@ -245,6 +245,13 @@ export class StreamPickerUI {
     window.addEventListener('hashchange', this.onRouteChange);
     window.addEventListener('popstate', this.onRouteChange);
     window.addEventListener('se:routechange', this.onRouteChange);
+    this.bridge.onStreamsUpdated((updated) => {
+      if (this.currentRoute && updated.videoId === this.currentRoute.videoId) {
+        this.response = updated;
+        this.probing = false;
+        this.render();
+      }
+    });
     this.onRouteChange();
   }
 
@@ -423,10 +430,11 @@ export class StreamPickerUI {
       return;
     }
 
-    const others = (this.response?.streams ?? []).slice(0, 5);
+    const maxList = Math.max(5, Math.min(20, this.settings.streamPicker.maxProbeLookups || 12));
+    const others = (this.response?.streams ?? []).slice(0, maxList);
     const listHtml = this.expanded
       ? `
-        <div class="list">
+        <div class="list" style="max-height:280px;overflow-y:auto;">
           ${others
             .map(
               (s, idx) => `
@@ -435,7 +443,10 @@ export class StreamPickerUI {
                 <div class="row-title">#${idx + 1} · ${escapeHtml(s.displayName)}</div>
                 <div class="row-meta">${escapeHtml(s.reasons.join(' · ') || s.displayTitle.slice(0, 60))}</div>
               </div>
-              <button class="icon-btn" data-play-idx="${idx}">Play</button>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <button class="icon-btn" data-download-idx="${idx}" title="Download for offline viewing">↓</button>
+                <button class="icon-btn" data-play-idx="${idx}">Play</button>
+              </div>
             </div>
           `,
             )
@@ -447,10 +458,10 @@ export class StreamPickerUI {
     this.cardEl.classList.add('visible');
     this.cardEl.innerHTML = `
       <div class="head">
-        <div class="head-title">★ Recommended Stream</div>
+        <div class="head-title">★ Recommended Stream${this.response?.probedCount ? ` · ${this.response.probedCount} probed` : ''}</div>
         <div class="head-actions">
-          <button class="icon-btn" data-action="probe" ${this.probing ? 'disabled' : ''} title="Probe top 3 streams for exact embedded subtitle languages">
-            ${this.probing ? 'Probing...' : 'Probe Subs'}
+          <button class="icon-btn" data-action="probe" ${this.probing ? 'disabled' : ''} title="Fast-probe up to ${maxList} streams for exact embedded subtitle languages">
+            ${this.probing ? 'Probing...' : `Probe ${maxList}`}
           </button>
           <button class="icon-btn" data-action="toggle-list">${this.expanded ? 'Less' : `Top ${others.length}`}</button>
           <button class="icon-btn" data-action="dismiss" title="Hide for this episode">×</button>
@@ -460,8 +471,9 @@ export class StreamPickerUI {
         <div class="stream-name">${escapeHtml(rec.displayName)}</div>
         <div class="stream-sub">${escapeHtml(rec.displayTitle || rec.addonName)}</div>
         <div class="badges">${this.renderBadges(rec)}</div>
-        <div class="btn-row">
-          <button class="play-btn" data-play-idx="0">▶ Play Recommended</button>
+        <div class="btn-row" style="display:flex;gap:6px;">
+          <button class="play-btn" style="flex:1;" data-play-idx="0">▶ Play Recommended</button>
+          <button class="icon-btn" style="padding:0 12px;font-size:13px;" data-download-idx="0" title="Download for offline viewing">↓ Offline</button>
         </div>
         ${listHtml}
       </div>
@@ -485,6 +497,40 @@ export class StreamPickerUI {
       this.expanded = !this.expanded;
       this.render();
     });
+
+    for (const el of Array.from(this.cardEl.querySelectorAll<HTMLButtonElement>('[data-download-idx]'))) {
+      el.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const idx = Number(el.dataset.downloadIdx);
+        const target = this.response?.streams[idx];
+        if (!target || !this.currentRoute) return;
+        el.disabled = true;
+        el.textContent = '✓ Queued';
+        const parts = this.currentRoute.videoId.split(':');
+        const season = parts.length >= 3 ? Number(parts[1]) : undefined;
+        const episode = parts.length >= 3 ? Number(parts[2]) : undefined;
+        const pageTitle = (document.title || 'Stremio Video')
+          .replace(/\s*[-–|]\s*Stremio.*$/i, '')
+          .trim() || this.currentRoute.imdbId;
+        void this.bridge
+          .startDownload({
+            title: pageTitle,
+            imdbId: this.currentRoute.imdbId,
+            type: this.currentRoute.type,
+            season: Number.isFinite(season) ? season : undefined,
+            episode: Number.isFinite(episode) ? episode : undefined,
+            streamUrl: target.stream.url,
+            infoHash: target.stream.infoHash,
+            fileIdx: target.stream.fileIdx,
+            filenameHint: target.stream.behaviorHints?.filename ?? target.displayTitle,
+          })
+          .catch(() => {
+            el.disabled = false;
+            el.textContent = '↓';
+          });
+      });
+    }
 
     for (const el of Array.from(this.cardEl.querySelectorAll<HTMLElement>('[data-play-idx]'))) {
       el.addEventListener('mouseenter', () => {

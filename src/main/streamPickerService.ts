@@ -15,6 +15,7 @@ import type {
   StremioStreamRaw,
 } from '../shared/types';
 import type { LocalStreamProxy } from './localStreamProxy';
+import { FastMediaProber } from './fastMediaProber';
 import type { SettingsStore } from './settingsStore';
 import type { StreamAddonEndpoint, StremioDataService } from './stremioDataService';
 import type { StreamUrlResolver } from './streamUrlResolver';
@@ -74,6 +75,7 @@ export class StreamPickerService {
   private readonly diskProbeCache = new Map<string, ProbedSubtitleTrack[]>();
   private readonly probedSubtitles = new Map<string, ProbedSubtitleTrack[]>();
   private readonly streamListCache = new Map<string, CachedAddonStreams>();
+  private readonly fastProber = new FastMediaProber();
   private probeAbort = new AbortController();
   private lastContinueWatchingPrewarmKey = '';
 
@@ -84,9 +86,15 @@ export class StreamPickerService {
     private readonly isUsingLibmpv: () => boolean,
     private readonly urlResolver?: StreamUrlResolver,
     private readonly localStreamProxy?: LocalStreamProxy,
+    private readonly onStreamsUpdated?: (response: StreamPickerResponse) => void,
   ) {
     this.probeCachePath = join(userDataDir, 'probed-subtitles-cache.json');
     this.loadProbeCache();
+  }
+
+  dispose(): void {
+    this.abortBackgroundProbes();
+    this.fastProber.dispose();
   }
 
   /**
@@ -242,6 +250,18 @@ export class StreamPickerService {
 
     if (!mediaUrl || probeSignal.aborted) return null;
 
+    // Fast path: pure-Node in-memory Matroska EBML / MP4 header prober (no ffprobe spawn!)
+    if (!allowTorrentStart && stream.url && /^https?:\/\//i.test(mediaUrl)) {
+      const fast = await this.fastProber.probeUrl(mediaUrl, 2800, probeSignal);
+      if (fast) {
+        this.probedSubtitles.set(streamId, fast.tracks);
+        this.diskProbeCache.set(toSafeProbeCacheKey(streamId), fast.tracks);
+        return fast.tracks;
+      }
+      if (probeSignal.aborted) return null;
+    }
+
+    // Fallback for torrents or non-MKV/MP4 containers: local Stremio hlsv2/probe
     const probeUrl = `${SERVER_BASE_URL}/hlsv2/probe?${new URLSearchParams([['mediaURL', mediaUrl]]).toString()}`;
     const probed = await fetchJsonWithTimeout<{
       streams?: Array<{
@@ -250,7 +270,7 @@ export class StreamPickerService {
         language?: string | null;
         title?: string | null;
       }>;
-    }>(probeUrl, allowTorrentStart ? 5500 : 3500, probeSignal);
+    }>(probeUrl, allowTorrentStart ? 5500 : 3200, probeSignal);
 
     if (!probed || !Array.isArray(probed.streams)) return null;
 
@@ -365,7 +385,9 @@ export class StreamPickerService {
     },
   ): Promise<StreamPickerResponse> {
     const settings = this.settingsStore.get();
-    const { preferredSubLang, preferCachedDebrid, autoProbeTopStreams } = settings.streamPicker;
+    const { preferredSubLang, preferCachedDebrid, autoProbeTopStreams, maxProbeLookups } =
+      settings.streamPicker;
+    const lookupCap = Math.max(5, Math.min(20, maxProbeLookups || 12));
     const usingLibmpv = this.isUsingLibmpv();
 
     const { streams: rawStreams, queriedAddons } = await this.fetchRawStreams(
@@ -399,28 +421,64 @@ export class StreamPickerService {
       preferredAddonId: extraRankHints?.preferredAddonId,
     });
 
-    // Pass 2: Probe embedded subtitle tracks without saturating Debrid/TorBox rate limits.
+    // Pass 2: Fast in-memory EBML/MP4 probing up to `lookupCap` (default 12) streams
     let probedCount = 0;
     const candidatesToProbe: Array<{ item: RankedStream; allowTorrent: boolean }> = [];
-    const maxPassiveDirectProbes = request.probeTop ? 3 : 1;
+    const seenDedupKeys = new Set<string>();
+    const maxDirectProbes = request.probeTop ? lookupCap : Math.min(lookupCap, 12);
 
     if (!extraRankHints?.skipBackgroundWarmup) {
-      for (const item of ranked.slice(0, 6)) {
+      for (const item of ranked.slice(0, Math.max(lookupCap + 4, 16))) {
+        const dedupKey = item.stream.infoHash
+          ? `ih:${item.stream.infoHash.toLowerCase()}:${item.stream.fileIdx ?? 0}`
+          : item.stream.behaviorHints?.filename
+            ? `fn:${item.stream.behaviorHints.filename.toLowerCase()}:${item.stream.behaviorHints.videoSize ?? 0}`
+            : item.id;
+        if (seenDedupKeys.has(dedupKey)) continue;
+        seenDedupKeys.add(dedupKey);
+
         if (this.probedSubtitles.has(item.id)) {
           probedCount++;
           continue;
         }
         if (item.stream.url && /^https?:\/\//i.test(item.stream.url) && autoProbeTopStreams) {
-          if (candidatesToProbe.length < maxPassiveDirectProbes) {
+          if (candidatesToProbe.length < maxDirectProbes) {
             candidatesToProbe.push({ item, allowTorrent: false });
           }
         } else if (request.probeTop && item.stream.infoHash) {
-          if (candidatesToProbe.length < 3) {
+          if (candidatesToProbe.length < 4) {
             candidatesToProbe.push({ item, allowTorrent: true });
           }
         }
       }
     }
+
+    const buildSafeResponse = (currentRanked: RankedStream[], currentProbedCount: number): StreamPickerResponse => {
+      const displayCap = Math.max(12, lookupCap);
+      const withUrls = currentRanked.slice(0, displayCap).map((item) => {
+        const { addonTransportUrl: _omitSecretUrl, ...safeStream } = item.stream;
+        void _omitSecretUrl;
+        return {
+          ...item,
+          stream: safeStream,
+          playerHashUrl: buildStremioPlayerHashUrl({
+            stream: safeStream,
+            type: request.type,
+            imdbId: request.imdbId,
+            videoId: request.videoId,
+          }),
+        };
+      });
+      return {
+        videoId: request.videoId,
+        preferredSubLang,
+        streams: withUrls,
+        recommended: withUrls[0] ?? null,
+        probedCount: currentProbedCount,
+        queriedAddons,
+        fetchedAt: Date.now(),
+      };
+    };
 
     // Pre-resolve + Head/Tail RAM prefetch of the top recommended direct HTTP/Debrid stream
     const topDirect = ranked[0];
@@ -441,8 +499,9 @@ export class StreamPickerService {
       }
     }
 
-    if (candidatesToProbe.length > 0) {
-      // If we're also probing topDirect, wait briefly for its redirect resolve so hlsv2/probe doesn't double-hit Debrid
+    // Run fast parallel probe pool (concurrency = 6)
+    const runProbeBatch = async (): Promise<void> => {
+      if (candidatesToProbe.length === 0) return;
       if (
         topWarmupPromise &&
         topDirect &&
@@ -450,61 +509,57 @@ export class StreamPickerService {
       ) {
         await Promise.race([
           topWarmupPromise,
-          new Promise((r) => setTimeout(r, 2000)),
+          new Promise((r) => setTimeout(r, 1200)),
         ]);
       }
 
-      const probedResults = await Promise.all(
-        candidatesToProbe.map(async ({ item, allowTorrent }) => {
-          const tracks = await this.probeStreamSubtitles(
-            item.stream,
-            getStreamUniqueId(item.stream, 0),
-            allowTorrent,
-          );
-          return tracks !== null;
-        }),
+      const concurrency = 6;
+      let cursor = 0;
+      let newlyProbed = 0;
+
+      const worker = async () => {
+        while (cursor < candidatesToProbe.length && !this.probeAbort.signal.aborted) {
+          const idx = cursor++;
+          const { item, allowTorrent } = candidatesToProbe[idx];
+          const tracks = await this.probeStreamSubtitles(item.stream, item.id, allowTorrent);
+          if (tracks !== null) {
+            newlyProbed++;
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(concurrency, candidatesToProbe.length) }, () => worker()),
       );
-      const newlyProbed = probedResults.filter(Boolean).length;
+
       probedCount += newlyProbed;
       if (newlyProbed > 0) {
         this.saveProbeCache();
+        ranked = rankStreams(rawStreams, {
+          preferredSubLang,
+          preferCachedDebrid,
+          usingLibmpv,
+          probedSubtitlesById: this.probedSubtitles,
+          preferredBingeGroup: extraRankHints?.preferredBingeGroup,
+          preferredAddonId: extraRankHints?.preferredAddonId,
+        });
       }
+    };
 
-      // Re-rank with verified embedded subtitle data!
-      ranked = rankStreams(rawStreams, {
-        preferredSubLang,
-        preferCachedDebrid,
-        usingLibmpv,
-        probedSubtitlesById: this.probedSubtitles,
-        preferredBingeGroup: extraRankHints?.preferredBingeGroup,
-        preferredAddonId: extraRankHints?.preferredAddonId,
+    if (candidatesToProbe.length > 0 && !request.probeTop && this.onStreamsUpdated) {
+      // Progressive mode: return Pass-1 instant ranking immediately, then push live update
+      // as soon as the fast EBML parallel batch completes (~200-500ms)!
+      const initialResponse = buildSafeResponse(ranked, probedCount);
+      void runProbeBatch().then(() => {
+        if (!this.probeAbort.signal.aborted) {
+          this.onStreamsUpdated?.(buildSafeResponse(ranked, probedCount));
+        }
       });
+      return initialResponse;
     }
 
-    const withUrls = ranked.slice(0, 12).map((item) => {
-      const { addonTransportUrl: _omitSecretUrl, ...safeStream } = item.stream;
-      void _omitSecretUrl;
-      return {
-        ...item,
-        stream: safeStream,
-        playerHashUrl: buildStremioPlayerHashUrl({
-          stream: safeStream,
-          type: request.type,
-          imdbId: request.imdbId,
-          videoId: request.videoId,
-        }),
-      };
-    });
-
-    return {
-      videoId: request.videoId,
-      preferredSubLang,
-      streams: withUrls,
-      recommended: withUrls[0] ?? null,
-      probedCount,
-      queriedAddons,
-      fetchedAt: Date.now(),
-    };
+    await runProbeBatch();
+    return buildSafeResponse(ranked, probedCount);
   }
 
   /**

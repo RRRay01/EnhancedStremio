@@ -1,15 +1,20 @@
-import { app, BrowserWindow, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
+  AnimeUpscalePreset,
   AppSettings,
+  BundledFontPayload,
+  DownloadStartRequest,
   ExtensionKind,
   SkipLookupRequest,
   StreamPickerRequest,
   StremioStreamRaw,
+  SubtitleStylePresetId,
   SubtitleSyncRequest,
 } from '../shared/types';
 import { formatRoomCode, normalizeRoomCode } from '../shared/watchPartyCrypto';
+import { DownloadService } from './downloadService';
 import { ExtensionManager } from './extensionManager';
 import { LocalStreamProxy } from './localStreamProxy';
 import { MpvController } from './mpvController';
@@ -129,6 +134,7 @@ let nextEpisodePreloader: NextEpisodePreloader | null = null;
 let recommendationService: RecommendationService | null = null;
 let subtitleSyncService: SubtitleSyncService | null = null;
 let watchPartyService: WatchPartyService | null = null;
+let downloadService: DownloadService | null = null;
 let pendingWatchPartyInviteCode: string | null = null;
 let hasAttemptedInitialHydration = false;
 
@@ -147,6 +153,41 @@ if (app.isPackaged) {
 }
 pendingWatchPartyInviteCode = extractPartyCodeFromArgv(process.argv);
 let cachedAssFallbackFont: { name: string; bytes: Uint8Array } | null | undefined;
+let cachedBundledFonts: BundledFontPayload[] | null = null;
+
+function loadBundledFonts(): BundledFontPayload[] {
+  if (cachedBundledFonts !== null) return cachedBundledFonts;
+  const dirs = [
+    process.resourcesPath ? join(process.resourcesPath, 'fonts') : '',
+    join(__dirname, '..', 'assets', 'fonts'),
+    join(process.cwd(), 'assets', 'fonts'),
+  ].filter(Boolean);
+  const specs = [
+    { family: 'SE Cairo', fileName: 'Cairo-Bold.ttf' },
+    { family: 'SE Tajawal', fileName: 'Tajawal-Bold.ttf' },
+  ];
+  const loaded: BundledFontPayload[] = [];
+  for (const spec of specs) {
+    for (const dir of dirs) {
+      const fullPath = join(dir, spec.fileName);
+      try {
+        if (existsSync(fullPath)) {
+          const buf = readFileSync(fullPath);
+          loaded.push({
+            family: spec.family,
+            fileName: spec.fileName,
+            bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          });
+          break;
+        }
+      } catch {
+        // Try next dir
+      }
+    }
+  }
+  cachedBundledFonts = loaded;
+  return loaded;
+}
 
 function loadSystemAssFallbackFont(): { name: string; bytes: Uint8Array } | null {
   if (cachedAssFallbackFont !== undefined) return cachedAssFallbackFont;
@@ -401,6 +442,10 @@ function registerIpcHandlers(
     assertMainWindowSender(event);
     const updated = settingsStore.update(patch);
     mpvController?.setAssFontSizePercent(updated.subtitles.assFontSizePercent);
+    mpvController?.setSubtitleStylePreset(updated.subtitles.stylePreset);
+    if (!updated.player.animeUpscaleAutoForAnime) {
+      mpvController?.setAnimeUpscalePreset(updated.player.animeUpscalePreset);
+    }
     mainWindow?.webContents.send('se:settings:changed', updated);
     return updated;
   });
@@ -585,11 +630,109 @@ function registerIpcHandlers(
     mpvController?.setSubDelay(seconds);
   });
 
+  ipcMain.handle('se:mpv:setAnimeUpscale', (event, preset: AnimeUpscalePreset) => {
+    assertMainWindowSender(event);
+    return mpvController?.setAnimeUpscalePreset(preset) ?? { ok: false, preset };
+  });
+
+  ipcMain.handle('se:mpv:setSubtitleStylePreset', (event, preset: SubtitleStylePresetId) => {
+    assertMainWindowSender(event);
+    mpvController?.setSubtitleStylePreset(preset);
+  });
+
+  ipcMain.handle(
+    'se:mpv:playLocalFile',
+    (event, filePath: string, subtitlePaths?: string[]) => {
+      assertMainWindowSender(event);
+      return mpvController?.playLocalFile(filePath, subtitlePaths) ?? {
+        ok: false,
+        error: 'Native libmpv is unavailable.',
+      };
+    },
+  );
+
+  ipcMain.handle('se:mpv:stopLocalFile', (event) => {
+    assertMainWindowSender(event);
+    mpvController?.stopLocalFile();
+  });
+
+  ipcMain.handle('se:subtitles:getBundledFonts', (event) => {
+    assertMainWindowSender(event);
+    return loadBundledFonts();
+  });
+
+  // Offline Downloads
+  ipcMain.handle('se:downloads:list', (event) => {
+    assertMainWindowSender(event);
+    return downloadService?.getState() ?? { directory: '', items: [] };
+  });
+
+  ipcMain.handle('se:downloads:start', async (event, request: DownloadStartRequest) => {
+    assertMainWindowSender(event);
+    if (!downloadService) throw new Error('Download service unavailable');
+    return downloadService.startDownload(request);
+  });
+
+  ipcMain.handle('se:downloads:pause', (event, id: string) => {
+    assertMainWindowSender(event);
+    return downloadService?.pauseDownload(id) ?? null;
+  });
+
+  ipcMain.handle('se:downloads:resume', (event, id: string) => {
+    assertMainWindowSender(event);
+    return downloadService?.resumeDownload(id) ?? null;
+  });
+
+  ipcMain.handle('se:downloads:cancel', (event, id: string) => {
+    assertMainWindowSender(event);
+    return downloadService?.cancelDownload(id) ?? false;
+  });
+
+  ipcMain.handle('se:downloads:remove', (event, id: string, deleteFile?: boolean) => {
+    assertMainWindowSender(event);
+    return downloadService?.removeDownload(id, Boolean(deleteFile)) ?? false;
+  });
+
+  ipcMain.handle('se:downloads:openFolder', async (event) => {
+    assertMainWindowSender(event);
+    const dir = downloadService?.getDownloadDirectory();
+    if (dir) {
+      mkdirSync(dir, { recursive: true });
+      await shell.openPath(dir);
+    }
+  });
+
+  ipcMain.handle('se:downloads:chooseDir', async (event) => {
+    assertMainWindowSender(event);
+    const targetWin = shellWindow && !shellWindow.isDestroyed() ? shellWindow : mainWindow;
+    const dialogOpts: Electron.OpenDialogOptions = {
+      title: 'Choose Offline Downloads Folder',
+      defaultPath: downloadService?.getDownloadDirectory(),
+      properties: ['openDirectory', 'createDirectory'],
+    };
+    const res = targetWin
+      ? await dialog.showOpenDialog(targetWin, dialogOpts)
+      : await dialog.showOpenDialog(dialogOpts);
+    if (res.canceled || res.filePaths.length === 0) return null;
+    const chosen = res.filePaths[0];
+    const current = settingsStore.get();
+    const updated = settingsStore.update({
+      downloads: { ...current.downloads, directory: chosen },
+    });
+    mainWindow?.webContents.send('se:settings:changed', updated);
+    if (downloadService) {
+      mainWindow?.webContents.send('se:downloads:changed', downloadService.getState());
+    }
+    return chosen;
+  });
+
   ipcMain.handle('se:app:relaunch', (event) => {
     assertMainWindowSender(event);
     nextEpisodePreloader?.cancel();
     subtitleSyncService?.dispose();
     watchPartyService?.dispose();
+    downloadService?.dispose();
+    streamPickerService?.dispose();
     updaterService?.dispose();
     stopWatchingExtensions?.();
     mpvController?.dispose();
@@ -921,6 +1064,11 @@ async function createMainWindow(
     if (!mpvReady) {
       hostWin.destroy();
       hostWin = null;
+    } else {
+      mpvController.setSubtitleStylePreset(settings.subtitles.stylePreset);
+      if (!settings.player.animeUpscaleAutoForAnime && settings.player.animeUpscalePreset !== 'off') {
+        mpvController.setAnimeUpscalePreset(settings.player.animeUpscalePreset);
+      }
     }
   }
 
@@ -1179,6 +1327,23 @@ app.whenReady().then(async () => {
     () => Boolean(mpvController?.isInitialized()),
     streamUrlResolver,
     localStreamProxy,
+    (updatedResponse) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:streams:updated', updatedResponse);
+      }
+    },
+  );
+  downloadService = new DownloadService(
+    userDataDir,
+    app.getPath('videos'),
+    settingsStore,
+    (state) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:downloads:changed', state);
+      }
+    },
+    streamUrlResolver,
+    localStreamProxy,
   );
   nextEpisodePreloader = new NextEpisodePreloader(
     streamPickerService,
@@ -1215,6 +1380,8 @@ app.whenReady().then(async () => {
       nextEpisodePreloader?.cancel();
       subtitleSyncService?.dispose();
       watchPartyService?.dispose();
+      downloadService?.dispose();
+      streamPickerService?.dispose();
       stopWatchingExtensions?.();
       mpvController?.dispose();
       localStreamProxy?.dispose();
@@ -1272,6 +1439,8 @@ app.on('before-quit', () => {
   nextEpisodePreloader?.cancel();
   subtitleSyncService?.dispose();
   watchPartyService?.dispose();
+  downloadService?.dispose();
+  streamPickerService?.dispose();
   updaterService?.dispose();
   mpvController?.dispose();
   localStreamProxy?.dispose();
@@ -1282,6 +1451,8 @@ app.on('window-all-closed', () => {
   nextEpisodePreloader?.cancel();
   subtitleSyncService?.dispose();
   watchPartyService?.dispose();
+  downloadService?.dispose();
+  streamPickerService?.dispose();
   updaterService?.dispose();
   stopWatchingExtensions?.();
   mpvController?.dispose();

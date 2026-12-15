@@ -1,8 +1,28 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DEFAULT_APP_SETTINGS, type AppSettings, type SegmentType } from '../shared/types';
+import {
+  DEFAULT_APP_SETTINGS,
+  type AnimeUpscalePreset,
+  type AppSettings,
+  type SegmentType,
+  type SubtitleStylePresetId,
+} from '../shared/types';
 
 const SEGMENT_TYPES: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
+const VALID_UPSCALE_PRESETS = new Set<AnimeUpscalePreset>(['off', 'mode_a', 'mode_aa', 'mode_b', 'mode_ca']);
+const VALID_SUB_PRESETS = new Set<SubtitleStylePresetId>([
+  'default',
+  'arabic_cinema',
+  'arabic_pill',
+  'netflix_yellow',
+  'clean_minimal',
+  'high_contrast',
+]);
+
+function clampProbeLookups(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(5, Math.min(20, Math.round(value)));
+}
 
 function clampDelay(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
@@ -87,6 +107,15 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         typeof patch.subtitles?.autoSyncExternalOnLoad === 'boolean'
           ? patch.subtitles.autoSyncExternalOnLoad
           : base.subtitles.autoSyncExternalOnLoad,
+      stylePreset:
+        typeof patch.subtitles?.stylePreset === 'string' &&
+        VALID_SUB_PRESETS.has(patch.subtitles.stylePreset as SubtitleStylePresetId)
+          ? (patch.subtitles.stylePreset as SubtitleStylePresetId)
+          : base.subtitles.stylePreset,
+      smartAutoPick:
+        typeof patch.subtitles?.smartAutoPick === 'boolean'
+          ? patch.subtitles.smartAutoPick
+          : base.subtitles.smartAutoPick,
     },
     player: {
       useLibmpv:
@@ -105,6 +134,15 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         typeof patch.player?.autoPlayNextEpisode === 'boolean'
           ? patch.player.autoPlayNextEpisode
           : base.player.autoPlayNextEpisode,
+      animeUpscalePreset:
+        typeof patch.player?.animeUpscalePreset === 'string' &&
+        VALID_UPSCALE_PRESETS.has(patch.player.animeUpscalePreset as AnimeUpscalePreset)
+          ? (patch.player.animeUpscalePreset as AnimeUpscalePreset)
+          : base.player.animeUpscalePreset,
+      animeUpscaleAutoForAnime:
+        typeof patch.player?.animeUpscaleAutoForAnime === 'boolean'
+          ? patch.player.animeUpscaleAutoForAnime
+          : base.player.animeUpscaleAutoForAnime,
     },
     streamPicker: {
       enabled:
@@ -120,6 +158,20 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         typeof patch.streamPicker?.autoProbeTopStreams === 'boolean'
           ? patch.streamPicker.autoProbeTopStreams
           : base.streamPicker.autoProbeTopStreams,
+      maxProbeLookups: clampProbeLookups(
+        patch.streamPicker?.maxProbeLookups,
+        base.streamPicker.maxProbeLookups,
+      ),
+    },
+    downloads: {
+      directory:
+        typeof patch.downloads?.directory === 'string'
+          ? patch.downloads.directory.trim()
+          : base.downloads.directory,
+      autoDownloadSubtitles:
+        typeof patch.downloads?.autoDownloadSubtitles === 'boolean'
+          ? patch.downloads.autoDownloadSubtitles
+          : base.downloads.autoDownloadSubtitles,
     },
     home: {
       showWatchlistRow:
