@@ -1,6 +1,7 @@
 import type {
   AppSettings,
   EnhancedBridgeAPI,
+  RecommendationItem,
   RecommendationResponse,
   StremioLibraryItem,
   StremioLibrarySnapshot,
@@ -19,197 +20,53 @@ function isHomeBoardRoute(): boolean {
   return hash === '' || hash === '#' || hash === '#/' || hash.startsWith('#/?');
 }
 
-const ROW_STYLES = `
-  * { box-sizing: border-box; }
-  :host {
-    display: block;
-    width: 100%;
-    margin: 18px 0 26px 0;
-    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
-  }
-  .row-wrap {
-    width: 100%;
-    padding: 0 2px;
-  }
-  .row-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 12px;
-  }
-  .row-title-group {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-  .row-title {
-    font-size: 20px;
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.94);
-    letter-spacing: -0.01em;
-  }
-  .row-pill {
-    font-size: 11px;
-    font-weight: 600;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: rgba(124, 91, 245, 0.22);
-    border: 1px solid rgba(167, 139, 250, 0.35);
-    color: #ddd6fe;
-  }
-  .row-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .nav-btn, .see-all {
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
-    color: rgba(255, 255, 255, 0.85);
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease;
-  }
-  .nav-btn:hover, .see-all:hover {
-    background: rgba(124, 91, 245, 0.25);
-    border-color: rgba(167, 139, 250, 0.5);
-    color: #fff;
-  }
-  .scroller {
-    display: flex;
-    gap: 14px;
-    overflow-x: auto;
-    scroll-behavior: smooth;
-    padding: 4px 2px 10px 2px;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
-  }
-  .scroller::-webkit-scrollbar { height: 6px; }
-  .scroller::-webkit-scrollbar-thumb {
-    background: rgba(255, 255, 255, 0.18);
-    border-radius: 999px;
-  }
-  .card {
-    flex: 0 0 148px;
-    width: 148px;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    transition: transform 150ms ease;
-  }
-  .card:hover { transform: translateY(-4px); }
-  .poster-box {
-    position: relative;
-    width: 148px;
-    height: 222px;
-    border-radius: 10px;
-    overflow: hidden;
-    background: linear-gradient(145deg, rgba(35, 32, 54, 0.95), rgba(18, 17, 28, 0.95));
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
-  }
-  .card:hover .poster-box {
-    border-color: rgba(167, 139, 250, 0.65);
-    box-shadow: 0 10px 26px rgba(124, 91, 245, 0.28);
-  }
-  .poster-img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-  .poster-fallback {
-    width: 100%;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
-    padding: 12px;
-    font-size: 13px;
-    font-weight: 700;
-    color: rgba(255, 255, 255, 0.72);
-  }
-  .tag-tl {
-    position: absolute;
-    top: 7px;
-    left: 7px;
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 6px;
-    background: rgba(12, 11, 18, 0.82);
-    color: #fde68a;
-    border: 1px solid rgba(251, 191, 36, 0.35);
-    text-transform: uppercase;
-  }
-  .tag-tr {
-    position: absolute;
-    top: 7px;
-    right: 7px;
-    font-size: 10px;
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: 6px;
-    background: rgba(12, 11, 18, 0.84);
-    color: #fbbf24;
-  }
-  .prog-track {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    height: 4px;
-    background: rgba(0, 0, 0, 0.55);
-  }
-  .prog-fill {
-    height: 100%;
-    background: linear-gradient(90deg, #7c5bf5, #f59e0b);
-  }
-  .card-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.92);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .card-sub {
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.54);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    margin-top: -4px;
-  }
-  .muted-empty {
-    font-size: 13px;
-    color: rgba(255, 255, 255, 0.55);
-    padding: 12px 2px;
-  }
-`;
+interface NativeRowClasses {
+  rowClass: string;
+  headerClass: string;
+  titleContainerClass: string;
+  titleClass: string;
+  seeAllClass: string;
+  seeAllLabelClass: string;
+  seeAllIconClass: string;
+  itemsContainerClass: string;
+  metaItemClass: string;
+  metaItemLinkClass: string;
+  posterContainerClass: string;
+  posterImageLayerClass: string;
+  posterImageClass: string;
+  titleBarContainerClass: string;
+  titleLabelClass: string;
+}
+
+const MAX_ROW_ITEMS = 10;
+
+const CHEVRON_SVG_PATH =
+  '<path d="m184 399.999 144-144L184 112" style="stroke: currentcolor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 48; fill: none;"></path>';
+
+const REFRESH_SVG_PATH =
+  '<path d="M400 148l-21.12-24.57A191.43 191.43 0 00240 64C134 64 48 150 48 256s86 192 192 192a192.09 192.09 0 00181.07-128" fill="none" stroke="currentColor" stroke-linecap="round" stroke-miterlimit="10" stroke-width="40"/><path d="M464 97.42V208a16 16 0 01-16 16H337.42c-14.26 0-21.4-17.23-11.32-27.31L436.69 86.1C446.77 76 464 83.16 464 97.42z" fill="currentColor"/>';
 
 /**
- * Injects two native-styled horizontal poster bars directly under "Continue watching"
+ * Injects two 1:1 native-styled catalog rows directly under "Continue watching"
  * on Stremio Web's Home board (`#/`):
  * 1. **Watchlist** (synced live from `StremioDataService`)
  * 2. **Recommended For You** (personalized AniList + Cinemeta suggestions)
+ *
+ * Uses Stremio Web's own live CSS module classes extracted directly from a loaded
+ * native `MetaRow` on the page, so spacing, poster dimensions, responsive column counts,
+ * typography, hover outlines, and custom themes match Stremio 1:1.
  */
 export class HomeBoardRows {
   private settings: AppSettings;
   private library: StremioLibrarySnapshot;
   private recs: RecommendationResponse | null = null;
   private recsLoading = false;
+  private recOffset = 0;
 
   private watchlistHost: HTMLDivElement | null = null;
-  private watchlistShadow: ShadowRoot | null = null;
   private recsHost: HTMLDivElement | null = null;
-  private recsShadow: ShadowRoot | null = null;
+  private lastWatchlistSig = '';
+  private lastRecsSig = '';
 
   private observer: MutationObserver | null = null;
   private ensureTimer: number | null = null;
@@ -242,6 +99,8 @@ export class HomeBoardRows {
       prev.showWatchlistRow !== next.home.showWatchlistRow ||
       prev.showRecommendedRow !== next.home.showRecommendedRow
     ) {
+      this.lastWatchlistSig = '';
+      this.lastRecsSig = '';
       this.ensureInjected();
     }
   }
@@ -249,11 +108,10 @@ export class HomeBoardRows {
   setLibrary(snapshot: StremioLibrarySnapshot): void {
     const prevCount = this.library.watchlist.length;
     this.library = snapshot;
-    this.renderWatchlist();
+    this.scheduleEnsure();
     if (!this.recs || Math.abs(snapshot.watchlist.length - prevCount) > 0) {
       void this.loadPersonalizedRecs();
     }
-    this.scheduleEnsure();
   }
 
   private readonly onRouteChange = () => {
@@ -271,48 +129,107 @@ export class HomeBoardRows {
   private async loadPersonalizedRecs(): Promise<void> {
     if (this.recsLoading || !this.settings.home.showRecommendedRow) return;
     this.recsLoading = true;
+    this.scheduleEnsure();
     try {
       this.recs = await this.bridge.getPersonalizedRecommendations();
-      this.renderRecommended();
     } catch {
       // Non-fatal
     } finally {
       this.recsLoading = false;
+      this.scheduleEnsure();
     }
+  }
+
+  /**
+   * Reads the live CSS module class names from an already-rendered native Stremio
+   * poster catalog row (`Popular - Movie`, `Popular - Series`, etc.) so our injected
+   * rows match Stremio 1:1 even across Stremio Web updates and custom themes.
+   */
+  private extractNativeRowClasses(board: HTMLElement): NativeRowClasses | null {
+    const nativeRows = Array.from(
+      board.querySelectorAll<HTMLElement>('[class*="meta-row-container-"]:not([data-se-home-row])'),
+    );
+
+    // Prefer a standard poster catalog row (not Continue Watching, which has play overlays)
+    const sampleRow =
+      nativeRows.find((r) => {
+        const title = r.querySelector('[class*="title-"]')?.textContent ?? '';
+        return (
+          !/continue\s+watching/i.test(title) &&
+          Boolean(r.querySelector('[class*="meta-item-container-"]')) &&
+          Boolean(r.querySelector('[class*="poster-image-"]')) &&
+          Boolean(r.querySelector('[class*="see-all-container-"]'))
+        );
+      }) ??
+      nativeRows.find(
+        (r) =>
+          Boolean(r.querySelector('[class*="meta-item-container-"]')) &&
+          Boolean(r.querySelector('[class*="poster-image-"]')),
+      );
+
+    if (!sampleRow) return null;
+
+    const header = sampleRow.querySelector<HTMLElement>('[class*="header-container-"]');
+    const titleContainer = sampleRow.querySelector<HTMLElement>('[class*="title-container-"]');
+    const titleEl = titleContainer?.querySelector<HTMLElement>('[class*="title-"]');
+    const seeAll =
+      sampleRow.querySelector<HTMLElement>('[class*="see-all-container-"]') ??
+      board.querySelector<HTMLElement>('[class*="see-all-container-"]');
+    const seeAllLabel = seeAll?.querySelector<HTMLElement>('[class*="label-"]');
+    const seeAllIcon = seeAll?.querySelector<SVGElement>('[class*="icon-"]');
+    const itemsContainer = sampleRow.querySelector<HTMLElement>('[class*="meta-items-container-"]');
+    const metaItem = itemsContainer?.querySelector<HTMLElement>('[class*="meta-item-container-"]');
+    const metaItemLink = metaItem?.querySelector<HTMLElement>('[class*="meta-item-link-"]');
+    const posterContainer = metaItem?.querySelector<HTMLElement>('[class*="poster-container-"]');
+    const posterImageLayer = metaItem?.querySelector<HTMLElement>('[class*="poster-image-layer-"]');
+    const posterImage = metaItem?.querySelector<HTMLElement>('[class*="poster-image-"]:not([class*="poster-image-layer-"])');
+    const titleBarContainer = metaItem?.querySelector<HTMLElement>('[class*="title-bar-container-"]');
+    const titleLabel = metaItem?.querySelector<HTMLElement>('[class*="title-label-"]');
+
+    if (!header || !itemsContainer || !metaItem || !posterContainer || !titleLabel) {
+      return null;
+    }
+
+    // Deduplicate classes on sampleRow & metaItem and strip transient animation class
+    const dedupe = (cls: string) =>
+      Array.from(new Set(cls.split(/\s+/).filter((c) => c && c !== 'animation-fade-in'))).join(' ');
+
+    return {
+      rowClass: dedupe(sampleRow.className),
+      headerClass: header.className,
+      titleContainerClass: titleContainer?.className ?? '',
+      titleClass: titleEl?.className ?? '',
+      seeAllClass: seeAll?.className ?? '',
+      seeAllLabelClass: seeAllLabel?.className ?? '',
+      seeAllIconClass: seeAllIcon?.getAttribute('class') ?? '',
+      itemsContainerClass: itemsContainer.className,
+      metaItemClass: dedupe(metaItem.className),
+      metaItemLinkClass: metaItemLink?.className ?? '',
+      posterContainerClass: posterContainer.className,
+      posterImageLayerClass: posterImageLayer?.className ?? '',
+      posterImageClass: posterImage?.className ?? '',
+      titleBarContainerClass: titleBarContainer?.className ?? '',
+      titleLabelClass: titleLabel.className,
+    };
   }
 
   private findAnchorPoint(): {
     board: HTMLElement;
     afterNode: Element | null;
-    padLeft: string;
-    padRight: string;
   } | null {
-    // Anchor directly off the real scrollable board rows container (parent of `.board-row-*`),
-    // NEVER the outer `board-content-container-*` nav shell!
-    const firstBoardRow = document.querySelector<HTMLElement>('[class*="board-row-"]');
+    // Anchor directly off the real scrollable board rows container (parent of native `.board-row-*`),
+    // NEVER our own injected rows and NEVER the outer `board-content-container-*` nav shell.
+    const firstBoardRow = document.querySelector<HTMLElement>(
+      '[class*="board-row-"]:not([data-se-home-row])',
+    );
     const board = firstBoardRow?.parentElement;
     if (!board || !firstBoardRow) return null;
 
-    const rowStyle = window.getComputedStyle(firstBoardRow);
-    const padLeft =
-      rowStyle.paddingLeft && rowStyle.paddingLeft !== '0px'
-        ? rowStyle.paddingLeft
-        : rowStyle.marginLeft && rowStyle.marginLeft !== '0px'
-          ? rowStyle.marginLeft
-          : '24px';
-    const padRight =
-      rowStyle.paddingRight && rowStyle.paddingRight !== '0px'
-        ? rowStyle.paddingRight
-        : rowStyle.marginRight && rowStyle.marginRight !== '0px'
-          ? rowStyle.marginRight
-          : '24px';
-
     const children = Array.from(board.children).filter(
-      (el) => el.id !== 'se-home-watchlist-row' && el.id !== 'se-home-recommended-row',
+      (el) => !el.hasAttribute('data-se-home-row'),
     );
     if (children.length === 0) return null;
 
-    // Locate the "Continue watching" row specifically
     const continueRow = children.find((row) => {
       const titleEl = row.querySelector('[class*="title-"]');
       const txt = (titleEl?.textContent ?? row.textContent ?? '').slice(0, 100);
@@ -320,17 +237,13 @@ export class HomeBoardRows {
     });
 
     if (continueRow) {
-      return { board, afterNode: continueRow, padLeft, padRight };
+      return { board, afterNode: continueRow };
     }
 
-    // Fallback when no Continue Watching row exists: insert directly before the first catalog row
-    // (which keeps us BELOW the Hero Banner if one exists!)
     const firstCatalogRow = children.find((row) => /board-row-/i.test(row.className));
     return {
       board,
       afterNode: firstCatalogRow?.previousElementSibling ?? null,
-      padLeft,
-      padRight,
     };
   }
 
@@ -344,179 +257,182 @@ export class HomeBoardRows {
     const anchor = this.findAnchorPoint();
     if (!anchor) return;
 
-    const { board, afterNode, padLeft, padRight } = anchor;
+    const { board, afterNode } = anchor;
+    const tpl = this.extractNativeRowClasses(board);
+    if (!tpl) return;
 
     // 1. Watchlist Row
     if (this.settings.home.showWatchlistRow && this.library.watchlist.length > 0) {
       if (!this.watchlistHost) {
         this.watchlistHost = document.createElement('div');
         this.watchlistHost.id = 'se-home-watchlist-row';
-        this.watchlistShadow = this.watchlistHost.attachShadow({ mode: 'open' });
+        this.watchlistHost.dataset.seHomeRow = 'watchlist';
       }
-      this.watchlistHost.style.paddingLeft = padLeft;
-      this.watchlistHost.style.paddingRight = padRight;
-      if (this.watchlistHost.parentElement !== board) {
+      if (this.watchlistHost.className !== tpl.rowClass) {
+        this.watchlistHost.className = tpl.rowClass;
+      }
+      const needsMove =
+        this.watchlistHost.parentElement !== board ||
+        (afterNode ? this.watchlistHost.previousElementSibling !== afterNode : false);
+      if (needsMove) {
         if (afterNode) {
           afterNode.insertAdjacentElement('afterend', this.watchlistHost);
         } else {
           board.insertAdjacentElement('afterbegin', this.watchlistHost);
         }
       }
-      this.renderWatchlist();
+      this.renderWatchlist(tpl);
     } else {
       this.watchlistHost?.remove();
     }
 
     // 2. Recommended For You Row (right under Watchlist, or under Continue Watching if Watchlist hidden)
-    if (this.settings.home.showRecommendedRow) {
+    const recItems = this.recs?.items ?? [];
+    if (this.settings.home.showRecommendedRow && recItems.length > 0) {
       if (!this.recsHost) {
         this.recsHost = document.createElement('div');
         this.recsHost.id = 'se-home-recommended-row';
-        this.recsShadow = this.recsHost.attachShadow({ mode: 'open' });
+        this.recsHost.dataset.seHomeRow = 'recommended';
       }
-      this.recsHost.style.paddingLeft = padLeft;
-      this.recsHost.style.paddingRight = padRight;
+      if (this.recsHost.className !== tpl.rowClass) {
+        this.recsHost.className = tpl.rowClass;
+      }
       const prevSibling =
         this.watchlistHost && this.watchlistHost.parentElement === board
           ? this.watchlistHost
           : afterNode;
-      if (this.recsHost.parentElement !== board) {
+      const needsRecMove =
+        this.recsHost.parentElement !== board ||
+        (prevSibling ? this.recsHost.previousElementSibling !== prevSibling : false);
+      if (needsRecMove) {
         if (prevSibling) {
           prevSibling.insertAdjacentElement('afterend', this.recsHost);
         } else {
           board.insertAdjacentElement('afterbegin', this.recsHost);
         }
       }
-      this.renderRecommended();
+      this.renderRecommended(tpl, recItems);
     } else {
       this.recsHost?.remove();
     }
   }
 
-  private renderWatchlist(): void {
-    if (!this.watchlistShadow) return;
-    const items = this.library.watchlist.slice(0, 30);
-    if (items.length === 0) return;
+  private renderWatchlist(tpl: NativeRowClasses): void {
+    if (!this.watchlistHost) return;
+    const items = this.library.watchlist.slice(0, MAX_ROW_ITEMS);
+    const sig = `${tpl.rowClass}|${items.map((i) => `${i.id}:${i.poster ?? ''}`).join(',')}`;
+    if (sig === this.lastWatchlistSig) return;
+    this.lastWatchlistSig = sig;
 
-    const cardsHtml = items.map((item) => this.renderLibraryCard(item)).join('');
-    this.watchlistShadow.innerHTML = `
-      <style>${ROW_STYLES}</style>
-      <div class="row-wrap">
-        <div class="row-head">
-          <div class="row-title-group">
-            <span class="row-title">Watchlist</span>
-            <span class="row-pill">${this.library.watchlist.length}</span>
-          </div>
-          <div class="row-actions">
-            <button class="nav-btn" data-scroll="-520" title="Scroll left">‹</button>
-            <button class="nav-btn" data-scroll="520" title="Scroll right">›</button>
-            <button class="see-all" data-see-all>See All ›</button>
-          </div>
+    const cardsHtml = this.renderNativeCards(
+      tpl,
+      items.map((item: StremioLibraryItem) => ({
+        id: item.id,
+        type: item.type || 'movie',
+        name: item.name,
+        poster: item.poster,
+        tooltip: item.name,
+      })),
+    );
+
+    this.watchlistHost.innerHTML = `
+      <div class="${escapeHtml(tpl.headerClass)}">
+        <div class="${escapeHtml(tpl.titleContainerClass)}">
+          <div class="${escapeHtml(tpl.titleClass)}" title="Watchlist">Watchlist</div>
         </div>
-        <div class="scroller">${cardsHtml}</div>
+        <a tabindex="-1" title="See All" class="${escapeHtml(tpl.seeAllClass)}" href="#/library">
+          <div class="${escapeHtml(tpl.seeAllLabelClass)}">See All</div>
+          <svg class="${escapeHtml(tpl.seeAllIconClass)}" viewBox="0 0 512 512">${CHEVRON_SVG_PATH}</svg>
+        </a>
+      </div>
+      <div class="${escapeHtml(tpl.itemsContainerClass)}">
+        ${cardsHtml}
       </div>
     `;
-    this.bindRowEvents(this.watchlistShadow, () => {
-      window.location.hash = '#/library';
+  }
+
+  private renderRecommended(tpl: NativeRowClasses, allItems: RecommendationItem[]): void {
+    if (!this.recsHost) return;
+    const start = allItems.length > MAX_ROW_ITEMS ? this.recOffset % allItems.length : 0;
+    const rotated =
+      start === 0 ? allItems : [...allItems.slice(start), ...allItems.slice(0, start)];
+    const items = rotated.slice(0, MAX_ROW_ITEMS);
+    const sig = `${tpl.rowClass}|${this.recsLoading}|${start}|${items.map((i) => `${i.id}:${i.poster ?? ''}`).join(',')}`;
+    if (sig === this.lastRecsSig) return;
+    this.lastRecsSig = sig;
+
+    const cardsHtml = this.renderNativeCards(
+      tpl,
+      items.map((item) => ({
+        id: item.id,
+        type: item.type || 'movie',
+        name: item.name,
+        poster: item.poster,
+        tooltip: item.reason ? `${item.name} — ${item.reason}` : item.name,
+      })),
+    );
+
+    this.recsHost.innerHTML = `
+      <div class="${escapeHtml(tpl.headerClass)}">
+        <div class="${escapeHtml(tpl.titleContainerClass)}">
+          <div class="${escapeHtml(tpl.titleClass)}" title="Recommended For You">Recommended For You</div>
+        </div>
+        <a tabindex="-1" title="Show more recommendations" class="${escapeHtml(tpl.seeAllClass)}" href="javascript:void(0)" data-se-refresh>
+          <div class="${escapeHtml(tpl.seeAllLabelClass)}">${this.recsLoading ? 'Refreshing...' : 'Refresh'}</div>
+          <svg class="${escapeHtml(tpl.seeAllIconClass)}" viewBox="0 0 512 512">${REFRESH_SVG_PATH}</svg>
+        </a>
+      </div>
+      <div class="${escapeHtml(tpl.itemsContainerClass)}">
+        ${cardsHtml}
+      </div>
+    `;
+
+    this.recsHost.querySelector('[data-se-refresh]')?.addEventListener('click', (e) => {
+      e.preventDefault();
+      if (allItems.length > MAX_ROW_ITEMS) {
+        this.recOffset = (this.recOffset + MAX_ROW_ITEMS) % allItems.length;
+        this.renderRecommended(tpl, allItems);
+      } else {
+        void this.loadPersonalizedRecs();
+      }
     });
   }
 
-  private renderRecommended(): void {
-    if (!this.recsShadow) return;
-    const items = this.recs?.items ?? [];
+  private renderNativeCards(
+    tpl: NativeRowClasses,
+    items: Array<{ id: string; type: string; name: string; poster?: string; tooltip: string }>,
+  ): string {
+    const cards = items.map((item) => {
+      const href = `#/detail/${encodeURIComponent(item.type)}/${encodeURIComponent(item.id)}`;
+      const posterHtml = item.poster
+        ? `<img class="${escapeHtml(tpl.posterImageClass)}" src="${escapeHtml(item.poster)}" alt=" " loading="lazy">`
+        : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:12px;text-align:center;font-size:0.9rem;font-weight:600;color:rgba(255,255,255,0.65);">${escapeHtml(item.name)}</div>`;
 
-    const bodyHtml =
-      items.length === 0
-        ? `<div class="muted-empty">${this.recsLoading ? 'Finding recommendations based on your library...' : 'Watch or add titles to your library to personalize recommendations.'}</div>`
-        : `<div class="scroller">${items
-            .map(
-              (item) => `
-          <div class="card" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
-            <div class="poster-box">
-              ${
-                item.poster
-                  ? `<img class="poster-img" src="${escapeHtml(item.poster)}" alt="${escapeHtml(item.name)}" loading="lazy" />`
-                  : `<div class="poster-fallback">${escapeHtml(item.name)}</div>`
-              }
-              <span class="tag-tl">${escapeHtml(item.type === 'movie' ? 'Movie' : 'Series')}</span>
-              ${item.imdbRating ? `<span class="tag-tr">★ ${escapeHtml(item.imdbRating)}</span>` : ''}
+      return `
+        <div class="${escapeHtml(tpl.metaItemClass)}">
+          <a tabindex="0" title="${escapeHtml(item.tooltip)}" id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemLinkClass)}" href="${href}">
+            <div class="${escapeHtml(tpl.posterContainerClass)}">
+              <div class="${escapeHtml(tpl.posterImageLayerClass)}">
+                ${posterHtml}
+              </div>
             </div>
-            <div class="card-title" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
-            <div class="card-sub" title="${escapeHtml(item.reason)}">${escapeHtml(item.reason)}</div>
-          </div>
-        `,
-            )
-            .join('')}</div>`;
-
-    this.recsShadow.innerHTML = `
-      <style>${ROW_STYLES}</style>
-      <div class="row-wrap">
-        <div class="row-head">
-          <div class="row-title-group">
-            <span class="row-title">Recommended For You</span>
-            <span class="row-pill">${escapeHtml(this.recs?.sourceLabel || 'Personalized')}</span>
-          </div>
-          <div class="row-actions">
-            <button class="nav-btn" data-scroll="-520" title="Scroll left">‹</button>
-            <button class="nav-btn" data-scroll="520" title="Scroll right">›</button>
-            <button class="see-all" data-refresh>Refresh</button>
-          </div>
+            <div class="${escapeHtml(tpl.titleBarContainerClass)}">
+              <div class="${escapeHtml(tpl.titleLabelClass)}">${escapeHtml(item.name)}</div>
+            </div>
+          </a>
         </div>
-        ${bodyHtml}
-      </div>
-    `;
-    this.bindRowEvents(this.recsShadow);
-    this.recsShadow.querySelector('[data-refresh]')?.addEventListener('click', () => {
-      void this.loadPersonalizedRecs();
+      `;
     });
-  }
 
-  private renderLibraryCard(item: StremioLibraryItem): string {
-    const pct = item.state.progressPercent > 0 ? Math.min(100, item.state.progressPercent) : 0;
-    const sub =
-      item.state.season !== undefined && item.state.episode !== undefined
-        ? `S${String(item.state.season).padStart(2, '0')}E${String(item.state.episode).padStart(2, '0')}`
-        : item.type === 'movie'
-          ? 'Movie'
-          : 'Series';
+    // Pad to MAX_ROW_ITEMS with invisible native-flex spacers so fewer than 10 items
+    // keep the exact same poster width & alignment as full native Stremio rows.
+    for (let i = items.length; i < MAX_ROW_ITEMS; i++) {
+      cards.push(
+        `<div class="${escapeHtml(tpl.metaItemClass)}" style="visibility:hidden;pointer-events:none;" aria-hidden="true"></div>`,
+      );
+    }
 
-    return `
-      <div class="card" data-open-type="${escapeHtml(item.type || 'movie')}" data-open-id="${escapeHtml(item.id)}">
-        <div class="poster-box">
-          ${
-            item.poster
-              ? `<img class="poster-img" src="${escapeHtml(item.poster)}" alt="${escapeHtml(item.name)}" loading="lazy" />`
-              : `<div class="poster-fallback">${escapeHtml(item.name)}</div>`
-          }
-          <span class="tag-tl">${escapeHtml(item.type === 'movie' ? 'Movie' : 'Series')}</span>
-          ${pct > 0 ? `<div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>` : ''}
-        </div>
-        <div class="card-title" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
-        <div class="card-sub">${escapeHtml(sub)}</div>
-      </div>
-    `;
-  }
-
-  private bindRowEvents(shadow: ShadowRoot, onSeeAll?: () => void): void {
-    const scroller = shadow.querySelector<HTMLElement>('.scroller');
-    for (const btn of Array.from(shadow.querySelectorAll<HTMLElement>('[data-scroll]'))) {
-      btn.addEventListener('click', () => {
-        const delta = Number(btn.dataset.scroll || 0);
-        scroller?.scrollBy({ left: delta, behavior: 'smooth' });
-      });
-    }
-    if (onSeeAll) {
-      shadow.querySelector('[data-see-all]')?.addEventListener('click', onSeeAll);
-    }
-    for (const card of Array.from(shadow.querySelectorAll<HTMLElement>('[data-open-id]'))) {
-      card.addEventListener('click', () => {
-        const type = card.dataset.openType || 'movie';
-        const id = card.dataset.openId;
-        if (id) {
-          window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
-        }
-      });
-    }
+    return cards.join('');
   }
 
   dispose(): void {
