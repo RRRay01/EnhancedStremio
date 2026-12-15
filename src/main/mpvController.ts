@@ -148,6 +148,7 @@ export class MpvController {
   private activeMediaUrl: string | null = null;
   private activeRawUrl: string | null = null;
   private activeLoadArgs: string[] | null = null;
+  private activeExternalSubUrl: string | null = null;
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
@@ -426,24 +427,89 @@ export class MpvController {
     });
   }
 
-  getActiveMediaInfo(): { mediaUrl: string | null; hasEmbeddedSubs: boolean } {
+  getActiveMediaInfo(): {
+    mediaUrl: string | null;
+    hasEmbeddedSubs: boolean;
+    embeddedSubStreamIndex: number;
+    externalSubUrl: string | null;
+    selectedSubIsEmbedded: boolean;
+    currentTimeSec: number;
+  } {
     if (!this.ctx || !this.hasActiveFile) {
-      return { mediaUrl: null, hasEmbeddedSubs: false };
+      return {
+        mediaUrl: null,
+        hasEmbeddedSubs: false,
+        embeddedSubStreamIndex: 0,
+        externalSubUrl: null,
+        selectedSubIsEmbedded: false,
+        currentTimeSec: 0,
+      };
     }
     const url = this.activeMediaUrl || this.getPropString('path');
+    const timePosRaw = this.getPropString('time-pos');
+    const currentTimeSec =
+      timePosRaw !== null && Number.isFinite(Number(timePosRaw))
+        ? Math.max(0, Number(timePosRaw))
+        : this.lastPlaybackState.currentTime;
+
     let hasEmbeddedSubs = false;
-    const rawTracks = this.lastEmittedRaw.get('track-list') ?? this.getPropString('track-list');
+    let embeddedSubStreamIndex = 0;
+    let externalSubUrl: string | null = null;
+    let selectedSubIsEmbedded = false;
+
+    const rawTracks = this.getPropString('track-list') ?? this.lastEmittedRaw.get('track-list');
     if (rawTracks) {
       try {
-        const parsed = JSON.parse(rawTracks) as Array<{ type?: string; external?: boolean }>;
+        const parsed = JSON.parse(rawTracks) as Array<{
+          type?: string;
+          external?: boolean;
+          selected?: boolean;
+          codec?: string;
+          'external-filename'?: string;
+        }>;
         if (Array.isArray(parsed)) {
-          hasEmbeddedSubs = parsed.some((t) => t.type === 'sub' && !t.external);
+          const embeddedSubs = parsed.filter((t) => t.type === 'sub' && !t.external);
+          const bitmapRe = /pgs|dvd_subtitle|dvb_subtitle|xsub|vobsub|bitmap/i;
+          const textIdx = embeddedSubs.findIndex((t) => !bitmapRe.test(t.codec ?? ''));
+          if (textIdx >= 0) {
+            hasEmbeddedSubs = true;
+            embeddedSubStreamIndex = textIdx;
+          }
+
+          const selectedSub = parsed.find((t) => t.type === 'sub' && t.selected);
+          if (selectedSub) {
+            if (selectedSub.external) {
+              externalSubUrl =
+                (typeof selectedSub['external-filename'] === 'string' &&
+                  selectedSub['external-filename'].trim()) ||
+                this.activeExternalSubUrl;
+            } else {
+              selectedSubIsEmbedded = true;
+            }
+          } else {
+            const anyExternal = parsed.find((t) => t.type === 'sub' && t.external);
+            if (anyExternal && typeof anyExternal['external-filename'] === 'string') {
+              externalSubUrl = anyExternal['external-filename'].trim() || this.activeExternalSubUrl;
+            }
+          }
         }
       } catch {
         // Ignore malformed track list
       }
     }
-    return { mediaUrl: url, hasEmbeddedSubs };
+
+    if (!externalSubUrl && !selectedSubIsEmbedded && this.activeExternalSubUrl) {
+      externalSubUrl = this.activeExternalSubUrl;
+    }
+
+    return {
+      mediaUrl: url,
+      hasEmbeddedSubs,
+      embeddedSubStreamIndex,
+      externalSubUrl,
+      selectedSubIsEmbedded,
+      currentTimeSec,
+    };
   }
 
   handleShellMessage(rawMessage: string): void {
@@ -574,6 +640,7 @@ export class MpvController {
             const rawUrl = cmdArgs[1];
             this.activeRawUrl = rawUrl;
             this.activeLoadArgs = [...cmdArgs];
+            this.activeExternalSubUrl = null;
             this.retriedDirectFallback = false;
             if (/\/hlsv2\//i.test(rawUrl)) {
               this.streamMode = 'hlsv2';
@@ -603,11 +670,16 @@ export class MpvController {
             loadId: this.loadId,
             ready: false,
           });
+        } else if (cmdName === 'sub-add') {
+          if (cmdArgs[1] && /^https?:\/\//i.test(cmdArgs[1])) {
+            this.activeExternalSubUrl = cmdArgs[1];
+          }
         } else if (cmdName === 'stop') {
           this.callbacks.onPlaybackStopped?.();
           this.activeMediaUrl = null;
           this.activeRawUrl = null;
           this.activeLoadArgs = null;
+          this.activeExternalSubUrl = null;
           this.retriedDirectFallback = false;
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;

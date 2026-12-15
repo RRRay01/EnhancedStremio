@@ -752,20 +752,9 @@ export class EnhancedPanel {
       );
     }
 
-    const subtitleText = this.subtitleFixer?.getCapturedSubtitleText();
-    if (!subtitleText) {
-      const res: SubtitleSyncResult = {
-        ok: false,
-        offsetSec: 0,
-        confidence: 0,
-        method: 'none',
-        matchedCues: 0,
-        message: 'Load an external subtitle (e.g. SubSource / SubDL / OpenSubtitles) first.',
-      };
-      this.lastSubSyncResult = res;
-      if (this.isOpen && this.activeTab === 'now') this.renderTab();
-      return res;
-    }
+    // In HTML5 mode, subtitleFixer captures external subtitle text;
+    // in native libmpv mode, Main Process fetches the active external subtitle URL directly from libmpv.
+    const subtitleText = this.subtitleFixer?.getCapturedSubtitleText() ?? '';
 
     this.subSyncRunning = true;
     if (this.isOpen && this.activeTab === 'now') this.renderTab();
@@ -779,6 +768,7 @@ export class EnhancedPanel {
       this.lastSubSyncResult = res;
       if (res.ok) {
         this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
+        void this.bridge.mpvSetSubDelay(res.offsetSec);
       }
       return res;
     } catch (err) {

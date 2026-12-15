@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import * as http from 'node:http';
+import * as https from 'node:https';
 import { join } from 'node:path';
+import { gunzipSync, inflateSync } from 'node:zlib';
 import {
   findBestSyncOffset,
   parseFfmpegSilenceDetect,
@@ -22,6 +25,104 @@ export function findLocalFfmpegPath(): string | null {
     if (existsSync(p)) return p;
   }
   return null;
+}
+
+const ipv4HttpAgent = new http.Agent({ keepAlive: true, family: 4 });
+const ipv4HttpsAgent = new https.Agent({ keepAlive: true, family: 4 });
+
+/**
+ * Downloads an external subtitle file (SRT / WebVTT / ASS) over IPv4-first HTTP(S),
+ * following redirects and transparently decompressing gzip/deflate responses.
+ */
+function fetchExternalSubtitleText(rawUrl: string, redirectsLeft = 5): Promise<string | null> {
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      resolve(null);
+      return;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      resolve(null);
+      return;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    let settled = false;
+    const done = (val: string | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const req = lib.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
+        headers: {
+          'User-Agent': 'Stremio/5.0',
+          'Accept-Encoding': 'gzip, deflate',
+        },
+        timeout: 10_000,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          try {
+            const nextUrl = new URL(res.headers.location, parsed).toString();
+            void fetchExternalSubtitleText(nextUrl, redirectsLeft - 1).then(done);
+          } catch {
+            done(null);
+          }
+          return;
+        }
+        if (status < 200 || status >= 300) {
+          res.resume();
+          done(null);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const MAX_BYTES = 5 * 1024 * 1024;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.length;
+          if (total <= MAX_BYTES) {
+            chunks.push(chunk);
+          } else {
+            res.destroy();
+          }
+        });
+        res.on('end', () => {
+          try {
+            let buf: Buffer = Buffer.concat(chunks);
+            const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+            if (enc.includes('gzip') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+              buf = gunzipSync(buf);
+            } else if (enc.includes('deflate')) {
+              buf = inflateSync(buf);
+            }
+            const text = buf.toString('utf8');
+            done(text.length > 40 ? text : null);
+          } catch {
+            done(null);
+          }
+        });
+        res.on('error', () => done(null));
+      },
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      done(null);
+    });
+    req.on('error', () => done(null));
+    req.end();
+  });
 }
 
 function runFfmpegCapture(
@@ -60,10 +161,10 @@ function runFfmpegCapture(
     }, timeoutMs);
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      if (outChunks.length < 256) outChunks.push(chunk);
+      if (outChunks.length < 2048) outChunks.push(chunk);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      if (errChunks.length < 256) errChunks.push(chunk);
+      if (errChunks.length < 2048) errChunks.push(chunk);
     });
     child.on('error', () => finish(-1));
     child.on('close', (code) => finish(code));
@@ -73,16 +174,23 @@ function runFfmpegCapture(
 export interface ActiveSyncMediaSource {
   mediaUrl: string | null;
   hasEmbeddedSubs: boolean;
+  embeddedSubStreamIndex?: number;
+  externalSubUrl?: string | null;
+  selectedSubIsEmbedded?: boolean;
+  currentTimeSec?: number;
 }
 
 /**
  * Local Auto-Sync Subtitles service using Stremio's bundled `ffmpeg.exe` + `LocalStreamProxy`.
  *
  * Strategy:
- * 1. Fast path (~1-2s, +-50ms accuracy): If the playing MKV has ANY embedded subtitle track,
- *    extract its timestamps and cross-correlate speech intervals across languages.
- * 2. Audio fallback (~3-5s, +-150ms accuracy): If no embedded subtitle track exists,
- *    run `ffmpeg -af silencedetect` on a 3-minute window around `currentTimeSec` and correlate.
+ * 1. Resolve external subtitle text from the renderer (HTML5 mode) OR directly from `libmpv`'s
+ *    active external subtitle track URL (native `libmpv` mode).
+ * 2. Fast path (~2-5s, +-50ms accuracy): Fast-seek (`-ss` + `-copyts`) a 75s window around the
+ *    current playback position, extract an embedded text subtitle track, and cross-correlate
+ *    speech intervals across languages.
+ * 3. Audio fallback (~3-6s, +-150ms accuracy): If no embedded text subtitle track exists,
+ *    run `ffmpeg -af silencedetect` on a 75s window around `currentTimeSec` and correlate.
  */
 export class SubtitleSyncService {
   private readonly ffmpegPath: string | null;
@@ -95,7 +203,41 @@ export class SubtitleSyncService {
     request: SubtitleSyncRequest,
     overrideSource?: ActiveSyncMediaSource,
   ): Promise<SubtitleSyncResult> {
-    const targetIntervals = parseSubtitleIntervals(request.subtitleText);
+    const source = overrideSource ?? this.getActiveMediaSource();
+    if (!source.mediaUrl) {
+      return {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: 'Start playing a video first to auto-sync subtitles.',
+      };
+    }
+
+    let subtitleText =
+      typeof request.subtitleText === 'string' && request.subtitleText.trim().length > 40
+        ? request.subtitleText
+        : null;
+
+    if (!subtitleText && source.externalSubUrl) {
+      subtitleText = await fetchExternalSubtitleText(source.externalSubUrl);
+    }
+
+    if (!subtitleText) {
+      return {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: source.selectedSubIsEmbedded
+          ? 'The active subtitle is embedded in the video (already synced). Select an external subtitle first.'
+          : 'Load an external subtitle (e.g. SubSource / SubDL / OpenSubtitles) first.',
+      };
+    }
+
+    const targetIntervals = parseSubtitleIntervals(subtitleText);
     if (targetIntervals.length < 5) {
       return {
         ok: false,
@@ -118,74 +260,78 @@ export class SubtitleSyncService {
       };
     }
 
-    const source = overrideSource ?? this.getActiveMediaSource();
-    if (!source.mediaUrl) {
-      return {
-        ok: false,
-        offsetSec: 0,
-        confidence: 0,
-        method: 'none',
-        matchedCues: 0,
-        message: 'Start playing a video first to auto-sync subtitles.',
-      };
-    }
+    const rawCurrent =
+      Number.isFinite(request.currentTimeSec) && request.currentTimeSec > 0
+        ? request.currentTimeSec
+        : (source.currentTimeSec ?? 0);
+    const current = Number.isFinite(rawCurrent) ? Math.max(0, rawCurrent) : 0;
+    const windowDuration = 75;
+    const primaryStart = Math.max(0, Math.floor(current - 15));
 
     // Method 1: Fast embedded-subtitle cross-correlation (works across ANY languages!)
     if (source.hasEmbeddedSubs) {
-      const extracted = await runFfmpegCapture(
-        this.ffmpegPath,
-        [
-          '-nostdin',
-          '-loglevel',
-          'error',
-          '-i',
-          source.mediaUrl,
-          '-map',
-          '0:s:0',
-          '-t',
-          '900',
-          '-f',
-          'srt',
-          'pipe:1',
-        ],
-        9000,
-      );
+      const subIdx = source.embeddedSubStreamIndex ?? 0;
+      const candidateStarts = primaryStart < 180 ? [primaryStart, 180] : [primaryStart];
 
-      const refIntervals = parseSubtitleIntervals(extracted.stdout);
-      if (refIntervals.length >= 5) {
-        const result = findBestSyncOffset(refIntervals, targetIntervals, {
-          stepSec: 0.05,
-          maxOffsetSec: 30,
-        });
-        if (result.confidence >= 0.25) {
-          const sign = result.offsetSec >= 0 ? '+' : '';
-          return {
-            ok: true,
-            offsetSec: result.offsetSec,
-            confidence: result.confidence,
-            method: 'embedded-reference',
-            matchedCues: result.matchedCues,
-            message: `Synced ${sign}${result.offsetSec.toFixed(2)}s (${Math.round(result.confidence * 100)}% match via embedded track)`,
-          };
+      for (const winStart of candidateStarts) {
+        const extracted = await runFfmpegCapture(
+          this.ffmpegPath,
+          [
+            '-nostdin',
+            '-loglevel',
+            'error',
+            '-ss',
+            String(winStart),
+            '-copyts',
+            '-i',
+            source.mediaUrl,
+            '-t',
+            String(windowDuration),
+            '-vn',
+            '-an',
+            '-map',
+            `0:s:${subIdx}`,
+            '-f',
+            'srt',
+            'pipe:1',
+          ],
+          20_000,
+        );
+
+        const refIntervals = parseSubtitleIntervals(extracted.stdout);
+        if (refIntervals.length >= 5) {
+          const result = findBestSyncOffset(refIntervals, targetIntervals, {
+            stepSec: 0.05,
+            maxOffsetSec: 30,
+            windowStartSec: winStart,
+            windowEndSec: winStart + windowDuration,
+          });
+          if (result.confidence >= 0.25) {
+            const sign = result.offsetSec >= 0 ? '+' : '';
+            return {
+              ok: true,
+              offsetSec: result.offsetSec,
+              confidence: result.confidence,
+              method: 'embedded-reference',
+              matchedCues: result.matchedCues,
+              message: `Synced ${sign}${result.offsetSec.toFixed(2)}s (${Math.round(result.confidence * 100)}% match via embedded track)`,
+            };
+          }
         }
       }
     }
 
     // Method 2: Audio speech/silence cross-correlation fallback
-    const current = Number.isFinite(request.currentTimeSec) ? Math.max(0, request.currentTimeSec) : 0;
-    const windowDuration = 180;
-    const windowStart = Math.max(0, Math.floor(current - 45));
-
     const audioRun = await runFfmpegCapture(
       this.ffmpegPath,
       [
         '-nostdin',
         '-ss',
-        String(windowStart),
-        '-t',
-        String(windowDuration),
+        String(primaryStart),
         '-i',
         source.mediaUrl,
+        '-t',
+        String(windowDuration),
         '-vn',
         '-sn',
         '-af',
@@ -194,12 +340,12 @@ export class SubtitleSyncService {
         'null',
         '-',
       ],
-      12000,
+      20_000,
     );
 
     const speechIntervals = parseFfmpegSilenceDetect(
       audioRun.stderr,
-      windowStart,
+      primaryStart,
       windowDuration,
     );
 
@@ -207,8 +353,8 @@ export class SubtitleSyncService {
       const result = findBestSyncOffset(speechIntervals, targetIntervals, {
         stepSec: 0.1,
         maxOffsetSec: 20,
-        windowStartSec: windowStart,
-        windowEndSec: windowStart + windowDuration,
+        windowStartSec: primaryStart,
+        windowEndSec: primaryStart + windowDuration,
       });
       if (result.confidence >= 0.22) {
         const sign = result.offsetSec >= 0 ? '+' : '';

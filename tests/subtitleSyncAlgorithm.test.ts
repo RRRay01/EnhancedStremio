@@ -1,4 +1,10 @@
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import * as http from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { findLocalFfmpegPath, SubtitleSyncService } from '../src/main/subtitleSyncService';
 import {
   findBestSyncOffset,
   parseFfmpegSilenceDetect,
@@ -78,4 +84,94 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
     );
     expect(res.confidence).toBe(0);
   });
+
+  it('informs the user clearly when an embedded subtitle is selected instead of external', async () => {
+    const service = new SubtitleSyncService(() => ({
+      mediaUrl: 'http://127.0.0.1:9999/fake.mkv',
+      hasEmbeddedSubs: true,
+      externalSubUrl: null,
+      selectedSubIsEmbedded: true,
+    }));
+    const res = await service.autoSync({ subtitleText: '', currentTimeSec: 10 });
+    expect(res.ok).toBe(false);
+    expect(res.message).toMatch(/embedded/i);
+  });
+
+  it('fetches libmpv externalSubUrl and recovers shift via local ffmpeg embedded reference', async () => {
+    const ffmpeg = findLocalFfmpegPath();
+    if (!ffmpeg) return; // Skip cleanly on CI runners without Stremio installed
+
+    const dir = mkdtempSync(join(tmpdir(), 'se-subsync-test-'));
+    const formatSrt = (sec: number) => {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = Math.floor(sec % 60);
+      const ms = Math.round((sec - Math.floor(sec)) * 1000);
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+    };
+    const buildSrt = (intervals: TimeInterval[]) =>
+      intervals
+        .map((iv, i) => `${i + 1}\n${formatSrt(iv.startSec)} --> ${formatSrt(iv.endSec)}\nLine ${i + 1}\n`)
+        .join('\n');
+
+    const refPattern = makeDialoguePattern().filter((iv) => iv.endSec <= 70);
+    // External subtitle appears 2.40s TOO EARLY -> needs +2.40s delay
+    const shiftedTarget = refPattern.map((iv) => ({
+      startSec: Math.max(0.1, iv.startSec - 2.4),
+      endSec: Math.max(0.5, iv.endSec - 2.4),
+    }));
+
+    const refSrtPath = join(dir, 'ref.srt');
+    const mkvPath = join(dir, 'sample.mkv');
+    writeFileSync(refSrtPath, buildSrt(refPattern), 'utf8');
+
+    const mux = spawnSync(
+      ffmpeg,
+      [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=black:s=64x64:d=72:r=5',
+        '-i',
+        refSrtPath,
+        '-c:v',
+        'mpeg4',
+        '-c:s',
+        'srt',
+        mkvPath,
+      ],
+      { windowsHide: true },
+    );
+    expect(mux.status).toBe(0);
+
+    const extSrtBody = buildSrt(shiftedTarget);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(extSrtBody);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const service = new SubtitleSyncService(() => ({
+        mediaUrl: mkvPath,
+        hasEmbeddedSubs: true,
+        embeddedSubStreamIndex: 0,
+        externalSubUrl: `http://127.0.0.1:${port}/external.srt`,
+        selectedSubIsEmbedded: false,
+        currentTimeSec: 25,
+      }));
+
+      // Pass empty subtitleText just like libmpv mode does!
+      const res = await service.autoSync({ subtitleText: '', currentTimeSec: 25 });
+      expect(res.ok).toBe(true);
+      expect(res.method).toBe('embedded-reference');
+      expect(Math.abs(res.offsetSec - 2.4)).toBeLessThanOrEqual(0.1);
+    } finally {
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 25_000);
 });
