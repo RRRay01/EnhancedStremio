@@ -9,6 +9,14 @@ import type {
   WatchPartyState,
 } from '../shared/types';
 import {
+  encodeMqttConnect,
+  encodeMqttDisconnect,
+  encodeMqttPingReq,
+  encodeMqttPublish,
+  encodeMqttSubscribe,
+  MqttPacketDecoder,
+} from '../shared/mqttPacket';
+import {
   buildInviteLink,
   computeExpectedPartyTime,
   decryptPartyMessage,
@@ -19,9 +27,14 @@ import {
   normalizeRoomCode,
 } from '../shared/watchPartyCrypto';
 
-const DEFAULT_RELAY_ORIGIN = 'https://ntfy.sh';
-const HEARTBEAT_INTERVAL_MS = 5000;
-const MEMBER_TIMEOUT_MS = 20_000;
+const DEFAULT_MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+] as const;
+const MQTT_TOPIC_PREFIX = 'stremio-enhanced/wp/v1';
+const MQTT_KEEPALIVE_SEC = 30;
+const HEARTBEAT_INTERVAL_MS = 10_000;
+const MEMBER_TIMEOUT_MS = 32_000;
 const MAX_CHAT_HISTORY = 50;
 
 type PartyWireMessage =
@@ -61,8 +74,10 @@ export interface WatchPartyCallbacks {
 /**
  * Zero-server, end-to-end encrypted (AES-256-GCM) Watch Party service.
  *
- * Uses outbound HTTPS/WSS pub-sub (`ntfy.sh` by default, or user-configured custom relay)
- * so it works through any ISP NAT/CGNAT/firewall without port forwarding.
+ * Uses bidirectional MQTT-over-WSS pub-sub (`broker.emqx.io` with automatic failover to
+ * `broker.hivemq.com`) by default so there are no per-IP daily message quotas and sync
+ * latency stays under ~50ms. Also supports user-configured custom `wss://` (MQTT) or
+ * `https://` (self-hosted ntfy) relays.
  * Never transmits Debrid/TorBox URLs or Stremio auth keys — only media IDs and timestamps.
  */
 export class WatchPartyService {
@@ -73,7 +88,12 @@ export class WatchPartyService {
   private ws: WebSocket | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
-  private relayOrigin = DEFAULT_RELAY_ORIGIN;
+  private customRelayUrl = '';
+  private activeTransport: 'mqtt' | 'ntfy' = 'mqtt';
+  private mqttBrokerIndex = 0;
+  private mqttReady = false;
+  private lastPingSentAt = 0;
+  private readonly mqttDecoder = new MqttPacketDecoder();
 
   private roomCode: string | null = null;
   private topicId: string | null = null;
@@ -96,7 +116,13 @@ export class WatchPartyService {
 
   setRelayOrigin(customRelayUrl: string): void {
     const clean = customRelayUrl.trim().replace(/\/+$/, '');
-    this.relayOrigin = /^https?:\/\//i.test(clean) ? clean : DEFAULT_RELAY_ORIGIN;
+    this.customRelayUrl = clean;
+    this.mqttBrokerIndex = 0;
+    if (/^https?:\/\//i.test(clean)) {
+      this.activeTransport = 'ntfy';
+    } else {
+      this.activeTransport = 'mqtt';
+    }
   }
 
   getState(): WatchPartyState {
@@ -197,6 +223,13 @@ export class WatchPartyService {
         isHost: this.isHost,
         sentAt: Date.now(),
       });
+      if (this.activeTransport === 'mqtt' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(encodeMqttDisconnect());
+        } catch {
+          // Ignore disconnect send error
+        }
+      }
     }
     this.cleanupConnection();
     this.roomCode = null;
@@ -344,6 +377,8 @@ export class WatchPartyService {
   }
 
   private cleanupConnection(): void {
+    this.mqttReady = false;
+    this.mqttDecoder.reset();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
@@ -362,7 +397,176 @@ export class WatchPartyService {
     }
   }
 
+  private getMqttTopic(): string {
+    return `${MQTT_TOPIC_PREFIX}/${this.topicId ?? ''}`;
+  }
+
   private async connectRelay(): Promise<void> {
+    if (!this.topicId || !this.roomCode || this.disposed) return;
+    if (this.activeTransport === 'ntfy') {
+      await this.connectNtfyRelay();
+      return;
+    }
+
+    const brokers = /^wss?:\/\//i.test(this.customRelayUrl)
+      ? [this.customRelayUrl]
+      : [...DEFAULT_MQTT_BROKERS];
+
+    for (let attempt = 0; attempt < brokers.length; attempt++) {
+      if (!this.roomCode || this.disposed) return;
+      const idx = (this.mqttBrokerIndex + attempt) % brokers.length;
+      const ok = await this.connectMqttBroker(brokers[idx]);
+      if (ok) {
+        this.mqttBrokerIndex = idx;
+        return;
+      }
+    }
+
+    if (this.roomCode && !this.disposed && this.status !== 'connected') {
+      this.status = 'error';
+      this.error = 'Could not reach Watch Party relay.';
+      this.emitState();
+    }
+  }
+
+  private async connectMqttBroker(brokerUrl: string): Promise<boolean> {
+    if (!this.topicId || !this.roomCode || this.disposed) return false;
+    this.cleanupConnection();
+
+    this.status = 'connecting';
+    this.error = undefined;
+    this.emitState();
+
+    const topic = this.getMqttTopic();
+    const mqttClientId = `se${this.clientId}`;
+
+    return new Promise<boolean>((resolve) => {
+      let resolved = false;
+      const done = (ok: boolean) => {
+        if (!resolved) {
+          resolved = true;
+          resolve(ok);
+        }
+      };
+
+      const timeout = setTimeout(() => {
+        if (this.ws === ws && !this.mqttReady) {
+          try {
+            ws.close();
+          } catch {
+            // Ignore close errors
+          }
+          if (this.ws === ws) this.ws = null;
+        }
+        done(false);
+      }, 5500);
+
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(brokerUrl, 'mqtt');
+        ws.binaryType = 'arraybuffer';
+        this.ws = ws;
+
+        ws.addEventListener('open', () => {
+          if (this.ws !== ws || this.disposed) return;
+          try {
+            ws.send(encodeMqttConnect(mqttClientId, MQTT_KEEPALIVE_SEC));
+          } catch {
+            clearTimeout(timeout);
+            done(false);
+          }
+        });
+
+        ws.addEventListener('message', (event) => {
+          if (this.ws !== ws || this.disposed) return;
+          const handleBytes = (bytes: Uint8Array) => {
+            if (this.ws !== ws || this.disposed) return;
+            const packets = this.mqttDecoder.push(bytes);
+            for (const pkt of packets) {
+              if (pkt.type === 'connack') {
+                if (pkt.returnCode === 0) {
+                  try {
+                    ws.send(encodeMqttSubscribe(1, topic));
+                  } catch {
+                    clearTimeout(timeout);
+                    done(false);
+                  }
+                } else {
+                  clearTimeout(timeout);
+                  done(false);
+                }
+              } else if (pkt.type === 'suback') {
+                if (!this.mqttReady) {
+                  clearTimeout(timeout);
+                  this.mqttReady = true;
+                  this.status = 'connected';
+                  this.error = undefined;
+                  this.emitState();
+                  void this.publishWire({
+                    kind: 'hello',
+                    clientId: this.clientId,
+                    nickname: this.nickname,
+                    isHost: this.isHost,
+                    hostOnlyControl: this.hostOnlyControl,
+                    sentAt: Date.now(),
+                  });
+                  this.startHeartbeat();
+                  done(true);
+                }
+              } else if (pkt.type === 'pingresp') {
+                if (this.lastPingSentAt > 0) {
+                  this.latencyMs = Math.max(1, Math.min(5000, Date.now() - this.lastPingSentAt));
+                }
+              } else if (pkt.type === 'publish' && pkt.payload) {
+                this.handleEncryptedEnvelope(pkt.payload);
+              }
+            }
+          };
+
+          const raw = event.data;
+          if (raw instanceof ArrayBuffer) {
+            handleBytes(new Uint8Array(raw));
+          } else if (ArrayBuffer.isView(raw)) {
+            handleBytes(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+          } else if (typeof Blob !== 'undefined' && raw instanceof Blob) {
+            void raw.arrayBuffer().then((buf) => handleBytes(new Uint8Array(buf))).catch(() => {});
+          }
+        });
+
+        ws.addEventListener('error', () => {
+          clearTimeout(timeout);
+          if (this.ws === ws && !this.mqttReady) {
+            this.ws = null;
+          }
+          done(false);
+        });
+
+        ws.addEventListener('close', () => {
+          clearTimeout(timeout);
+          const wasReady = this.mqttReady;
+          if (this.ws === ws) {
+            this.ws = null;
+            this.mqttReady = false;
+          }
+          done(false);
+          if (wasReady && this.roomCode && !this.disposed) {
+            this.status = 'connecting';
+            this.emitState();
+            this.reconnectTimer = setTimeout(() => {
+              if (this.roomCode && !this.disposed) {
+                void this.connectRelay();
+              }
+            }, 2500);
+          }
+        });
+      } catch {
+        clearTimeout(timeout);
+        done(false);
+      }
+    });
+  }
+
+  private async connectNtfyRelay(): Promise<void> {
     if (!this.topicId || !this.roomCode || this.disposed) return;
     this.cleanupConnection();
 
@@ -370,7 +574,7 @@ export class WatchPartyService {
     this.error = undefined;
     this.emitState();
 
-    const wsBase = this.relayOrigin.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+    const wsBase = this.customRelayUrl.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
     const wsUrl = `${wsBase}/${this.topicId}/ws`;
 
     await new Promise<void>((resolve) => {
@@ -475,6 +679,15 @@ export class WatchPartyService {
       }
       if (changed) this.emitState();
 
+      if (this.activeTransport === 'mqtt' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        try {
+          this.lastPingSentAt = now;
+          this.ws.send(encodeMqttPingReq());
+        } catch {
+          // Ignore ping failure; close event will trigger reconnect
+        }
+      }
+
       void this.publishWire({
         kind: 'heartbeat',
         clientId: this.clientId,
@@ -489,7 +702,20 @@ export class WatchPartyService {
   private publishWire(payload: PartyWireMessage): Promise<boolean> {
     if (!this.roomCode || !this.topicId) return Promise.resolve(false);
     const envelope = encryptPartyMessage(this.roomCode, payload);
-    const url = new URL(`${this.relayOrigin}/${this.topicId}`);
+
+    if (this.activeTransport === 'mqtt') {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.mqttReady) {
+        return Promise.resolve(false);
+      }
+      try {
+        this.ws.send(encodeMqttPublish(this.getMqttTopic(), envelope));
+        return Promise.resolve(true);
+      } catch {
+        return Promise.resolve(false);
+      }
+    }
+
+    const url = new URL(`${this.customRelayUrl}/${this.topicId}`);
     const isHttps = url.protocol === 'https:';
     const mod = isHttps ? https : http;
 
@@ -511,7 +737,12 @@ export class WatchPartyService {
         },
         (res) => {
           res.resume();
-          resolve((res.statusCode ?? 500) < 300);
+          const code = res.statusCode ?? 500;
+          if (code === 429 && !this.error) {
+            this.error = 'Custom relay rate limit reached (HTTP 429).';
+            this.emitState();
+          }
+          resolve(code < 300);
         },
       );
       req.on('error', () => resolve(false));
@@ -554,35 +785,36 @@ export class WatchPartyService {
           kind: 'toast',
           message: `${msg.nickname} joined Watch Party`,
         });
+      }
 
-        // If we are the Host, immediately welcome the new member with our policy & active playback!
-        if (this.isHost) {
+      // Immediately announce ourselves back on peer 'hello' (or first discovery as Host)
+      // using 'heartbeat' so two peers never ping-pong.
+      if (msg.kind === 'hello' || (!wasPresent && this.isHost)) {
+        void this.publishWire({
+          kind: 'heartbeat',
+          clientId: this.clientId,
+          nickname: this.nickname,
+          isHost: this.isHost,
+          hostOnlyControl: this.isHost ? this.hostOnlyControl : undefined,
+          sentAt: now,
+        });
+        if (this.isHost && this.lastLocalPlayback) {
+          const liveTimeSec = computeExpectedPartyTime(
+            this.lastLocalPlayback.timeSec,
+            this.lastLocalPlayback.paused,
+            this.lastLocalPlayback.sentAt,
+            this.lastLocalPlayback.playbackRate,
+            now,
+          );
           void this.publishWire({
-            kind: 'heartbeat',
-            clientId: this.clientId,
-            nickname: this.nickname,
-            isHost: true,
-            hostOnlyControl: this.hostOnlyControl,
-            sentAt: now,
+            kind: 'playback',
+            playback: {
+              ...this.lastLocalPlayback,
+              timeSec: liveTimeSec,
+              sentAt: now,
+              isHeartbeat: undefined,
+            },
           });
-          if (this.lastLocalPlayback) {
-            const liveTimeSec = computeExpectedPartyTime(
-              this.lastLocalPlayback.timeSec,
-              this.lastLocalPlayback.paused,
-              this.lastLocalPlayback.sentAt,
-              this.lastLocalPlayback.playbackRate,
-              now,
-            );
-            void this.publishWire({
-              kind: 'playback',
-              playback: {
-                ...this.lastLocalPlayback,
-                timeSec: liveTimeSec,
-                sentAt: now,
-                isHeartbeat: undefined,
-              },
-            });
-          }
         }
       }
 
