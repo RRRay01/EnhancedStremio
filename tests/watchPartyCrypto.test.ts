@@ -9,6 +9,8 @@ import {
   generateRoomCode,
   normalizeRoomCode,
 } from '../src/shared/watchPartyCrypto';
+import type { WatchPartyRemoteAction } from '../src/shared/types';
+import { WatchPartyService } from '../src/main/watchPartyService';
 
 describe('watchPartyCrypto', () => {
   it('generates clean 6-character XXX-XXX room codes without ambiguous characters', () => {
@@ -60,5 +62,88 @@ describe('watchPartyCrypto', () => {
     expect(computeExpectedPartyTime(120, false, now - 1500, 1, now)).toBeCloseTo(121.5, 2);
     // Paused: stays locked at 120.0s regardless of elapsed time
     expect(computeExpectedPartyTime(120, true, now - 4000, 1, now)).toBe(120);
+  });
+
+  it('ignores 15s cross-PC clock skew when receiving live playback updates and suppresses heartbeat toasts', () => {
+    const actions: WatchPartyRemoteAction[] = [];
+    const svc = new WatchPartyService({
+      onStateChanged: () => {},
+      onRemoteAction: (a) => actions.push(a),
+    });
+
+    // Configure guest state directly without network sockets
+    const internals = svc as unknown as {
+      roomCode: string;
+      status: string;
+      isHost: boolean;
+      latencyMs: number;
+      lastLocalPlayback: Record<string, unknown>;
+      handleEncryptedEnvelope: (env: string) => void;
+    };
+    internals.roomCode = 'K7M-4NP';
+    internals.status = 'connected';
+    internals.isHost = false;
+    internals.latencyMs = 160;
+    internals.lastLocalPlayback = {
+      imdbId: 'tt0944947',
+      type: 'series',
+      videoId: 'tt0944947:1:1',
+      timeSec: 120,
+      paused: false,
+      playbackRate: 1,
+      sentAt: Date.now(),
+      senderId: 'guest',
+      senderName: 'Guest',
+    };
+
+    // Host PC clock is 15 seconds behind Guest PC clock!
+    const hostSkewedSentAt = Date.now() - 15_000;
+    const resumeEnv = encryptPartyMessage('K7M-4NP', {
+      kind: 'playback',
+      playback: {
+        imdbId: 'tt0944947',
+        type: 'series',
+        videoId: 'tt0944947:1:1',
+        timeSec: 120,
+        paused: false,
+        playbackRate: 1,
+        sentAt: hostSkewedSentAt,
+        senderId: 'host-1',
+        senderName: 'Host',
+      },
+    });
+    internals.handleEncryptedEnvelope(resumeEnv);
+
+    expect(actions.length).toBe(1);
+    expect(actions[0].kind).toBe('sync');
+    // Must only add ~halfRtt (0.08s), NOT +15s of cross-PC clock skew!
+    expect(actions[0].timeSec).toBeGreaterThanOrEqual(120);
+    expect(actions[0].timeSec).toBeLessThan(120.5);
+    expect(actions[0].message).toBeDefined();
+
+    // Heartbeat updates must NOT emit toast messages
+    const hbEnv = encryptPartyMessage('K7M-4NP', {
+      kind: 'playback',
+      playback: {
+        imdbId: 'tt0944947',
+        type: 'series',
+        videoId: 'tt0944947:1:1',
+        timeSec: 128,
+        paused: false,
+        playbackRate: 1,
+        sentAt: hostSkewedSentAt,
+        senderId: 'host-1',
+        senderName: 'Host',
+        isHeartbeat: true,
+      },
+    });
+    internals.handleEncryptedEnvelope(hbEnv);
+
+    expect(actions.length).toBe(2);
+    expect(actions[1].isHeartbeat).toBe(true);
+    expect(actions[1].message).toBeUndefined();
+    expect(actions[1].timeSec).toBeLessThan(128.5);
+
+    svc.dispose();
   });
 });

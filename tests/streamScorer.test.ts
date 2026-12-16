@@ -1,7 +1,9 @@
+import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   buildStremioPlayerHashUrl,
   detectCachedDebrid,
+  encodeZlibStoredBytes,
   getStreamUniqueId,
   matchesPreferredLanguage,
   rankStreams,
@@ -173,12 +175,26 @@ describe('streamScorer', () => {
     expect(ranked[0].stream.infoHash).toBe(sameGroup.infoHash);
   });
 
-  it('builds a valid Stremio Web player hash URL', () => {
+  it('round-trips encodeZlibStoredBytes with standard RFC 1950 inflate for small and multi-block payloads', () => {
+    const small = Buffer.from(JSON.stringify({ url: 'https://example.com/movie.mkv', title: 'Arabic العربية' }), 'utf8');
+    const smallZlib = encodeZlibStoredBytes(small);
+    expect(smallZlib[0]).toBe(0x78);
+    expect(inflateSync(Buffer.from(smallZlib)).toString('utf8')).toBe(small.toString('utf8'));
+
+    // Multi-block (>65535 bytes) payload
+    const large = Buffer.from('A'.repeat(70_000) + 'END', 'utf8');
+    const largeZlib = encodeZlibStoredBytes(large);
+    expect(inflateSync(Buffer.from(largeZlib)).toString('utf8')).toBe(large.toString('utf8'));
+  });
+
+  it('builds a valid zlib-encoded Stremio Web player hash URL with streamTransport before metaTransport', () => {
+    const addonUrl = 'https://torrentio.strem.fun/manifest.json';
     const hash = buildStremioPlayerHashUrl({
       stream: {
         name: 'Torrentio 1080p',
         infoHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
         fileIdx: 2,
+        addonTransportUrl: addonUrl,
       },
       type: 'series',
       imdbId: 'tt12343534',
@@ -186,6 +202,21 @@ describe('streamScorer', () => {
     });
 
     expect(hash.startsWith('#/player/')).toBe(true);
-    expect(hash).toContain('/series/tt12343534/tt12343534%3A1%3A15');
+    const parts = hash.slice('#/player/'.length).split('/');
+    expect(parts.length).toBe(6);
+
+    // Segment 0: zlib+base64 encoded stream JSON
+    const streamBytes = Buffer.from(decodeURIComponent(parts[0]), 'base64');
+    const inflated = JSON.parse(inflateSync(streamBytes).toString('utf8')) as Record<string, unknown>;
+    expect(inflated.name).toBe('Torrentio 1080p');
+    expect(inflated.infoHash).toBe('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    expect(inflated.fileIdx).toBe(2);
+
+    // Segment 1: streamTransportUrl, Segment 2: metaTransportUrl
+    expect(decodeURIComponent(parts[1])).toBe(addonUrl);
+    expect(decodeURIComponent(parts[2])).toBe('https://v3-cinemeta.strem.io/manifest.json');
+    expect(decodeURIComponent(parts[3])).toBe('series');
+    expect(decodeURIComponent(parts[4])).toBe('tt12343534');
+    expect(decodeURIComponent(parts[5])).toBe('tt12343534:1:15');
   });
 });

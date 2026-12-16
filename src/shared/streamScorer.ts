@@ -372,7 +372,58 @@ export function rankStreams(
 }
 
 /**
+ * Pure-TypeScript RFC 1950 zlib stored-block wrapper (works identically in Node and Browser).
+ * Matches `stremio-core` `flate2::write::ZlibEncoder::new(Vec::new(), Compression::none())`,
+ * which Stremio Web's `ZlibDecoder` expects on `#/player/<encodedStream>/...`.
+ */
+export function encodeZlibStoredBytes(data: Uint8Array): Uint8Array {
+  const MAX_BLOCK = 65535;
+  const numBlocks = Math.max(1, Math.ceil(data.length / MAX_BLOCK));
+  const out = new Uint8Array(2 + data.length + numBlocks * 5 + 4);
+  let pos = 0;
+
+  // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (no dict, fastest; 0x7801 % 31 === 0)
+  out[pos++] = 0x78;
+  out[pos++] = 0x01;
+
+  // RFC 1951 stored (uncompressed) deflate blocks
+  let offset = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const len = Math.min(MAX_BLOCK, data.length - offset);
+    const isFinal = b === numBlocks - 1 ? 1 : 0;
+    out[pos++] = isFinal; // BFINAL | BTYPE=00 (stored)
+    out[pos++] = len & 0xff;
+    out[pos++] = (len >>> 8) & 0xff;
+    const nlen = (~len) & 0xffff;
+    out[pos++] = nlen & 0xff;
+    out[pos++] = (nlen >>> 8) & 0xff;
+    if (len > 0) {
+      out.set(data.subarray(offset, offset + len), pos);
+      pos += len;
+      offset += len;
+    }
+  }
+
+  // Adler-32 checksum (big-endian)
+  let s1 = 1;
+  let s2 = 0;
+  for (let i = 0; i < data.length; i++) {
+    s1 = (s1 + data[i]) % 65521;
+    s2 = (s2 + s1) % 65521;
+  }
+  const adler = ((s2 << 16) | s1) >>> 0;
+  out[pos++] = (adler >>> 24) & 0xff;
+  out[pos++] = (adler >>> 16) & 0xff;
+  out[pos++] = (adler >>> 8) & 0xff;
+  out[pos++] = adler & 0xff;
+
+  return out;
+}
+
+/**
  * Builds a Stremio Web `#/player/...` URL so Stremio Web loads a specific stream directly.
+ * Route format in stremio-web:
+ *   #/player/<zlib+base64 stream>/<streamTransportUrl>/<metaTransportUrl>/<type>/<metaId>/<videoId>
  */
 export function buildStremioPlayerHashUrl(params: {
   stream: StremioStreamRaw;
@@ -391,23 +442,27 @@ export function buildStremioPlayerHashUrl(params: {
   if (Array.isArray(params.stream.sources)) cleanStream.sources = params.stream.sources;
   if (params.stream.behaviorHints) cleanStream.behaviorHints = params.stream.behaviorHints;
 
-  const jsonStr = JSON.stringify(cleanStream);
+  const jsonBytes = new TextEncoder().encode(JSON.stringify(cleanStream));
+  const zlibBytes = encodeZlibStoredBytes(jsonBytes);
+
   let streamBase64: string;
   if (typeof Buffer !== 'undefined') {
-    streamBase64 = Buffer.from(jsonStr, 'utf8').toString('base64');
+    streamBase64 = Buffer.from(zlibBytes.buffer, zlibBytes.byteOffset, zlibBytes.byteLength).toString(
+      'base64',
+    );
   } else {
-    const bytes = new TextEncoder().encode(jsonStr);
     let bin = '';
-    for (let i = 0; i < bytes.length; i++) {
-      bin += String.fromCharCode(bytes[i]);
+    for (let i = 0; i < zlibBytes.length; i++) {
+      bin += String.fromCharCode(zlibBytes[i]);
     }
     streamBase64 = btoa(bin);
   }
-  const metaTransport = encodeURIComponent('https://v3-cinemeta.strem.io/manifest.json');
-  const addonTransport = encodeURIComponent(
+
+  const streamTransport = encodeURIComponent(
     params.addonTransportUrl ??
       params.stream.addonTransportUrl ??
       'https://v3-cinemeta.strem.io/manifest.json',
   );
-  return `#/player/${encodeURIComponent(streamBase64)}/${metaTransport}/${addonTransport}/${encodeURIComponent(params.type)}/${encodeURIComponent(params.imdbId)}/${encodeURIComponent(params.videoId)}`;
+  const metaTransport = encodeURIComponent('https://v3-cinemeta.strem.io/manifest.json');
+  return `#/player/${encodeURIComponent(streamBase64)}/${streamTransport}/${metaTransport}/${encodeURIComponent(params.type)}/${encodeURIComponent(params.imdbId)}/${encodeURIComponent(params.videoId)}`;
 }

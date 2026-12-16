@@ -469,6 +469,8 @@ export interface WatchPartyPlaybackState {
   fileIdx?: number;
   filename?: string;
   bingeGroup?: string;
+  /** True for periodic drift-check heartbeats (should not spam toasts or micro-seek) */
+  isHeartbeat?: boolean;
 }
 
 export interface WatchPartyState {
@@ -500,6 +502,7 @@ export interface WatchPartyRemoteAction {
   fileIdx?: number;
   filename?: string;
   bingeGroup?: string;
+  isHeartbeat?: boolean;
   message?: string;
 }
 
@@ -741,6 +744,7 @@ export interface EnhancedBridgeAPI {
     fileIdx?: number;
     filename?: string;
     bingeGroup?: string;
+    isHeartbeat?: boolean;
     force?: boolean;
   }): Promise<void>;
   // Subscriptions

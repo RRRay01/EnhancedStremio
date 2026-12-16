@@ -267,6 +267,7 @@ export class WatchPartyService {
     fileIdx?: number;
     filename?: string;
     bingeGroup?: string;
+    isHeartbeat?: boolean;
     force?: boolean;
   }): Promise<void> {
     if (!this.roomCode || this.status !== 'connected') return;
@@ -293,6 +294,7 @@ export class WatchPartyService {
       fileIdx: input.fileIdx,
       filename: input.filename,
       bingeGroup: input.bingeGroup,
+      isHeartbeat: input.isHeartbeat ? true : undefined,
     };
     // Always track what this client is currently playing (even for guests in host-only mode)
     // so incoming host pause/seek commands emit 'sync' instead of re-navigating!
@@ -573,7 +575,12 @@ export class WatchPartyService {
             );
             void this.publishWire({
               kind: 'playback',
-              playback: { ...this.lastLocalPlayback, timeSec: liveTimeSec, sentAt: now },
+              playback: {
+                ...this.lastLocalPlayback,
+                timeSec: liveTimeSec,
+                sentAt: now,
+                isHeartbeat: undefined,
+              },
             });
           }
         }
@@ -631,14 +638,16 @@ export class WatchPartyService {
         return;
       }
 
-      const expectedTime = computeExpectedPartyTime(
-        pb.timeSec,
-        pb.paused,
-        pb.sentAt,
-        pb.playbackRate,
-        now,
-      );
-      this.remotePlayback = { ...pb, timeSec: expectedTime };
+      // Estimate one-way relay transit strictly from our own same-clock echo RTT (`latencyMs`).
+      // Never subtract remote `pb.sentAt` from local `now`, because two PCs whose clocks differ
+      // by 10-15s would jump ahead/behind by that offset whenever playing or resuming!
+      const halfRttSec = Math.min(1.2, Math.max(0.05, ((this.latencyMs ?? 140) / 2) / 1000));
+      const rate = Number.isFinite(pb.playbackRate) && pb.playbackRate > 0 ? pb.playbackRate : 1;
+      const expectedTime = pb.paused
+        ? Math.max(0, pb.timeSec)
+        : Math.max(0, pb.timeSec + halfRttSec * rate);
+      // Stamp with local `now` so any subsequent local buffering compensation is strictly same-clock.
+      this.remotePlayback = { ...pb, timeSec: expectedTime, sentAt: now };
       this.suppressBroadcastUntil = now + 1500;
 
       // Check if we're on a different title/episode -> notify renderer to navigate
@@ -675,7 +684,10 @@ export class WatchPartyService {
           paused: pb.paused,
           playbackRate: pb.playbackRate,
           sentAt: now,
-          message: `${pb.senderName} ${pb.paused ? 'paused' : 'synced'} at ${formatMmSs(expectedTime)}`,
+          isHeartbeat: pb.isHeartbeat,
+          message: pb.isHeartbeat
+            ? undefined
+            : `${pb.senderName} ${pb.paused ? 'paused' : 'synced'} at ${formatMmSs(expectedTime)}`,
         });
       }
 

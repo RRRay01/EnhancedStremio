@@ -997,6 +997,7 @@ function registerIpcHandlers(
         fileIdx?: number;
         filename?: string;
         bingeGroup?: string;
+        isHeartbeat?: boolean;
         force?: boolean;
       },
     ) => {

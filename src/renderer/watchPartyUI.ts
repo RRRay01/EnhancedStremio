@@ -7,6 +7,7 @@ import type {
   WatchPartyState,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
+import { decodeStremioPlayerStreamFromHash } from './stremioHash';
 import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
 function computeExpectedPartyTime(
@@ -48,44 +49,29 @@ interface PendingRemoteSync {
   createdAt: number;
 }
 
-function decodeActiveStreamHintFromHash(hash: string): ActiveStreamHint {
-  try {
-    const clean = hash.replace(/^#/, '');
-    const parts = clean.split('/').filter(Boolean);
-    if (parts[0]?.toLowerCase() !== 'player' || !parts[1]) return {};
-    const b64 = decodeURIComponent(parts[1]);
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as {
-      infoHash?: unknown;
-      fileIdx?: unknown;
-      title?: unknown;
-      behaviorHints?: { filename?: unknown; bingeGroup?: unknown };
-    };
-    const hint: ActiveStreamHint = {};
-    if (typeof parsed.infoHash === 'string' && /^[a-f0-9]{32,40}$/i.test(parsed.infoHash.trim())) {
-      hint.infoHash = parsed.infoHash.trim().toLowerCase();
-    }
-    if (typeof parsed.fileIdx === 'number' && Number.isInteger(parsed.fileIdx) && parsed.fileIdx >= 0) {
-      hint.fileIdx = parsed.fileIdx;
-    }
-    if (typeof parsed.behaviorHints?.bingeGroup === 'string' && parsed.behaviorHints.bingeGroup.trim()) {
-      hint.bingeGroup = parsed.behaviorHints.bingeGroup.trim().slice(0, 160);
-    }
-    const rawFilename =
-      typeof parsed.behaviorHints?.filename === 'string' && parsed.behaviorHints.filename.trim()
-        ? parsed.behaviorHints.filename.trim()
-        : typeof parsed.title === 'string'
-          ? parsed.title.split('\n')[0]?.trim() || ''
-          : '';
-    if (rawFilename) {
-      hint.filename = rawFilename.slice(0, 200);
-    }
-    return hint;
-  } catch {
-    return {};
+async function decodeActiveStreamHintFromHash(hash: string): Promise<ActiveStreamHint> {
+  const parsed = await decodeStremioPlayerStreamFromHash(hash);
+  if (!parsed) return {};
+  const hint: ActiveStreamHint = {};
+  if (parsed.infoHash) {
+    hint.infoHash = parsed.infoHash;
   }
+  if (typeof parsed.fileIdx === 'number') {
+    hint.fileIdx = parsed.fileIdx;
+  }
+  if (parsed.behaviorHints?.bingeGroup && parsed.behaviorHints.bingeGroup.trim()) {
+    hint.bingeGroup = parsed.behaviorHints.bingeGroup.trim().slice(0, 160);
+  }
+  const rawFilename =
+    parsed.behaviorHints?.filename && parsed.behaviorHints.filename.trim()
+      ? parsed.behaviorHints.filename.trim()
+      : parsed.title
+        ? parsed.title.split('\n')[0]?.trim() || ''
+        : '';
+  if (rawFilename) {
+    hint.filename = rawFilename.slice(0, 200);
+  }
+  return hint;
 }
 
 function normalizeMatchToken(val?: string): string {
@@ -157,6 +143,9 @@ export class WatchPartyUI {
   private launchingMediaKey = '';
   private launchSeq = 0;
   private detailAutoClickTimer: number | null = null;
+  private launchStuckTimer: number | null = null;
+  private cachedHintHash = '';
+  private cachedStreamHint: ActiveStreamHint = {};
   private readonly onFullscreenChange = () => this.attachToViewport();
 
   constructor(
@@ -431,6 +420,7 @@ export class WatchPartyUI {
       this.pendingRemoteSync = null;
       this.launchingMediaKey = '';
       this.clearDetailAutoClick();
+      this.clearLaunchStuckTimer();
       this.chatInputEl.value = '';
     } else if (next.status === 'connected' && next.isHost) {
       // If Host created a room while already watching OR a new guest joined, immediately push fresh playback state
@@ -464,32 +454,59 @@ export class WatchPartyUI {
       : snap.media.imdbId;
   }
 
-  private publishSnapshotNow(snap: PlaybackSnapshot, force: boolean): void {
+  private async resolveActiveStreamHint(hash: string): Promise<ActiveStreamHint> {
+    if (!hash || !hash.startsWith('#/player/')) return {};
+    if (hash === this.cachedHintHash) return this.cachedStreamHint;
+    const decoded = await decodeActiveStreamHintFromHash(hash);
+    this.cachedHintHash = hash;
+    this.cachedStreamHint = decoded;
+    return decoded;
+  }
+
+  private publishSnapshotNow(snap: PlaybackSnapshot, force: boolean, isHeartbeat = false): void {
     if (!snap.media?.imdbId) return;
     const videoId = this.getSnapshotVideoId(snap);
     const mediaKey = `${snap.media.imdbId}:${snap.media.season ?? ''}:${snap.media.episode ?? ''}`;
-    const hint = decodeActiveStreamHintFromHash(window.location.hash);
+    const currentHash = window.location.hash;
 
     this.lastBroadcastMediaKey = mediaKey;
     this.lastBroadcastPaused = snap.paused;
     this.lastBroadcastTime = snap.currentTime;
     this.lastBroadcastSentAt = Date.now();
 
-    void this.bridge.publishWatchPartyPlayback({
-      inPlayer: true,
+    const payloadBase = {
+      inPlayer: true as const,
       imdbId: snap.media.imdbId,
-      type: snap.media.type === 'movie' ? 'movie' : 'series',
+      type: (snap.media.type === 'movie' ? 'movie' : 'series') as 'movie' | 'series',
       videoId,
       season: snap.media.season,
       episode: snap.media.episode,
       title: snap.media.title,
       timeSec: snap.currentTime,
       paused: snap.paused,
-      infoHash: hint.infoHash,
-      fileIdx: hint.fileIdx,
-      filename: hint.filename,
-      bingeGroup: hint.bingeGroup,
+      isHeartbeat,
       force,
+    };
+
+    if (currentHash === this.cachedHintHash) {
+      void this.bridge.publishWatchPartyPlayback({
+        ...payloadBase,
+        infoHash: this.cachedStreamHint.infoHash,
+        fileIdx: this.cachedStreamHint.fileIdx,
+        filename: this.cachedStreamHint.filename,
+        bingeGroup: this.cachedStreamHint.bingeGroup,
+      });
+      return;
+    }
+
+    void this.resolveActiveStreamHint(currentHash).then((hint) => {
+      void this.bridge.publishWatchPartyPlayback({
+        ...payloadBase,
+        infoHash: hint.infoHash,
+        fileIdx: hint.fileIdx,
+        filename: hint.filename,
+        bingeGroup: hint.bingeGroup,
+      });
     });
   }
 
@@ -497,6 +514,13 @@ export class WatchPartyUI {
     if (this.detailAutoClickTimer !== null) {
       window.clearInterval(this.detailAutoClickTimer);
       this.detailAutoClickTimer = null;
+    }
+  }
+
+  private clearLaunchStuckTimer(): void {
+    if (this.launchStuckTimer !== null) {
+      window.clearTimeout(this.launchStuckTimer);
+      this.launchStuckTimer = null;
     }
   }
 
@@ -566,6 +590,10 @@ export class WatchPartyUI {
       return;
     }
 
+    if (snap.duration > 0 || snap.currentTime > 0.2) {
+      this.clearLaunchStuckTimer();
+    }
+
     // Apply any pending initial join/navigate sync as soon as the video finishes loading
     this.applyPendingRemoteSyncIfReady(snap);
 
@@ -576,7 +604,7 @@ export class WatchPartyUI {
     // so WatchPartyService knows we're watching the same title and emits 'sync' instead of 'navigate'!
     if (this.state.hostOnlyControl && !this.state.isHost) {
       if (mediaChanged) {
-        this.publishSnapshotNow(snap, false);
+        this.publishSnapshotNow(snap, false, false);
       } else {
         this.lastBroadcastTime = snap.currentTime;
         this.lastBroadcastPaused = snap.paused;
@@ -602,7 +630,8 @@ export class WatchPartyUI {
       return;
     }
 
-    this.publishSnapshotNow(snap, mediaChanged || pauseChanged || jumped);
+    const isHeartbeat = !mediaChanged && !pauseChanged && !jumped;
+    this.publishSnapshotNow(snap, !isHeartbeat, isHeartbeat);
   }
 
   async joinRemotePlayback(): Promise<void> {
@@ -626,6 +655,89 @@ export class WatchPartyUI {
     });
   }
 
+  private startDetailAutoClick(
+    pending: PendingRemoteSync,
+    detailHash: string,
+    mySeq: number,
+  ): void {
+    this.clearDetailAutoClick();
+    if (window.location.hash !== detailHash) {
+      window.location.hash = detailHash;
+    }
+    let ticks = 0;
+    let scanning = false;
+    this.detailAutoClickTimer = window.setInterval(() => {
+      ticks++;
+      if (mySeq !== this.launchSeq || this.state.status === 'idle' || ticks > 28) {
+        this.clearDetailAutoClick();
+        if (ticks > 28 && !window.location.hash.startsWith('#/player/')) {
+          this.showToast('Pick a stream to sync with Watch Party (or install an addon)');
+        }
+        return;
+      }
+      if (window.location.hash.startsWith('#/player/')) {
+        this.clearDetailAutoClick();
+        return;
+      }
+      if (scanning) return;
+      const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href^="#/player/"]'));
+      if (links.length === 0) return;
+
+      scanning = true;
+      void (async () => {
+        try {
+          let bestLink = links[0];
+          if (pending.infoHash || pending.filename) {
+            const targetFile = normalizeMatchToken(pending.filename);
+            for (const link of links) {
+              const href = link.getAttribute('href') || '';
+              const decoded = await decodeActiveStreamHintFromHash(href);
+              if (pending.infoHash && decoded.infoHash === pending.infoHash.toLowerCase()) {
+                bestLink = link;
+                break;
+              }
+              if (targetFile.length >= 8) {
+                const cand = normalizeMatchToken(decoded.filename || link.textContent || '');
+                if (cand.includes(targetFile) || targetFile.includes(cand)) {
+                  bestLink = link;
+                  break;
+                }
+              }
+            }
+          }
+          if (mySeq !== this.launchSeq || this.state.status === 'idle') return;
+          const href = bestLink.getAttribute('href');
+          if (href && href.startsWith('#/player/')) {
+            this.clearDetailAutoClick();
+            this.suppressLocalPublishUntil = Date.now() + 3000;
+            window.location.hash = href;
+          }
+        } finally {
+          scanning = false;
+        }
+      })();
+    }, 250);
+  }
+
+  private armLaunchStuckWatchdog(
+    pending: PendingRemoteSync,
+    detailHash: string,
+    mySeq: number,
+  ): void {
+    this.clearLaunchStuckTimer();
+    this.launchStuckTimer = window.setTimeout(() => {
+      this.launchStuckTimer = null;
+      if (mySeq !== this.launchSeq || this.state.status === 'idle') return;
+      const snap = this.tracker.getSnapshot();
+      // If Stremio Web is still stuck on the infinite loading spinner (--:--:--), fall back
+      // to the detail page and let Stremio Web open a stream natively.
+      if (snap.duration === 0 && snap.currentTime < 0.2) {
+        this.showToast('Stream did not start — selecting from page...');
+        this.startDetailAutoClick(pending, detailHash, mySeq);
+      }
+    }, 8500);
+  }
+
   private async launchPartyMedia(pending: PendingRemoteSync): Promise<void> {
     const targetKey = `${pending.imdbId}:${pending.videoId}`;
     if (this.launchingMediaKey === targetKey) return;
@@ -633,6 +745,7 @@ export class WatchPartyUI {
     this.launchingMediaKey = targetKey;
     const mySeq = ++this.launchSeq;
     this.clearDetailAutoClick();
+    this.clearLaunchStuckTimer();
 
     const detailHash =
       pending.type === 'series' && pending.videoId.includes(':')
@@ -675,6 +788,7 @@ export class WatchPartyUI {
         void this.bridge.prewarmStream(chosen.stream);
         this.suppressLocalPublishUntil = Date.now() + 3000;
         window.location.hash = chosen.playerHashUrl;
+        this.armLaunchStuckWatchdog(pending, detailHash, mySeq);
         return;
       }
 
@@ -693,57 +807,12 @@ export class WatchPartyUI {
         });
         this.suppressLocalPublishUntil = Date.now() + 3000;
         window.location.hash = directHash;
+        this.armLaunchStuckWatchdog(pending, detailHash, mySeq);
         return;
       }
 
       // 3. Fallback: open detail page and auto-select the first matching stream link Stremio Web renders
-      if (window.location.hash !== detailHash) {
-        window.location.hash = detailHash;
-      }
-      let ticks = 0;
-      this.detailAutoClickTimer = window.setInterval(() => {
-        ticks++;
-        if (mySeq !== this.launchSeq || this.state.status === 'idle' || ticks > 28) {
-          this.clearDetailAutoClick();
-          if (ticks > 28 && !window.location.hash.startsWith('#/player/')) {
-            this.showToast('Pick a stream to sync with Watch Party (or install an addon)');
-          }
-          return;
-        }
-        if (window.location.hash.startsWith('#/player/')) {
-          this.clearDetailAutoClick();
-          return;
-        }
-        const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href^="#/player/"]'));
-        if (links.length === 0) return;
-
-        // Prefer a link matching Host's infoHash/filename if possible
-        let bestLink = links[0];
-        if (pending.infoHash || pending.filename) {
-          const targetFile = normalizeMatchToken(pending.filename);
-          for (const link of links) {
-            const href = link.getAttribute('href') || '';
-            const decoded = decodeActiveStreamHintFromHash(href);
-            if (pending.infoHash && decoded.infoHash === pending.infoHash.toLowerCase()) {
-              bestLink = link;
-              break;
-            }
-            if (targetFile.length >= 8) {
-              const cand = normalizeMatchToken(decoded.filename || link.textContent || '');
-              if (cand.includes(targetFile) || targetFile.includes(cand)) {
-                bestLink = link;
-                break;
-              }
-            }
-          }
-        }
-        const href = bestLink.getAttribute('href');
-        if (href && href.startsWith('#/player/')) {
-          this.clearDetailAutoClick();
-          this.suppressLocalPublishUntil = Date.now() + 3000;
-          window.location.hash = href;
-        }
-      }, 250);
+      this.startDetailAutoClick(pending, detailHash, mySeq);
     } catch {
       if (mySeq === this.launchSeq && window.location.hash !== detailHash) {
         window.location.hash = detailHash;
@@ -802,8 +871,11 @@ export class WatchPartyUI {
       return;
     }
 
-    if (action.message) {
-      this.showToast(action.message);
+    if (action.kind === 'toast') {
+      if (action.message) {
+        this.showToast(action.message);
+      }
+      return;
     }
 
     if (action.kind === 'sync') {
@@ -831,16 +903,27 @@ export class WatchPartyUI {
       const snap = this.tracker.getSnapshot();
       if (!snap.isPlayerRoute) return;
 
-      this.suppressLocalPublishUntil = now + 2200;
+      const driftThreshold = action.isHeartbeat ? 1.6 : 0.65;
+      const needsSeek =
+        expectedTime !== undefined && Math.abs(snap.currentTime - expectedTime) > driftThreshold;
+      const needsPauseToggle = typeof action.paused === 'boolean' && snap.paused !== action.paused;
 
-      if (expectedTime !== undefined && Math.abs(snap.currentTime - expectedTime) > 0.85) {
+      if (needsSeek || needsPauseToggle) {
+        this.suppressLocalPublishUntil = now + 2200;
+      }
+
+      if (needsSeek && expectedTime !== undefined) {
         this.tracker.seek(expectedTime);
         this.lastBroadcastTime = expectedTime;
       }
 
-      if (typeof action.paused === 'boolean' && snap.paused !== action.paused) {
+      if (needsPauseToggle && typeof action.paused === 'boolean') {
         this.lastBroadcastPaused = action.paused;
         this.tracker.setPaused(action.paused);
+      }
+
+      if (action.message) {
+        this.showToast(action.message);
       }
     }
   }
@@ -887,6 +970,7 @@ export class WatchPartyUI {
     document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.clearDetailAutoClick();
+    this.clearLaunchStuckTimer();
     this.host.remove();
   }
 }

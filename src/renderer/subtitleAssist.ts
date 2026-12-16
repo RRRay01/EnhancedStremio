@@ -11,6 +11,7 @@ import type {
   VerifiedSubtitleCandidate,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
+import { decodeStremioPlayerStreamFromHash } from './stremioHash';
 import type { SubtitleFixer } from './subtitleFixer';
 import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
@@ -62,37 +63,7 @@ function isEditableTarget(e: KeyboardEvent): boolean {
   return false;
 }
 
-function extractActiveReleaseText(): string {
-  try {
-    const hash = window.location.hash || '';
-    const m = /^#\/player\/([^/]+)/.exec(hash);
-    if (m && m[1]) {
-      const b64 = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
-      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
-      const bin = atob(padded);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const jsonStr = new TextDecoder().decode(bytes);
-      const parsed = JSON.parse(jsonStr) as {
-        name?: string;
-        title?: string;
-        description?: string;
-        behaviorHints?: { filename?: string; bingeGroup?: string };
-      };
-      const parts = [
-        parsed.behaviorHints?.filename,
-        parsed.title,
-        parsed.description,
-        parsed.name,
-        parsed.behaviorHints?.bingeGroup,
-      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-      if (parts.length > 0) return parts.join(' ');
-    }
-  } catch {
-    // Fallback to document.title
-  }
-  return document.title || '';
-}
+// Release metadata is decoded asynchronously via `decodeStremioPlayerStreamFromHash` (handles Stremio's zlib+base64 hashes).
 
 /**
  * 1. Smart Auto-Pick + Batch Auto-Verify (parallel fetch top 10 external subtitles, dedup, CP1256 & FPS fix).
@@ -124,6 +95,8 @@ export class SubtitleAssist {
 
   private quickSyncOpen = false;
   private currentDelaySec = 0;
+  private cachedReleaseHash = '';
+  private cachedReleaseText = '';
 
   private onRunAutoSync?: () => Promise<void>;
 
@@ -474,6 +447,7 @@ export class SubtitleAssist {
     this.closePopover();
     this.closeTapHud();
     void this.bridge.mpvClearRetimedSub();
+    this.refreshReleaseTextCache();
 
     void this.syncAnimeUpscaleForMedia(media);
 
@@ -821,13 +795,35 @@ export class SubtitleAssist {
     }
   }
 
+  private refreshReleaseTextCache(): void {
+    const hash = window.location.hash || '';
+    if (hash === this.cachedReleaseHash) return;
+    this.cachedReleaseHash = hash;
+    this.cachedReleaseText = '';
+    if (!hash.startsWith('#/player/')) return;
+    void decodeStremioPlayerStreamFromHash(hash).then((parsed) => {
+      if (!parsed || this.cachedReleaseHash !== hash) return;
+      const parts = [
+        parsed.behaviorHints?.filename,
+        parsed.title,
+        parsed.description,
+        parsed.name,
+        parsed.behaviorHints?.bingeGroup,
+      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      if (parts.length > 0) {
+        this.cachedReleaseText = parts.join(' ');
+      }
+    });
+  }
+
   getRankedPreferredTracks(): RankedSubtitleTrack[] {
+    this.refreshReleaseTextCache();
     const all = this.subtitleFixer.getAvailableSubtitleTracks();
     if (all.length === 0) return [];
     const pref = this.loadSeriesPref(this.currentMedia?.imdbId);
     const ranked = rankSubtitleTracks(all, {
       preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
-      activeReleaseText: extractActiveReleaseText(),
+      activeReleaseText: this.cachedReleaseText || document.title || '',
       rememberedKind: pref?.kind,
       rememberedOrigin: pref?.origin,
       triedIds: this.triedTrackIds,
