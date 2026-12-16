@@ -219,4 +219,72 @@ describe('streamScorer', () => {
     expect(decodeURIComponent(parts[4])).toBe('tt12343534');
     expect(decodeURIComponent(parts[5])).toBe('tt12343534:1:15');
   });
+
+  it('strips false Arabic Hint / Multi-Sub bonuses once header probe confirms no preferred subtitle', () => {
+    const falseHintStream: StremioStreamRaw = {
+      name: '[RD+] Torrentio 4K',
+      title: 'Show.S01E01.2160p.WEB-DL.Arabic.Multi-Sub.mkv\n💾 5.0 GB',
+      url: 'https://cdn.example/false-hint.mkv',
+    };
+    const verifiedSubStream: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL.mkv\n💾 1.6 GB',
+      url: 'https://cdn.example/real-sub.mkv',
+    };
+    const unprobedMultiStream: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL.Multi-Sub.mkv\n💾 1.8 GB',
+      url: 'https://cdn.example/unprobed-multi.mkv',
+    };
+
+    const probed = new Map<string, ProbedSubtitleTrack[]>([
+      [getStreamUniqueId(falseHintStream, 0), [{ language: 'eng', codec: 'subrip', isAss: false }]],
+      [getStreamUniqueId(verifiedSubStream, 1), [{ language: 'ara', codec: 'subrip', isAss: false }]],
+    ]);
+
+    const ranked = rankStreams([falseHintStream, verifiedSubStream, unprobedMultiStream], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+      probedSubtitlesById: probed,
+    });
+
+    expect(ranked[0].stream.url).toBe(verifiedSubStream.url);
+    expect(ranked[1].stream.url).toBe(unprobedMultiStream.url);
+    expect(ranked[2].stream.url).toBe(falseHintStream.url);
+    expect(ranked[2].reasons.join(' ')).not.toContain('Hint');
+  });
+
+  it('always ranks verified embedded preferred subtitle above 4K + cached + bingeGroup without sub', () => {
+    const top4kBingeNoSub: StremioStreamRaw = {
+      name: '[RD+] Torrentio 4K',
+      title: 'Show.S02E05.2160p.WEB-DL.HDR10.FLUX.mkv\n💾 6.2 GB',
+      url: 'https://cdn.example/4k-no-sub.mkv',
+      addonId: 'torrentio',
+      behaviorHints: { bingeGroup: 'torrentio|flux|4k' },
+    };
+    const p2pVerifiedAr: StremioStreamRaw = {
+      name: 'Torrentio 720p',
+      title: 'Show.S02E05.720p.WEB-DL.mkv\n👤 25 💾 0.7 GB',
+      infoHash: 'cccccccccccccccccccccccccccccccccccccccc',
+      fileIdx: 0,
+    };
+
+    const probed = new Map<string, ProbedSubtitleTrack[]>([
+      [getStreamUniqueId(top4kBingeNoSub, 0), [{ language: 'eng', codec: 'subrip', isAss: false }]],
+      [getStreamUniqueId(p2pVerifiedAr, 1), [{ language: 'ara', codec: 'subrip', isAss: false }]],
+    ]);
+
+    const ranked = rankStreams([top4kBingeNoSub, p2pVerifiedAr], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+      probedSubtitlesById: probed,
+      preferredBingeGroup: 'torrentio|flux|4k',
+      preferredAddonId: 'torrentio',
+    });
+
+    expect(ranked[0].stream.infoHash).toBe(p2pVerifiedAr.infoHash);
+    expect(ranked[0].hasVerifiedPreferredSub).toBe(true);
+  });
 });

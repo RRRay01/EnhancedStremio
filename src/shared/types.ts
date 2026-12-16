@@ -559,7 +559,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     preferredSubLang: 'ara',
     preferCachedDebrid: true,
     autoProbeTopStreams: true,
-    maxProbeLookups: 12,
+    maxProbeLookups: 50,
   },
   downloads: {
     directory: '',

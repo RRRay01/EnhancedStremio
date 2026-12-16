@@ -2530,9 +2530,9 @@ export class EnhancedPanel {
           <div class="setting-row">
             <div>
               <div class="setting-label">Fast Stream Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups}</span></div>
-              <div class="setting-hint">EBML header probes per title (5–20)</div>
+              <div class="setting-hint">EBML/MP4 header probes per title (5–50)</div>
             </div>
-            <input class="slider-input" type="range" min="5" max="20" step="1" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
+            <input class="slider-input" type="range" min="5" max="50" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
           </div>
         </div>
       `

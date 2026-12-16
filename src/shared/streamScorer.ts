@@ -250,13 +250,17 @@ export function rankStreams(
 
     // 1. Embedded preferred-language subtitles FIRST (top priority per user request!)
     if (hasVerifiedPreferredSub) {
-      score += 1200;
+      score += 1600;
       if (hasVerifiedPreferredAss) {
         score += 150;
         reasons.push(`Embedded ${langSpec.label.split(' ')[0]} (ASS)`);
       } else {
         reasons.push(`Embedded ${langSpec.label.split(' ')[0]}`);
       }
+    } else if (probedSubtitles !== undefined) {
+      // Confirmed by EBML/MP4 header probe NOT to contain preferred embedded subtitles:
+      // strip misleading filename/title hints so unverified hints never outrank real hits.
+      score -= 140;
     } else if (hasPreferredSubHint) {
       score += 420;
       reasons.push(`${langSpec.label.split(' ')[0]} Hint`);

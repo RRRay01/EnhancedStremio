@@ -443,9 +443,9 @@ export class StreamPickerUI {
     if (item.hasVerifiedPreferredSub) {
       const tag = item.hasVerifiedPreferredAss ? 'ASS' : 'Embedded';
       parts.push(`<span class="meta-ok">Verified ${lang} (${tag})</span>`);
-    } else if (item.hasPreferredSubHint) {
+    } else if (!item.probedSubtitles && item.hasPreferredSubHint) {
       parts.push(`<span class="meta-ok">${lang} Sub Hint</span>`);
-    } else if (item.hasMultiSubHint) {
+    } else if (!item.probedSubtitles && item.hasMultiSubHint) {
       parts.push(`<span>Multi-Sub</span>`);
     }
 
@@ -497,7 +497,7 @@ export class StreamPickerUI {
       return;
     }
 
-    const maxList = Math.max(5, Math.min(20, this.settings.streamPicker.maxProbeLookups || 12));
+    const maxList = Math.max(5, Math.min(50, this.settings.streamPicker.maxProbeLookups || 50));
     const others = (this.response?.streams ?? []).slice(0, maxList);
     const listHtml = this.expanded
       ? `
