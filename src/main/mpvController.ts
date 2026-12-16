@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { getMpvSlangList, normalizeSubtitleLanguageCode } from '../shared/streamScorer';
 import { getSubtitlePreset } from '../shared/subtitlePresets';
 import type {
   AnimeUpscalePreset,
@@ -47,8 +48,9 @@ const ANIME4K_SHADER_CHAINS: Record<AnimeUpscalePreset, string[]> = {
 };
 
 function resolveBundledResourceDir(subdir: 'shaders' | 'fonts'): string | null {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
   const candidates = [
-    process.resourcesPath ? join(process.resourcesPath, subdir) : '',
+    resourcesPath ? join(resourcesPath, subdir) : '',
     join(__dirname, '..', 'assets', subdir),
     join(process.cwd(), 'assets', subdir),
   ].filter(Boolean);
@@ -115,6 +117,28 @@ const END_FILE_REASONS: Record<number, string> = {
   5: 'redirect',
 };
 
+/**
+ * Normalizes embedded subtitle `lang` fields in mpv's `track-list` (e.g. `ar-SA`, `arb`,
+ * `ar`, or `und` with title `"Arabic"`) to Stremio Web's canonical ISO 639-2 codes (`ara`, `eng`, etc.)
+ * so Stremio groups them under the real language category (e.g. "العربية") instead of a separate
+ * orphan category and auto-selects them immediately.
+ */
+export function normalizeMpvTrackList(parsed: unknown): unknown {
+  if (!Array.isArray(parsed)) return parsed;
+  return parsed.map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const t = entry as Record<string, unknown>;
+    if (t.type !== 'sub' || t.external === true) return entry;
+    const rawLang = typeof t.lang === 'string' ? t.lang : undefined;
+    const rawTitle = typeof t.title === 'string' ? t.title : undefined;
+    const normalized = normalizeSubtitleLanguageCode(rawLang, rawTitle);
+    if (normalized && normalized !== 'und' && normalized !== rawLang) {
+      return { ...t, lang: normalized };
+    }
+    return entry;
+  });
+}
+
 export function parseMpvPropertyValue(name: string, raw: string | null): unknown {
   if (raw === null) return null;
   if (BOOLEAN_PROPS.has(name)) {
@@ -131,7 +155,8 @@ export function parseMpvPropertyValue(name: string, raw: string | null): unknown
   }
   if (JSON_PROPS.has(name)) {
     try {
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      return name === 'track-list' ? normalizeMpvTrackList(parsed) : parsed;
     } catch {
       return null;
     }
@@ -216,6 +241,7 @@ export class MpvController {
     'track-list',
     'chapter-list',
     'path',
+    'sid',
   ]);
   private readonly lastEmittedRaw = new Map<string, string | null>();
 
@@ -235,6 +261,7 @@ export class MpvController {
   private assFontSizePercent = 100;
   private assStylingActive = false;
   private activeStylePreset: SubtitleStylePresetId = 'arabic_cinema';
+  private preferredSubLang = 'ara';
   private static readonly PRESET_GUARDED_PROPS = new Set<string>([
     'sub-font',
     'sub-color',
@@ -421,6 +448,7 @@ export class MpvController {
       bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
       bindings.mpv_set_option_string(ctx, 'sub-ass-override', 'no');
       bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
+      bindings.mpv_set_option_string(ctx, 'slang', getMpvSlangList(this.preferredSubLang));
       bindings.mpv_set_option_string(ctx, 'force-window', 'no');
       const fontsDir = resolveBundledResourceDir('fonts');
       if (fontsDir) {
@@ -1149,6 +1177,45 @@ export class MpvController {
   setSubtitleStylePreset(presetId: SubtitleStylePresetId): void {
     this.activeStylePreset = presetId;
     this.applyActiveSubtitlePresetProps();
+  }
+
+  setPreferredSubLang(langCode: string): void {
+    const clean = (langCode || 'ara').trim().toLowerCase();
+    this.preferredSubLang = clean || 'ara';
+    if (this.ctx && this.bindings) {
+      this.setPropString('slang', getMpvSlangList(this.preferredSubLang));
+    }
+  }
+
+  /**
+   * Directly selects an embedded subtitle track in libmpv (accepts numeric sid or Stremio IDs
+   * like `EMBEDDED_3` / `3`) and reflects `sid` back to Stremio Web so UI + video stay synced.
+   */
+  selectEmbeddedSubtitleTrack(trackId: string | number): { ok: boolean; sid?: number } {
+    if (!this.ctx || !this.bindings || !this.hasActiveFile) {
+      return { ok: false };
+    }
+    let sid: number | null = null;
+    if (typeof trackId === 'number' && Number.isFinite(trackId) && trackId > 0) {
+      sid = Math.round(trackId);
+    } else if (typeof trackId === 'string') {
+      const m = /(\d+)$/.exec(trackId.trim());
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed) && parsed > 0) sid = parsed;
+      }
+    }
+    if (sid === null) return { ok: false };
+
+    const rc = this.setPropString('sid', String(sid));
+    if (rc < 0) return { ok: false };
+
+    this.lastEmittedRaw.set('sid', String(sid));
+    this.emitShellSignal('mpv-prop-change', {
+      name: 'sid',
+      data: sid,
+    });
+    return { ok: true, sid };
   }
 
   playLocalFile(filePath: string, subtitlePaths: string[] = []): { ok: boolean; error?: string } {

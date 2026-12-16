@@ -98,6 +98,8 @@ const bridge: EnhancedBridgeAPI = {
   mpvLoadRetimedSub: (vttUrl: string, title?: string) =>
     ipcRenderer.invoke('se:mpv:loadRetimedSub', vttUrl, title),
   mpvClearRetimedSub: () => ipcRenderer.invoke('se:mpv:clearRetimedSub'),
+  mpvSelectEmbeddedSub: (trackId: string | number) =>
+    ipcRenderer.invoke('se:mpv:selectEmbeddedSub', trackId),
 
   // Watch Party (E2EE)
   getWatchPartyState: () => ipcRenderer.invoke('se:watchParty:getState'),

@@ -1,3 +1,4 @@
+import { normalizeSubtitleLanguageCode } from '../shared/streamScorer';
 import {
   computeCueLayout,
   parseAssPositionTag,
@@ -876,10 +877,23 @@ export class SubtitleFixer {
     this.removeFloatingSubToolbar();
   }
 
+  getEmbeddedTrackCount(): number {
+    const ctrl = this.findStremioVideoController();
+    const embedded = ctrl.state?.subtitlesTracks;
+    return Array.isArray(embedded) ? embedded.length : 0;
+  }
+
   getAvailableSubtitleTracks(): SubtitleTrackCandidate[] {
     const ctrl = this.findStremioVideoController();
     const state = ctrl.state;
     if (!state) return [];
+
+    const pickText = (...vals: unknown[]): string | undefined => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+      }
+      return undefined;
+    };
 
     const result: SubtitleTrackCandidate[] = [];
     const embedded = state.subtitlesTracks;
@@ -889,14 +903,16 @@ export class SubtitleFixer {
         const r = raw as Record<string, unknown>;
         const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
         if (!id) continue;
-        const label = typeof r.label === 'string' ? r.label : undefined;
+        const label = pickText(r.label, r.title, r.name);
         const codec = typeof r.codec === 'string' ? r.codec : undefined;
+        const rawLang = typeof r.lang === 'string' ? r.lang : undefined;
+        const lang = normalizeSubtitleLanguageCode(rawLang, label);
         result.push({
           id,
           kind: 'embedded',
-          lang: typeof r.lang === 'string' ? r.lang : 'und',
+          lang,
           label,
-          origin: typeof r.origin === 'string' ? r.origin : 'Embedded',
+          origin: typeof r.origin === 'string' && r.origin.trim() ? r.origin : 'Embedded',
           codec,
           isAss:
             /\bass\b|\bssa\b/i.test(codec ?? '') ||
@@ -914,12 +930,15 @@ export class SubtitleFixer {
         const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
         if (!id) continue;
         const url = typeof r.url === 'string' ? r.url : undefined;
+        const label = pickText(r.label, r.title, r.name);
+        const rawLang = typeof r.lang === 'string' ? r.lang : undefined;
+        const lang = normalizeSubtitleLanguageCode(rawLang, label);
         result.push({
           id,
           kind: 'external',
-          lang: typeof r.lang === 'string' ? r.lang : 'und',
-          label: typeof r.label === 'string' ? r.label : undefined,
-          origin: typeof r.origin === 'string' ? r.origin : 'External',
+          lang,
+          label,
+          origin: typeof r.origin === 'string' && r.origin.trim() ? r.origin : 'External',
           url,
           isAss: Boolean(url && /\.(?:ass|ssa)(?:$|[?#])/i.test(url)),
         });
@@ -929,55 +948,119 @@ export class SubtitleFixer {
     return result;
   }
 
-  getActiveSelectedSubtitleId(): string | null {
+  getActiveSelectedSubtitleInfo(): { kind: 'embedded' | 'external'; id: string } | null {
     const ctrl = this.findStremioVideoController();
     const state = ctrl.state;
     if (!state) return null;
-    if (typeof state.selectedSubtitlesTrackId === 'string' && state.selectedSubtitlesTrackId) {
-      return state.selectedSubtitlesTrackId;
+    if (
+      (typeof state.selectedSubtitlesTrackId === 'string' ||
+        typeof state.selectedSubtitlesTrackId === 'number') &&
+      String(state.selectedSubtitlesTrackId).length > 0
+    ) {
+      return { kind: 'embedded', id: String(state.selectedSubtitlesTrackId) };
     }
     if (
-      typeof state.selectedExtraSubtitlesTrackId === 'string' &&
-      state.selectedExtraSubtitlesTrackId
+      (typeof state.selectedExtraSubtitlesTrackId === 'string' ||
+        typeof state.selectedExtraSubtitlesTrackId === 'number') &&
+      String(state.selectedExtraSubtitlesTrackId).length > 0
     ) {
-      return state.selectedExtraSubtitlesTrackId;
+      return { kind: 'external', id: String(state.selectedExtraSubtitlesTrackId) };
     }
     return null;
   }
 
+  getActiveSelectedSubtitleId(): string | null {
+    return this.getActiveSelectedSubtitleInfo()?.id ?? null;
+  }
+
   selectSubtitleTrack(kind: 'embedded' | 'external', trackId: string): boolean {
     const ctrl = this.findStremioVideoController();
-    if (ctrl.dispatch) {
-      try {
-        if (kind === 'embedded') {
+    let applied = false;
+
+    if (kind === 'embedded') {
+      // Clear external track first so Stremio Web doesn't leave an external overlay on top
+      if (ctrl.onExtraSubtitlesTrackSelected) {
+        try {
+          ctrl.onExtraSubtitlesTrackSelected(null);
+        } catch {
+          // Non-fatal
+        }
+      } else if (ctrl.setSelectedExtraSubtitlesTrack) {
+        try {
+          ctrl.setSelectedExtraSubtitlesTrack(null);
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      if (ctrl.onSubtitlesTrackSelected) {
+        try {
+          ctrl.onSubtitlesTrackSelected(trackId);
+          applied = true;
+        } catch {
+          // Try next path
+        }
+      }
+      if (!applied && ctrl.setSelectedSubtitlesTrack) {
+        try {
+          ctrl.setSelectedSubtitlesTrack(trackId);
+          applied = true;
+        } catch {
+          // Try next path
+        }
+      }
+      if (ctrl.dispatch) {
+        try {
           ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: null });
           ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: trackId });
-        } else {
-          ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: null });
-          ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: trackId });
+          applied = true;
+        } catch {
+          // Ignore dispatch failure
         }
-        return true;
-      } catch {
-        // Fallback below
       }
+      return applied;
     }
-    if (kind === 'embedded' && ctrl.setSelectedSubtitlesTrack) {
+
+    if (ctrl.onSubtitlesTrackSelected) {
       try {
-        ctrl.setSelectedSubtitlesTrack(trackId);
-        return true;
+        ctrl.onSubtitlesTrackSelected(null);
       } catch {
-        return false;
+        // Non-fatal
+      }
+    } else if (ctrl.setSelectedSubtitlesTrack) {
+      try {
+        ctrl.setSelectedSubtitlesTrack(null);
+      } catch {
+        // Non-fatal
       }
     }
-    if (kind === 'external' && ctrl.setSelectedExtraSubtitlesTrack) {
+
+    if (ctrl.onExtraSubtitlesTrackSelected) {
+      try {
+        ctrl.onExtraSubtitlesTrackSelected(trackId);
+        applied = true;
+      } catch {
+        // Try next path
+      }
+    }
+    if (!applied && ctrl.setSelectedExtraSubtitlesTrack) {
       try {
         ctrl.setSelectedExtraSubtitlesTrack(trackId);
-        return true;
+        applied = true;
       } catch {
-        return false;
+        // Try next path
       }
     }
-    return false;
+    if (ctrl.dispatch) {
+      try {
+        ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: null });
+        ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: trackId });
+        applied = true;
+      } catch {
+        // Ignore dispatch failure
+      }
+    }
+    return applied;
   }
 
   disableExternalStremioSubtitle(): boolean {
@@ -1152,6 +1235,8 @@ export class SubtitleFixer {
 
   private findStremioVideoController(): {
     onExtraSubtitlesDelayChanged?: (ms: number) => void;
+    onSubtitlesTrackSelected?: (id: string | null) => void;
+    onExtraSubtitlesTrackSelected?: (id: string | null) => void;
     setSubtitlesDelay?: (ms: number) => void;
     setSelectedSubtitlesTrack?: (id: string | null) => void;
     setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
@@ -1160,6 +1245,8 @@ export class SubtitleFixer {
   } {
     const result: {
       onExtraSubtitlesDelayChanged?: (ms: number) => void;
+      onSubtitlesTrackSelected?: (id: string | null) => void;
+      onExtraSubtitlesTrackSelected?: (id: string | null) => void;
       setSubtitlesDelay?: (ms: number) => void;
       setSelectedSubtitlesTrack?: (id: string | null) => void;
       setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
@@ -1208,8 +1295,21 @@ export class SubtitleFixer {
       steps++;
 
       const props = fiber.memoizedProps as Record<string, unknown> | null | undefined;
-      if (!result.onExtraSubtitlesDelayChanged && props && typeof props.onExtraSubtitlesDelayChanged === 'function') {
-        result.onExtraSubtitlesDelayChanged = props.onExtraSubtitlesDelayChanged as (ms: number) => void;
+      if (props) {
+        if (!result.onExtraSubtitlesDelayChanged && typeof props.onExtraSubtitlesDelayChanged === 'function') {
+          result.onExtraSubtitlesDelayChanged = props.onExtraSubtitlesDelayChanged as (ms: number) => void;
+        }
+        if (!result.onSubtitlesTrackSelected && typeof props.onSubtitlesTrackSelected === 'function') {
+          result.onSubtitlesTrackSelected = props.onSubtitlesTrackSelected as (id: string | null) => void;
+        }
+        if (
+          !result.onExtraSubtitlesTrackSelected &&
+          typeof props.onExtraSubtitlesTrackSelected === 'function'
+        ) {
+          result.onExtraSubtitlesTrackSelected = props.onExtraSubtitlesTrackSelected as (
+            id: string | null,
+          ) => void;
+        }
       }
 
       let hook = fiber.memoizedState as Record<string, unknown> | null | undefined;
@@ -1224,23 +1324,35 @@ export class SubtitleFixer {
 
         if (candidate && typeof candidate === 'object') {
           if (
-            typeof candidate.setSubtitlesDelay === 'function' &&
             candidate.state &&
             typeof candidate.state === 'object' &&
-            'extraSubtitlesDelay' in (candidate.state as Record<string, unknown>)
+            ('extraSubtitlesDelay' in (candidate.state as Record<string, unknown>) ||
+              'subtitlesTracks' in (candidate.state as Record<string, unknown>))
           ) {
-            result.setSubtitlesDelay = candidate.setSubtitlesDelay as (ms: number) => void;
-            if (typeof candidate.setSelectedSubtitlesTrack === 'function') {
-              result.setSelectedSubtitlesTrack = candidate.setSelectedSubtitlesTrack as (
-                id: string | null,
-              ) => void;
+            if (typeof candidate.setSubtitlesDelay === 'function') {
+              result.setSubtitlesDelay = candidate.setSubtitlesDelay as (ms: number) => void;
             }
-            if (typeof candidate.setSelectedExtraSubtitlesTrack === 'function') {
-              result.setSelectedExtraSubtitlesTrack = candidate.setSelectedExtraSubtitlesTrack as (
-                id: string | null,
-              ) => void;
+            const setSubFn =
+              typeof candidate.setSelectedSubtitlesTrack === 'function'
+                ? candidate.setSelectedSubtitlesTrack
+                : typeof candidate.setSubtitlesTrack === 'function'
+                  ? candidate.setSubtitlesTrack
+                  : null;
+            if (setSubFn && !result.setSelectedSubtitlesTrack) {
+              result.setSelectedSubtitlesTrack = setSubFn as (id: string | null) => void;
             }
-            result.state = candidate.state as Record<string, unknown>;
+            const setExtraFn =
+              typeof candidate.setSelectedExtraSubtitlesTrack === 'function'
+                ? candidate.setSelectedExtraSubtitlesTrack
+                : typeof candidate.setExtraSubtitlesTrack === 'function'
+                  ? candidate.setExtraSubtitlesTrack
+                  : null;
+            if (setExtraFn && !result.setSelectedExtraSubtitlesTrack) {
+              result.setSelectedExtraSubtitlesTrack = setExtraFn as (id: string | null) => void;
+            }
+            if (!result.state) {
+              result.state = candidate.state as Record<string, unknown>;
+            }
           }
 
           if (
@@ -1255,7 +1367,11 @@ export class SubtitleFixer {
         hook = hook.next as Record<string, unknown> | null | undefined;
       }
 
-      if (result.setSubtitlesDelay && result.state) {
+      if (
+        result.state &&
+        result.dispatch &&
+        (result.onSubtitlesTrackSelected || result.setSelectedSubtitlesTrack || result.setSubtitlesDelay)
+      ) {
         return result;
       }
 

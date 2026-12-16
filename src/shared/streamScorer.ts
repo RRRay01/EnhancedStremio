@@ -15,8 +15,8 @@ export const SUPPORTED_SUB_LANGUAGES: LanguageSpec[] = [
   {
     code: 'ara',
     label: 'Arabic (العربية)',
-    isoAliases: ['ara', 'ar', 'arb', 'arabic', 'العربية', 'عربي'],
-    textPatterns: [/\barabic\b/i, /\bara\b/i, /العربية|عربي/, /🇸🇦|🇪🇬|🇦🇪|🇲🇦|🇯🇴|🇱🇧/],
+    isoAliases: ['ara', 'ar', 'arb', 'arabic', 'العربية', 'العربيه', 'عربي', 'عربى'],
+    textPatterns: [/\barabic\b/i, /\bara\b/i, /\barb\b/i, /العربي[ةه]|عرب[يى]/, /🇸🇦|🇪🇬|🇦🇪|🇲🇦|🇯🇴|🇱🇧/],
   },
   {
     code: 'eng',
@@ -103,6 +103,134 @@ export function getLanguageSpec(code: string): LanguageSpec {
       (spec) => spec.code === norm || spec.isoAliases.includes(norm),
     ) ?? SUPPORTED_SUB_LANGUAGES[0]
   );
+}
+
+const EXTRA_ISO_639_2_MAP: Record<string, string> = {
+  it: 'ita',
+  ita: 'ita',
+  ru: 'rus',
+  rus: 'rus',
+  ko: 'kor',
+  kor: 'kor',
+  zh: 'chi',
+  zho: 'chi',
+  chi: 'chi',
+  nl: 'dut',
+  nld: 'dut',
+  dut: 'dut',
+  pl: 'pol',
+  pol: 'pol',
+  he: 'heb',
+  iw: 'heb',
+  heb: 'heb',
+  fa: 'per',
+  fas: 'per',
+  per: 'per',
+  hi: 'hin',
+  hin: 'hin',
+  id: 'ind',
+  ind: 'ind',
+  vi: 'vie',
+  vie: 'vie',
+  th: 'tha',
+  tha: 'tha',
+  el: 'gre',
+  ell: 'gre',
+  gre: 'gre',
+  sv: 'swe',
+  swe: 'swe',
+  no: 'nor',
+  nob: 'nor',
+  nor: 'nor',
+  da: 'dan',
+  dan: 'dan',
+  fi: 'fin',
+  fin: 'fin',
+  cs: 'cze',
+  ces: 'cze',
+  cze: 'cze',
+  hu: 'hun',
+  hun: 'hun',
+  ro: 'rum',
+  ron: 'rum',
+  rum: 'rum',
+  uk: 'ukr',
+  ukr: 'ukr',
+  ms: 'may',
+  msa: 'may',
+  may: 'may',
+};
+
+/**
+ * Normalizes any MKV/MP4/mpv subtitle language tag (e.g. `ar`, `ar-SA`, `ar-001`, `arb`,
+ * `und` + title `"Arabic (Saudi)"`) into Stremio Web's canonical ISO 639-2 code (`ara`, `eng`, etc.)
+ * so embedded tracks appear in the proper language category (e.g. "العربية") and auto-select cleanly.
+ */
+export function normalizeSubtitleLanguageCode(
+  lang?: string | null,
+  title?: string | null,
+): string {
+  const rawLang = (lang ?? '').trim().toLowerCase();
+  const baseLang = rawLang.split(/[-_\s]/)[0] ?? '';
+
+  if (rawLang && baseLang !== 'und' && baseLang !== 'unk' && baseLang !== 'unknown' && baseLang !== 'mul') {
+    for (const spec of SUPPORTED_SUB_LANGUAGES) {
+      if (
+        spec.code === rawLang ||
+        spec.code === baseLang ||
+        spec.isoAliases.includes(rawLang) ||
+        spec.isoAliases.includes(baseLang) ||
+        spec.textPatterns.some((re) => re.test(rawLang))
+      ) {
+        return spec.code;
+      }
+    }
+    if (EXTRA_ISO_639_2_MAP[baseLang]) {
+      return EXTRA_ISO_639_2_MAP[baseLang];
+    }
+  }
+
+  const rawTitle = (title ?? '').trim();
+  if (rawTitle) {
+    for (const spec of SUPPORTED_SUB_LANGUAGES) {
+      if (spec.textPatterns.some((re) => re.test(rawTitle))) {
+        return spec.code;
+      }
+    }
+  }
+
+  return rawLang || 'und';
+}
+
+/**
+ * Builds an mpv `slang` preference list (e.g. `ara,ar,arb,ar-sa,ar-eg,ar-ae,ar-001`)
+ * so libmpv immediately picks matching embedded subtitles on file load.
+ */
+export function getMpvSlangList(preferredCode: string): string {
+  const spec = getLanguageSpec(preferredCode);
+  const codes = new Set<string>([spec.code]);
+  for (const alias of spec.isoAliases) {
+    if (/^[a-z]{2,3}(?:-[a-z0-9]{2,4})?$/i.test(alias)) {
+      codes.add(alias.toLowerCase());
+    }
+  }
+  if (spec.code === 'ara') {
+    codes.add('ar-sa');
+    codes.add('ar-eg');
+    codes.add('ar-ae');
+    codes.add('ar-001');
+  } else if (spec.code === 'eng') {
+    codes.add('en-us');
+    codes.add('en-gb');
+  } else if (spec.code === 'por') {
+    codes.add('pt-br');
+    codes.add('pt-pt');
+  } else if (spec.code === 'spa') {
+    codes.add('es-419');
+    codes.add('es-es');
+    codes.add('es-mx');
+  }
+  return Array.from(codes).join(',');
 }
 
 export function matchesPreferredLanguage(

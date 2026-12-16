@@ -490,6 +490,7 @@ function registerIpcHandlers(
     const updated = settingsStore.update(patch);
     mpvController?.setAssFontSizePercent(updated.subtitles.assFontSizePercent);
     mpvController?.setSubtitleStylePreset(updated.subtitles.stylePreset);
+    mpvController?.setPreferredSubLang(updated.streamPicker.preferredSubLang);
     if (!updated.player.animeUpscaleAutoForAnime) {
       mpvController?.setAnimeUpscalePreset(updated.player.animeUpscalePreset);
     }
@@ -922,6 +923,11 @@ function registerIpcHandlers(
     mpvController?.clearRetimedSubtitle();
   });
 
+  ipcMain.handle('se:mpv:selectEmbeddedSub', (event, trackId: string | number) => {
+    assertMainWindowSender(event);
+    return mpvController?.selectEmbeddedSubtitleTrack(trackId) ?? { ok: false };
+  });
+
   // Watch Party (E2EE)
   ipcMain.handle('se:watchParty:getState', (event) => {
     assertMainWindowSender(event);
@@ -1158,6 +1164,7 @@ async function createMainWindow(
       hostWin = null;
     } else {
       mpvController.setSubtitleStylePreset(settings.subtitles.stylePreset);
+      mpvController.setPreferredSubLang(settings.streamPicker.preferredSubLang);
       if (!settings.player.animeUpscaleAutoForAnime && settings.player.animeUpscalePreset !== 'off') {
         mpvController.setAnimeUpscalePreset(settings.player.animeUpscalePreset);
       }

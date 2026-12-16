@@ -201,9 +201,9 @@ export function rankSubtitleTracks(
     if (isPreferredLang) score += 200;
 
     if (track.kind === 'embedded') {
-      score += 65; // Embedded tracks are almost always frame-accurate in sync
-      if (isAss) score += 18;
-      else score += 8;
+      score += 150; // Embedded tracks are frame-accurate and should beat external subs
+      if (isAss) score += 24;
+      else score += 10;
     } else {
       score += 20;
       if (isAss) score += 10;
@@ -250,7 +250,7 @@ export function rankSubtitleTracks(
     }
 
     if (isHi) score -= 12;
-    if (isForced) score -= 30;
+    if (isForced) score -= 60;
     if (isMachineTranslated) score -= 65;
     if (isTried) score -= 120;
 

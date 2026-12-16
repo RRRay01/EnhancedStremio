@@ -722,6 +722,7 @@ export interface EnhancedBridgeAPI {
   getSubtitleCueList(request: { subtitleUrl?: string; subtitleText?: string }): Promise<SubtitleCueItem[]>;
   mpvLoadRetimedSub(vttUrl: string, title?: string): Promise<{ ok: boolean }>;
   mpvClearRetimedSub(): Promise<void>;
+  mpvSelectEmbeddedSub(trackId: string | number): Promise<{ ok: boolean; sid?: number }>;
   // Watch Party (E2EE)
   getWatchPartyState(): Promise<WatchPartyState>;
   createWatchParty(options?: { nickname?: string; hostOnlyControl?: boolean }): Promise<WatchPartyState>;
