@@ -79,6 +79,7 @@ export class SkipOverlay {
           position: fixed;
           right: 28px;
           bottom: 108px;
+          max-width: calc(100vw - 40px);
           display: flex;
           align-items: center;
           gap: 6px;
@@ -185,6 +186,7 @@ export class SkipOverlay {
           position: fixed;
           left: 50%;
           bottom: 40px;
+          max-width: calc(100vw - 40px);
           transform: translateX(-50%) translateY(8px);
           display: inline-flex;
           align-items: center;
@@ -202,6 +204,12 @@ export class SkipOverlay {
           visibility: hidden;
           pointer-events: none;
           transition: opacity 160ms var(--se-ease), transform 180ms var(--se-ease), visibility 160ms;
+        }
+        .toast-text {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .toast.visible {
           visibility: visible;

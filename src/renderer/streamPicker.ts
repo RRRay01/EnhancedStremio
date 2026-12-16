@@ -99,6 +99,8 @@ export class StreamPickerUI {
           border-bottom: 1px solid var(--se-border);
         }
         .head-title {
+          min-width: 0;
+          flex: 1;
           font-family: var(--se-font-display);
           font-size: 13px;
           font-weight: 700;
@@ -153,15 +155,19 @@ export class StreamPickerUI {
           font-weight: 700;
           color: var(--se-text);
           line-height: 1.3;
+          overflow-wrap: anywhere;
           word-break: break-word;
         }
         .stream-sub {
           font-size: 12px;
           color: var(--se-text-muted);
           line-height: 1.4;
-          max-height: 44px;
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
           overflow: hidden;
-          text-overflow: ellipsis;
+          overflow-wrap: anywhere;
+          word-break: break-word;
           white-space: pre-line;
         }
         .meta-line {

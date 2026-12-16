@@ -130,7 +130,8 @@ export class SubtitleAssist {
           pointer-events: none;
           display: inline-flex;
           align-items: center;
-          gap: 10px;
+          flex-wrap: wrap;
+          gap: 8px 10px;
           padding: 9px 13px;
           border-radius: var(--se-radius-md);
           background: rgba(18, 22, 31, 0.96);
@@ -157,10 +158,12 @@ export class SubtitleAssist {
           font-weight: 600;
           color: var(--se-accent-hover);
           white-space: nowrap;
+          flex-shrink: 0;
         }
         .text {
           font-weight: 600;
           color: var(--se-text);
+          min-width: 0;
           max-width: 300px;
           white-space: nowrap;
           overflow: hidden;
@@ -236,21 +239,29 @@ export class SubtitleAssist {
           gap: 10px;
           padding: 13px 16px;
           border-bottom: 1px solid var(--se-border);
+          min-width: 0;
+        }
+        .pop-head > div:first-child {
+          min-width: 0;
+          flex: 1;
         }
         .pop-title {
           font-family: var(--se-font-display);
           font-size: 13.5px;
           font-weight: 700;
           color: var(--se-text);
+          overflow-wrap: break-word;
         }
         .pop-sub {
           font-size: 11.5px;
           color: var(--se-text-muted);
           margin-top: 2px;
+          overflow-wrap: break-word;
         }
         .pop-body {
           padding: 12px 16px;
           overflow-y: auto;
+          overflow-x: hidden;
           display: flex;
           flex-direction: column;
         }
@@ -260,6 +271,7 @@ export class SubtitleAssist {
           display: flex;
           flex-direction: column;
           gap: 7px;
+          min-width: 0;
         }
         .v-row:first-child { border-top: none; padding-top: 2px; }
         .v-row:last-child { padding-bottom: 2px; }
@@ -268,17 +280,21 @@ export class SubtitleAssist {
           align-items: center;
           justify-content: space-between;
           gap: 8px;
+          min-width: 0;
         }
         .v-name {
           font-size: 13px;
           font-weight: 600;
           color: var(--se-text);
+          overflow-wrap: anywhere;
+          word-break: break-word;
         }
         .v-meta {
           font-size: 11.5px;
           color: var(--se-text-muted);
           margin-top: 2px;
           font-variant-numeric: tabular-nums;
+          overflow-wrap: break-word;
         }
         .v-preview {
           font-family: "SE Cairo", "Cairo", var(--se-font-sans);
@@ -292,6 +308,8 @@ export class SubtitleAssist {
           line-height: 1.5;
           unicode-bidi: plaintext;
           text-align: start;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
 
         .tap-hud {

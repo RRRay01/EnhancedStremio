@@ -8,7 +8,7 @@ import type {
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
 import { decodeStremioPlayerStreamFromHash } from './stremioHash';
-import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
+import { escapeHtml, SE_ICONS, setOverlaySlotVar, UI_BASE_CSS } from './uiTheme';
 
 function computeExpectedPartyTime(
   timeSec: number,
@@ -185,6 +185,7 @@ export class WatchPartyUI {
         }
         .bar {
           height: 36px;
+          max-width: calc(100vw - 40px);
           display: inline-flex;
           align-items: center;
           gap: 10px;
@@ -198,6 +199,7 @@ export class WatchPartyUI {
           font-weight: 600;
           font-variant-numeric: tabular-nums;
           box-shadow: var(--se-shadow-md);
+          overflow: hidden;
         }
         .dot {
           width: 7px;
@@ -213,6 +215,9 @@ export class WatchPartyUI {
           font-size: 11.5px;
           color: var(--se-text);
           white-space: nowrap;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .mini-btn {
           height: 26px;
@@ -295,6 +300,7 @@ export class WatchPartyUI {
         }
         .chat-input {
           flex: 1;
+          min-width: 0;
           height: 30px;
           background: var(--se-bg-canvas);
           border: 1px solid var(--se-border-strong);
@@ -310,6 +316,7 @@ export class WatchPartyUI {
 
         .toast {
           pointer-events: none;
+          max-width: min(360px, calc(100vw - 40px));
           padding: 9px 13px;
           border-radius: var(--se-radius-md);
           background: rgba(18, 22, 31, 0.96);
@@ -317,6 +324,9 @@ export class WatchPartyUI {
           color: var(--se-text);
           font-size: 12.5px;
           font-weight: 600;
+          line-height: 1.4;
+          overflow-wrap: break-word;
+          word-break: break-word;
           box-shadow: var(--se-shadow-md);
           opacity: 0;
           transform: translateY(-4px);
@@ -931,10 +941,12 @@ export class WatchPartyUI {
   private render(): void {
     if (this.state.status === 'idle') {
       this.pillEl.classList.remove('visible');
+      setOverlaySlotVar('--se-party-offset', '0px');
       return;
     }
 
     this.pillEl.classList.add('visible');
+    setOverlaySlotVar('--se-party-offset', '48px');
     const dotCls =
       this.state.status === 'connected'
         ? ''
@@ -971,6 +983,7 @@ export class WatchPartyUI {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.clearDetailAutoClick();
     this.clearLaunchStuckTimer();
+    setOverlaySlotVar('--se-party-offset', '0px');
     this.host.remove();
   }
 }

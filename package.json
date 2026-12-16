@@ -1,6 +1,6 @@
 {
   "name": "stremio-enhanced-custom",
-  "version": "1.5.5",
+  "version": "1.5.6",
   "description": "Custom, security-first Stremio Enhanced desktop wrapper built with CastLabs Electron, IntroDB + AniSkip skip overlays, <1s playback tracking, and local opt-in plugins & CSS themes.",
   "main": "dist/main.cjs",
   "private": true,

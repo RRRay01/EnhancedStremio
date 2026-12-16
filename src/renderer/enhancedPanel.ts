@@ -224,6 +224,10 @@ export class EnhancedPanel {
           padding: 18px 20px 14px;
           border-bottom: 1px solid var(--se-border);
         }
+        .title-group {
+          min-width: 0;
+          flex: 1;
+        }
         .title-group h2 {
           margin: 0;
           font-family: var(--se-font-display);
@@ -231,11 +235,13 @@ export class EnhancedPanel {
           font-weight: 700;
           letter-spacing: -0.01em;
           color: var(--se-text);
+          overflow-wrap: break-word;
         }
         .title-sub {
           margin-top: 2px;
           font-size: 12px;
           color: var(--se-text-muted);
+          overflow-wrap: break-word;
         }
         .icon-close {
           width: 34px;
@@ -301,6 +307,7 @@ export class EnhancedPanel {
         .body {
           flex: 1;
           overflow-y: auto;
+          overflow-x: hidden;
           padding: 18px 20px 28px;
           display: flex;
           flex-direction: column;
@@ -312,13 +319,17 @@ export class EnhancedPanel {
           border: 1px solid var(--se-border);
           border-radius: var(--se-radius-lg);
           padding: 16px;
+          min-width: 0;
+          overflow: hidden;
         }
         .section-head {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 10px;
+          flex-wrap: wrap;
+          gap: 8px 10px;
           margin-bottom: 12px;
+          min-width: 0;
         }
         .section-title {
           font-family: var(--se-font-display);
@@ -326,11 +337,15 @@ export class EnhancedPanel {
           font-weight: 700;
           color: var(--se-text);
           margin: 0;
+          min-width: 0;
+          overflow-wrap: break-word;
         }
         .section-meta {
           font-size: 12px;
           color: var(--se-text-muted);
           line-height: 1.45;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
 
         .row {
@@ -338,16 +353,19 @@ export class EnhancedPanel {
           align-items: center;
           justify-content: space-between;
           gap: 10px;
+          min-width: 0;
         }
         .row-wrap {
           display: flex;
           align-items: center;
           gap: 8px;
           flex-wrap: wrap;
+          min-width: 0;
         }
 
         .btn {
           height: 32px;
+          max-width: 100%;
           padding: 0 12px;
           border-radius: var(--se-radius-sm);
           border: 1px solid var(--se-border-strong);
@@ -356,6 +374,8 @@ export class EnhancedPanel {
           font-size: 12px;
           font-weight: 600;
           white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
           flex-shrink: 0;
           display: inline-flex;
           align-items: center;
@@ -363,6 +383,12 @@ export class EnhancedPanel {
           gap: 6px;
           cursor: pointer;
           transition: background 140ms var(--se-ease), border-color 140ms var(--se-ease), color 140ms var(--se-ease);
+        }
+        .btn-truncate {
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .btn:hover:not(:disabled) {
           background: rgba(255, 255, 255, 0.1);
@@ -431,6 +457,7 @@ export class EnhancedPanel {
 
         .input {
           width: 100%;
+          min-width: 0;
           height: 36px;
           padding: 0 12px;
           border-radius: var(--se-radius-sm);
@@ -450,6 +477,9 @@ export class EnhancedPanel {
 
         .select {
           height: 32px;
+          max-width: 184px;
+          min-width: 0;
+          flex-shrink: 0;
           padding: 0 10px;
           border-radius: var(--se-radius-sm);
           border: 1px solid var(--se-border-strong);
@@ -457,11 +487,14 @@ export class EnhancedPanel {
           color: var(--se-text);
           font-size: 12px;
           font-weight: 500;
+          text-overflow: ellipsis;
           cursor: pointer;
         }
 
         .slider-input {
           width: 112px;
+          max-width: 100%;
+          flex-shrink: 0;
           accent-color: var(--se-accent);
           cursor: pointer;
         }
@@ -489,22 +522,41 @@ export class EnhancedPanel {
           gap: 12px;
           padding: 8px 0;
           border-top: 1px solid var(--se-border);
+          min-width: 0;
+        }
+        .kv-row.center {
+          align-items: center;
         }
         .kv-row:first-child {
           border-top: none;
           padding-top: 0;
         }
+        .kv-row:last-child {
+          padding-bottom: 0;
+        }
         .kv-label {
           font-size: 12px;
+          line-height: 1.4;
           color: var(--se-text-muted);
           white-space: nowrap;
+          flex-shrink: 0;
         }
         .kv-val {
+          flex: 1;
+          min-width: 0;
           font-size: 12px;
           font-weight: 600;
+          line-height: 1.4;
           color: var(--se-text);
           text-align: right;
+          white-space: normal;
+          overflow-wrap: anywhere;
           word-break: break-word;
+        }
+        .kv-val.se-status {
+          display: block;
+          white-space: normal;
+          line-height: 1.4;
         }
 
         .media-title {
@@ -513,11 +565,15 @@ export class EnhancedPanel {
           font-weight: 700;
           color: var(--se-text);
           margin-bottom: 3px;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
         .media-sub {
           font-size: 12px;
           color: var(--se-text-muted);
           margin-bottom: 12px;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
         .time-readout {
           font-family: var(--se-font-mono);
@@ -547,6 +603,14 @@ export class EnhancedPanel {
           gap: 10px;
           padding: 10px 0;
           border-top: 1px solid var(--se-border);
+          min-width: 0;
+        }
+        .seg-item > div:first-child {
+          min-width: 0;
+          flex: 1;
+        }
+        .seg-item > .row-wrap {
+          flex-shrink: 0;
         }
         .seg-item:first-child { border-top: none; padding-top: 0; }
         .seg-item:last-child { padding-bottom: 0; }
@@ -557,6 +621,7 @@ export class EnhancedPanel {
           font-size: 13px;
           font-weight: 600;
           color: var(--se-text);
+          overflow-wrap: break-word;
         }
         .seg-time {
           font-size: 11.5px;
@@ -564,6 +629,7 @@ export class EnhancedPanel {
           font-family: var(--se-font-mono);
           font-variant-numeric: tabular-nums;
           margin-top: 2px;
+          overflow-wrap: break-word;
         }
 
         .lib-item {
@@ -614,6 +680,8 @@ export class EnhancedPanel {
           color: var(--se-text-muted);
           margin-top: 2px;
           font-variant-numeric: tabular-nums;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
         .lib-skips {
           font-size: 11px;
@@ -621,6 +689,8 @@ export class EnhancedPanel {
           margin-top: 4px;
           font-family: var(--se-font-mono);
           font-variant-numeric: tabular-nums;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
 
         .switch {
@@ -675,6 +745,11 @@ export class EnhancedPanel {
           padding: 11px 0;
           border-top: 1px solid var(--se-border);
           gap: 14px;
+          min-width: 0;
+        }
+        .setting-row > div:first-child {
+          min-width: 0;
+          flex: 1;
         }
         .setting-row:first-of-type { border-top: none; padding-top: 2px; }
         .setting-row:last-child { padding-bottom: 0; }
@@ -682,12 +757,16 @@ export class EnhancedPanel {
           font-size: 13px;
           font-weight: 600;
           color: var(--se-text);
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
         .setting-hint {
           font-size: 12px;
           color: var(--se-text-muted);
           margin-top: 2px;
           line-height: 1.4;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
 
         .seg-table {
@@ -809,6 +888,14 @@ export class EnhancedPanel {
           font-family: var(--se-font-display);
           font-size: 13.5px;
           font-weight: 700;
+          min-width: 0;
+        }
+        .modal-title {
+          min-width: 0;
+          flex: 1;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
         }
         .modal-code {
           margin: 0;
@@ -1301,11 +1388,11 @@ export class EnhancedPanel {
                 (a) => `
                   <div class="divider-row">
                     <div class="row">
-                      <div class="setting-label">${escapeHtml(a.name)}</div>
-                      <span class="se-mono" style="font-size:11.5px; color:var(--se-text-muted);">v${escapeHtml(a.version)}</span>
+                      <div class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</div>
+                      <span class="se-mono" style="font-size:11.5px; color:var(--se-text-muted); flex-shrink:0;">v${escapeHtml(a.version)}</span>
                     </div>
                     ${a.description ? `<div class="setting-hint">${escapeHtml(a.description.slice(0, 140))}</div>` : ''}
-                    <div style="font-size:11px; color:var(--se-text-subtle); margin-top:4px;">${escapeHtml(a.types.join(' · ') || a.id)}</div>
+                    <div style="font-size:11px; color:var(--se-text-subtle); margin-top:4px; overflow-wrap:break-word;">${escapeHtml(a.types.join(' · ') || a.id)}</div>
                   </div>
                 `,
               )
@@ -1690,16 +1777,16 @@ export class EnhancedPanel {
         </div>
         <div class="kv-row">
           <span class="kv-label">Streaming server</span>
-          <span class="kv-val se-status ${srvClass}">${escapeHtml(srvLabel)}</span>
+          <span class="kv-val se-status ${srvClass}" title="${escapeHtml(srvLabel)}">${escapeHtml(srvLabel)}</span>
         </div>
         <div class="kv-row">
           <span class="kv-label">Video engine</span>
-          <span class="kv-val se-status ${mpvClass}">${escapeHtml(mpvLabel)}</span>
+          <span class="kv-val se-status ${mpvClass}" title="${escapeHtml(mpvLabel)}">${escapeHtml(mpvLabel)}</span>
         </div>
-        <div class="kv-row">
+        <div class="kv-row center">
           <span class="kv-label">Release</span>
-          <div class="row-wrap" style="justify-content:flex-end;">
-            <span class="se-status ${updateStatusCls} se-tabular">${escapeHtml(updateStatusText)}</span>
+          <div class="row-wrap" style="flex:1; justify-content:flex-end;">
+            <span class="se-status ${updateStatusCls} se-tabular" style="white-space:normal; text-align:right; overflow-wrap:anywhere;">${escapeHtml(updateStatusText)}</span>
             <button class="btn compact ${updateActionId !== 'check-updates' ? 'primary' : ''}" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
               ${escapeHtml(updateActionText)}
             </button>
@@ -1797,8 +1884,8 @@ export class EnhancedPanel {
         .map(
           (m) => `
           <div class="divider-row row">
-            <span class="setting-label">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
-            <span class="se-status ${m.isHost ? 'ok' : 'muted'}">${m.isHost ? 'Host' : 'Guest'}</span>
+            <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
+            <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
           </div>
         `,
         )
@@ -1932,8 +2019,8 @@ export class EnhancedPanel {
       .map(
         (m) => `
         <div class="divider-row row">
-          <span class="setting-label">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
-          <span class="se-status ${m.isHost ? 'ok' : 'muted'}">${m.isHost ? 'Host' : 'Guest'}</span>
+          <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
+          <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
         </div>
       `,
       )
@@ -1965,8 +2052,8 @@ export class EnhancedPanel {
           <div class="room-code">${escapeHtml(wp.roomCode || '')}</div>
           <div style="text-align:center; font-size:12px; color:var(--se-ok-text); min-height:18px; margin-bottom:10px;" data-wp-copy-feedback>${escapeHtml(this.partyCopyFeedback)}</div>
           <div class="row" style="margin-bottom:12px;">
-            <button class="btn primary" style="flex:1;" data-wp-copy-code>${SE_ICONS.copy} Copy Code</button>
-            <button class="btn" style="flex:1;" data-wp-copy-link>Copy Invite Link</button>
+            <button class="btn primary" style="flex:1; min-width:0;" data-wp-copy-code>${SE_ICONS.copy} <span class="btn-truncate">Copy Code</span></button>
+            <button class="btn" style="flex:1; min-width:0;" data-wp-copy-link><span class="btn-truncate">Copy Invite Link</span></button>
           </div>
           ${
             wp.isHost
@@ -1984,8 +2071,8 @@ export class EnhancedPanel {
           }
           ${
             wp.remotePlayback
-              ? `<button class="btn primary" style="width:100%; margin-top:8px;" data-wp-open-remote>
-                  Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
+              ? `<button class="btn primary" style="width:100%; margin-top:8px;" data-wp-open-remote title="${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)}">
+                  <span class="btn-truncate">Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})</span>
                 </button>`
               : ''
           }
@@ -2133,11 +2220,11 @@ export class EnhancedPanel {
               return `
                 <div class="divider-row">
                   <div class="row">
-                    <div class="lib-name" style="max-width:270px;" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
-                    <span class="se-status ${statusCls}">${escapeHtml(item.status)}</span>
+                    <div class="lib-name" style="min-width:0; flex:1;" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+                    <span class="se-status ${statusCls}" style="flex-shrink:0;">${escapeHtml(item.status)}</span>
                   </div>
                   <div class="lib-sub se-tabular">${escapeHtml(statsLine)}</div>
-                  ${item.error ? `<div style="font-size:11.5px; color:var(--se-err-text); margin-top:4px;">${escapeHtml(item.error)}</div>` : ''}
+                  ${item.error ? `<div style="font-size:11.5px; color:var(--se-err-text); margin-top:4px; overflow-wrap:anywhere;">${escapeHtml(item.error)}</div>` : ''}
                   ${
                     item.status === 'downloading' || item.status === 'paused'
                       ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`

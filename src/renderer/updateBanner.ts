@@ -56,7 +56,7 @@ export class UpdateBanner {
         .card {
           position: fixed;
           right: 20px;
-          top: 68px;
+          top: calc(68px + var(--se-party-offset, 0px));
           width: 352px;
           max-width: calc(100vw - 36px);
           background: rgba(18, 22, 31, 0.97);
@@ -68,11 +68,12 @@ export class UpdateBanner {
           display: flex;
           flex-direction: column;
           gap: 10px;
+          overflow: hidden;
           opacity: 0;
           visibility: hidden;
           transform: translateY(-8px);
           pointer-events: none;
-          transition: opacity 180ms var(--se-ease), transform 200ms var(--se-ease), visibility 180ms;
+          transition: top 180ms var(--se-ease), opacity 180ms var(--se-ease), transform 200ms var(--se-ease), visibility 180ms;
         }
         .card.visible {
           visibility: visible;
@@ -84,6 +85,11 @@ export class UpdateBanner {
           display: flex;
           align-items: center;
           gap: 11px;
+          min-width: 0;
+        }
+        .top > div:last-child {
+          min-width: 0;
+          flex: 1;
         }
         .icon-box {
           width: 32px;
@@ -102,12 +108,15 @@ export class UpdateBanner {
           font-size: 13.5px;
           font-weight: 700;
           color: var(--se-text);
+          overflow-wrap: break-word;
         }
         .sub {
           font-size: 11.5px;
           color: var(--se-text-muted);
           margin-top: 2px;
           font-variant-numeric: tabular-nums;
+          overflow-wrap: break-word;
+          word-break: break-word;
         }
         .notes {
           display: none;
@@ -120,6 +129,8 @@ export class UpdateBanner {
           padding: 9px 10px;
           max-height: 92px;
           overflow-y: auto;
+          overflow-wrap: break-word;
+          word-break: break-word;
           white-space: pre-wrap;
         }
         .notes.visible {

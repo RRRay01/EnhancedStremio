@@ -100,8 +100,9 @@ export class MoreLikeThisRow {
         }
 
         .drawer {
-          width: min(680px, calc(100vw - 446px));
-          min-width: min(300px, calc(100vw - 48px));
+          width: min(680px, calc(100vw - 48px - var(--se-stream-picker-open, 0) * 402px));
+          max-width: calc(100vw - 48px);
+          min-width: min(260px, calc(100vw - 48px));
           border-radius: var(--se-radius-lg);
           background: rgba(18, 22, 31, 0.97);
           border: 1px solid var(--se-border-strong);
@@ -116,6 +117,14 @@ export class MoreLikeThisRow {
           gap: 10px;
           padding: 12px 14px;
           border-bottom: 1px solid var(--se-border);
+          min-width: 0;
+        }
+        .head > div:first-child {
+          min-width: 0;
+          flex: 1;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .head-title {
           font-family: var(--se-font-display);
