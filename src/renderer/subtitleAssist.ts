@@ -8,7 +8,6 @@ import type {
   EnhancedBridgeAPI,
   MediaContext,
   SubtitleBatchVerifyResponse,
-  SubtitleCueItem,
   VerifiedSubtitleCandidate,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
@@ -63,10 +62,42 @@ function isEditableTarget(e: KeyboardEvent): boolean {
   return false;
 }
 
+function extractActiveReleaseText(): string {
+  try {
+    const hash = window.location.hash || '';
+    const m = /^#\/player\/([^/]+)/.exec(hash);
+    if (m && m[1]) {
+      const b64 = decodeURIComponent(m[1]).replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+      const bin = atob(padded);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const jsonStr = new TextDecoder().decode(bytes);
+      const parsed = JSON.parse(jsonStr) as {
+        name?: string;
+        title?: string;
+        description?: string;
+        behaviorHints?: { filename?: string; bingeGroup?: string };
+      };
+      const parts = [
+        parsed.behaviorHints?.filename,
+        parsed.title,
+        parsed.description,
+        parsed.name,
+        parsed.behaviorHints?.bingeGroup,
+      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      if (parts.length > 0) return parts.join(' ');
+    }
+  } catch {
+    // Fallback to document.title
+  }
+  return document.title || '';
+}
+
 /**
  * 1. Smart Auto-Pick + Batch Auto-Verify (parallel fetch top 10 external subtitles, dedup, CP1256 & FPS fix).
  * 2. Top-5 Verified Subtitle Picker Popover with live RTL Arabic preview lines & sync indicators.
- * 3. 1-Click Tap-to-Sync HUD (`Shift+S` / Spoken Now).
+ * 3. Instant Quick Sync HUD (`Shift+S` or `[` / `]` hotkeys) for live subtitle offset adjustment.
  * 4. One-key `V` subtitle cycling + per-series memory + Anime4K GPU hotkey (`Ctrl+Shift+U`).
  */
 export class SubtitleAssist {
@@ -91,9 +122,8 @@ export class SubtitleAssist {
   private popoverOpen = false;
   private activeVerifiedTrackId = '';
 
-  private tapHudOpen = false;
-  private tapCues: SubtitleCueItem[] = [];
-  private tapCueIdx = 0;
+  private quickSyncOpen = false;
+  private currentDelaySec = 0;
 
   private onRunAutoSync?: () => Promise<void>;
 
@@ -298,8 +328,10 @@ export class SubtitleAssist {
           transform: translateX(-50%) translateY(8px);
           display: flex;
           align-items: center;
-          gap: 8px;
-          padding: 10px 14px;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 6px;
+          padding: 9px 12px;
           border-radius: var(--se-radius-md);
           background: rgba(18, 22, 31, 0.97);
           border: 1px solid var(--se-accent-border);
@@ -318,21 +350,41 @@ export class SubtitleAssist {
           transform: translateX(-50%) translateY(0);
           pointer-events: auto;
         }
-        .tap-line {
-          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
-          font-size: 13.5px;
-          font-weight: 600;
-          color: var(--se-accent-hover);
-          max-width: 320px;
+        .sync-label {
+          font-size: 11.5px;
+          font-weight: 700;
+          color: var(--se-text-muted);
+          margin-right: 4px;
           white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-          unicode-bidi: plaintext;
+        }
+        .sync-val {
+          font-family: var(--se-font-mono);
+          font-size: 12.5px;
+          font-weight: 700;
+          color: var(--se-accent-hover);
+          min-width: 64px;
+          text-align: center;
+          padding: 0 8px;
+          height: 28px;
+          border-radius: var(--se-radius-sm);
+          border: 1px solid var(--se-accent-border);
+          background: rgba(245, 158, 11, 0.1);
+          cursor: pointer;
+          font-variant-numeric: tabular-nums;
+        }
+        .sync-val:hover {
+          background: rgba(245, 158, 11, 0.2);
+        }
+        .sync-sep {
+          width: 1px;
+          height: 18px;
+          background: var(--se-border-strong);
+          margin: 0 2px;
         }
       </style>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
       <div class="popover" id="popover" role="dialog" aria-label="Verified Subtitles"></div>
-      <div class="tap-hud" id="taphud" role="dialog" aria-label="Tap to sync subtitles"></div>
+      <div class="tap-hud" id="taphud" role="dialog" aria-label="Quick Subtitle Sync"></div>
     `;
     this.toastEl = this.shadow.getElementById('toast') as HTMLDivElement;
     this.popoverEl = this.shadow.getElementById('popover') as HTMLDivElement;
@@ -359,6 +411,7 @@ export class SubtitleAssist {
     });
 
     window.addEventListener('keydown', this.handleKeyDown, true);
+    window.addEventListener('mousedown', this.handleOutsideMouseDown, true);
 
     this.tracker.on('media', (snap) => {
       this.onMediaChanged(snap.media, snap.isPlayerRoute);
@@ -367,12 +420,28 @@ export class SubtitleAssist {
       if (!snap.isPlayerRoute) {
         this.clearAutoPickPoll();
         this.currentMediaKey = '';
+        this.currentDelaySec = 0;
         this.closePopover();
         this.closeTapHud();
         void this.bridge.mpvClearRetimedSub();
       }
     });
   }
+
+  private readonly handleOutsideMouseDown = (e: MouseEvent): void => {
+    if (!this.popoverOpen && !this.quickSyncOpen) return;
+    const path = e.composedPath();
+    if (path.includes(this.host) || path.includes(this.popoverEl) || path.includes(this.tapHudEl)) {
+      return;
+    }
+    const inlineToolbar = document.getElementById('se-inline-sub-toolbar');
+    if (inlineToolbar && path.includes(inlineToolbar)) {
+      return;
+    }
+    if (this.popoverOpen) {
+      this.closePopover();
+    }
+  };
 
   updateSettings(next: AppSettings): void {
     this.settings = next;
@@ -401,6 +470,7 @@ export class SubtitleAssist {
     this.cachedBatchMediaKey = '';
     this.cachedBatchResult = null;
     this.activeVerifiedTrackId = '';
+    this.currentDelaySec = 0;
     this.closePopover();
     this.closeTapHud();
     void this.bridge.mpvClearRetimedSub();
@@ -409,14 +479,19 @@ export class SubtitleAssist {
 
     if (this.settings.subtitles.smartAutoPick || this.settings.subtitles.autoVerifyExternalBatch) {
       let attempts = 0;
-      this.autoPickPollTimer = window.setInterval(() => {
+      const runPollTick = () => {
         attempts++;
-        if (attempts > 20 || this.autoPickedForMedia) {
+        if (attempts > 24 || this.autoPickedForMedia || this.currentMediaKey !== key) {
           this.clearAutoPickPoll();
           return;
         }
         const ranked = this.getRankedPreferredTracks();
-        if (ranked.length === 0) return;
+        if (ranked.length === 0) {
+          // Fast polling for the first ~1.8s after episode load, then gentler cadence
+          const delayMs = attempts <= 8 ? 220 : 550;
+          this.autoPickPollTimer = window.setTimeout(runPollTick, delayMs);
+          return;
+        }
 
         this.autoPickedForMedia = true;
         this.clearAutoPickPoll();
@@ -453,13 +528,14 @@ export class SubtitleAssist {
             this.showToast('Auto Sub', fallback.displayLabel, ranked.length > 1, true);
           }
         });
-      }, 650);
+      };
+      this.autoPickPollTimer = window.setTimeout(runPollTick, 180);
     }
   }
 
   private clearAutoPickPoll(): void {
     if (this.autoPickPollTimer !== null) {
-      clearInterval(this.autoPickPollTimer);
+      clearTimeout(this.autoPickPollTimer);
       this.autoPickPollTimer = null;
     }
   }
@@ -518,6 +594,7 @@ export class SubtitleAssist {
       if (res.ok) {
         this.subtitleFixer.disableExternalStremioSubtitle();
       }
+      this.currentDelaySec = 0;
     } else {
       await this.bridge.mpvClearRetimedSub();
       this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
@@ -525,6 +602,7 @@ export class SubtitleAssist {
       if (!applied) {
         void this.bridge.mpvSetSubDelay(candidate.offsetSec);
       }
+      this.currentDelaySec = candidate.offsetSec;
     }
 
     if (this.currentMedia?.imdbId) {
@@ -577,7 +655,7 @@ export class SubtitleAssist {
     if (this.batchVerifying && !res) {
       bodyHtml = `<div style="padding:20px 8px; text-align:center; color:var(--se-text-muted); font-size:12.5px;">Verifying top 10 external subtitles in parallel...</div>`;
     } else if (!res || res.verified.length === 0) {
-      bodyHtml = `<div style="padding:14px 4px; color:var(--se-text-muted); font-size:12.5px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Try Spoken Now (Shift+S).')}</div>`;
+      bodyHtml = `<div style="padding:14px 4px; color:var(--se-text-muted); font-size:12.5px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Use Sync ± (Shift+S) or [ / ] to nudge timing.')}</div>`;
     } else {
       bodyHtml = res.verified
         .map((c, idx) => {
@@ -636,84 +714,76 @@ export class SubtitleAssist {
 
   async triggerTapToSync(): Promise<void> {
     if (!this.tracker.getSnapshot().isPlayerRoute) return;
-
-    if (this.tapHudOpen && this.tapCues.length > 0) {
-      const cue = this.tapCues[this.tapCueIdx];
-      if (cue) {
-        const nowTime = this.tracker.getSnapshot().currentTime;
-        const offset = Math.round((nowTime - cue.startSec) * 100) / 100;
-        await this.bridge.mpvClearRetimedSub();
-        const applied = this.subtitleFixer.setExternalSubtitleDelaySec(offset);
-        if (!applied) {
-          void this.bridge.mpvSetSubDelay(offset);
-        }
-        this.closeTapHud();
-        const sign = offset >= 0 ? '+' : '';
-        this.showToast('Tap-to-Sync', `Snapped ${sign}${offset.toFixed(2)}s`, false, false, false);
-        return;
-      }
-    }
-
-    const subtitleUrl = this.subtitleFixer.getActiveExternalSubtitleUrl() ?? undefined;
-    const subtitleText = this.subtitleFixer.getCapturedSubtitleText() ?? undefined;
-    const cues = await this.bridge.getSubtitleCueList({ subtitleUrl, subtitleText });
-    if (cues.length === 0) {
-      this.showToast('Tap-to-Sync', 'Load an external subtitle first', false, false, false);
-      return;
-    }
-
-    this.tapCues = cues;
-    const nowTime = this.tracker.getSnapshot().currentTime;
-    const currentDelay = this.subtitleFixer.getExternalSubtitleDelaySec();
-    const targetSec = Math.max(0, nowTime - currentDelay);
-
-    let bestIdx = 0;
-    let bestDiff = Infinity;
-    for (let i = 0; i < cues.length; i++) {
-      const diff = Math.abs(cues[i].startSec - targetSec);
-      if (diff < bestDiff) {
-        bestDiff = diff;
-        bestIdx = i;
-      }
-    }
-    this.tapCueIdx = bestIdx;
-    this.tapHudOpen = true;
-    this.renderTapHud();
-  }
-
-  private closeTapHud(): void {
-    this.tapHudOpen = false;
-    this.tapHudEl.classList.remove('open');
-  }
-
-  private renderTapHud(): void {
-    if (!this.tapHudOpen || this.tapCues.length === 0) {
+    if (this.quickSyncOpen) {
       this.closeTapHud();
       return;
     }
-    const cue = this.tapCues[this.tapCueIdx];
+    this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+    this.quickSyncOpen = true;
+    this.renderQuickSyncHud();
+  }
+
+  private applyLiveDelaySec(nextDelaySec: number, showToastFeedback = false): void {
+    const clean = Math.max(-60, Math.min(60, Math.round(nextDelaySec * 100) / 100));
+    this.currentDelaySec = Object.is(clean, -0) ? 0 : clean;
+    void this.bridge.mpvClearRetimedSub();
+    const applied = this.subtitleFixer.setExternalSubtitleDelaySec(this.currentDelaySec);
+    if (!applied || this.settings.player.useLibmpv) {
+      void this.bridge.mpvSetSubDelay(this.currentDelaySec);
+    }
+    if (this.quickSyncOpen) {
+      this.renderQuickSyncHud();
+    }
+    if (showToastFeedback) {
+      const sign = this.currentDelaySec > 0 ? '+' : '';
+      this.showToast('Sub Sync', `${sign}${this.currentDelaySec.toFixed(2)}s`, false, false, false);
+    }
+  }
+
+  private closeTapHud(): void {
+    this.quickSyncOpen = false;
+    this.tapHudEl.classList.remove('open');
+  }
+
+  private renderQuickSyncHud(): void {
+    if (!this.quickSyncOpen) {
+      this.closeTapHud();
+      return;
+    }
+    const sign = this.currentDelaySec > 0 ? '+' : '';
+    const formatted = `${sign}${this.currentDelaySec.toFixed(2)}s`;
     this.tapHudEl.classList.add('open');
     this.tapHudEl.innerHTML = `
-      <button class="btn" id="tap-prev" title="Previous line" aria-label="Previous subtitle line">${SE_ICONS.chevronLeft}</button>
-      <div class="tap-line" dir="auto">${escapeHtml(cue.text.replace(/\s+/g, ' '))}</div>
-      <button class="btn" id="tap-next" title="Next line" aria-label="Next subtitle line">${SE_ICONS.chevronRight}</button>
-      <button class="btn primary" id="tap-snap">Spoken Now (Shift+S)</button>
+      <span class="sync-label">Sub Sync</span>
+      <button class="btn" data-nudge="-1" title="Earlier by 1.0s">-1s</button>
+      <button class="btn" data-nudge="-0.25" title="Earlier by 0.25s ([)">-0.25s</button>
+      <button class="btn" data-nudge="-0.1" title="Earlier by 0.1s">-0.1s</button>
+      <button class="sync-val" id="sync-reset" title="Click to reset delay to 0.00s">${escapeHtml(formatted)}</button>
+      <button class="btn" data-nudge="0.1" title="Later by 0.1s">+0.1s</button>
+      <button class="btn" data-nudge="0.25" title="Later by 0.25s (])">+0.25s</button>
+      <button class="btn" data-nudge="1" title="Later by 1.0s">+1s</button>
+      <span class="sync-sep" aria-hidden="true"></span>
+      <button class="btn primary" id="sync-auto" title="Auto-align subtitles to audio">Auto</button>
       <button class="btn" id="tap-close" aria-label="Close">${SE_ICONS.close}</button>
     `;
-    this.tapHudEl.querySelector('#tap-prev')?.addEventListener('click', () => {
-      if (this.tapCueIdx > 0) {
-        this.tapCueIdx--;
-        this.renderTapHud();
-      }
+    for (const btn of Array.from(this.tapHudEl.querySelectorAll<HTMLButtonElement>('[data-nudge]'))) {
+      btn.addEventListener('click', () => {
+        const delta = Number(btn.dataset.nudge);
+        if (Number.isFinite(delta)) {
+          this.applyLiveDelaySec(this.currentDelaySec + delta);
+        }
+      });
+    }
+    this.tapHudEl.querySelector('#sync-reset')?.addEventListener('click', () => {
+      this.applyLiveDelaySec(0);
     });
-    this.tapHudEl.querySelector('#tap-next')?.addEventListener('click', () => {
-      if (this.tapCueIdx < this.tapCues.length - 1) {
-        this.tapCueIdx++;
-        this.renderTapHud();
+    this.tapHudEl.querySelector('#sync-auto')?.addEventListener('click', () => {
+      if (this.onRunAutoSync) {
+        void this.onRunAutoSync().then(() => {
+          this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+          if (this.quickSyncOpen) this.renderQuickSyncHud();
+        });
       }
-    });
-    this.tapHudEl.querySelector('#tap-snap')?.addEventListener('click', () => {
-      void this.triggerTapToSync();
     });
     this.tapHudEl.querySelector('#tap-close')?.addEventListener('click', () => this.closeTapHud());
   }
@@ -757,7 +827,7 @@ export class SubtitleAssist {
     const pref = this.loadSeriesPref(this.currentMedia?.imdbId);
     const ranked = rankSubtitleTracks(all, {
       preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
-      activeReleaseText: document.title || '',
+      activeReleaseText: extractActiveReleaseText(),
       rememberedKind: pref?.kind,
       rememberedOrigin: pref?.origin,
       triedIds: this.triedTrackIds,
@@ -936,7 +1006,7 @@ export class SubtitleAssist {
         this.closePopover();
         return;
       }
-      if (this.tapHudOpen) {
+      if (this.quickSyncOpen) {
         this.closeTapHud();
         return;
       }
@@ -954,6 +1024,13 @@ export class SubtitleAssist {
     if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
       void this.triggerTapToSync();
+      return;
+    }
+
+    if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && (e.key === '[' || e.key === ']')) {
+      e.preventDefault();
+      const delta = e.key === '[' ? -0.25 : 0.25;
+      this.applyLiveDelaySec(this.currentDelaySec + delta, !this.quickSyncOpen);
       return;
     }
 

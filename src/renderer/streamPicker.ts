@@ -49,6 +49,8 @@ export class StreamPickerUI {
   private expanded = false;
   private dismissedRouteKey = '';
   private hoverTimer: number | null = null;
+  private annotateTimer: number | null = null;
+  private unsubStreamsUpdated: (() => void) | null = null;
 
   constructor(
     private readonly bridge: EnhancedBridgeAPI,
@@ -294,7 +296,7 @@ export class StreamPickerUI {
     window.addEventListener('popstate', this.onRouteChange);
     window.addEventListener('se:routechange', this.onRouteChange);
     window.addEventListener('keydown', this.onKeyDown);
-    this.bridge.onStreamsUpdated((updated) => {
+    this.unsubStreamsUpdated = this.bridge.onStreamsUpdated((updated) => {
       if (this.currentRoute && updated.videoId === this.currentRoute.videoId) {
         this.response = updated;
         this.probing = false;
@@ -545,7 +547,11 @@ export class StreamPickerUI {
     }
     this.bindHandlers();
     this.annotateNativeStreamRows();
-    window.setTimeout(() => this.annotateNativeStreamRows(), 350);
+    if (this.annotateTimer !== null) window.clearTimeout(this.annotateTimer);
+    this.annotateTimer = window.setTimeout(() => {
+      this.annotateTimer = null;
+      this.annotateNativeStreamRows();
+    }, 350);
   }
 
   private annotateNativeStreamRows(): void {
@@ -665,6 +671,12 @@ export class StreamPickerUI {
 
   dispose(): void {
     this.clearHoverTimer();
+    if (this.annotateTimer !== null) {
+      window.clearTimeout(this.annotateTimer);
+      this.annotateTimer = null;
+    }
+    this.unsubStreamsUpdated?.();
+    this.unsubStreamsUpdated = null;
     window.removeEventListener('hashchange', this.onRouteChange);
     window.removeEventListener('popstate', this.onRouteChange);
     window.removeEventListener('se:routechange', this.onRouteChange);

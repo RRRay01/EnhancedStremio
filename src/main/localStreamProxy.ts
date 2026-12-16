@@ -4,8 +4,8 @@ import https from 'node:https';
 
 const BLOCK_SIZE = 1024 * 1024; // 1 MiB aligned blocks for lower latency & finer parallelism
 const TAIL_PREFETCH_BYTES = 512 * 1024; // 512 KiB tail prefetch for Matroska Cues / Tags / MP4 moov
-const MAX_CACHE_BLOCKS = 24; // 24 x 1 MiB = 24 MiB bounded RAM cache
-const READAHEAD_BLOCKS = 3; // 3 parallel read-ahead blocks (max 4 concurrent connections -> avoids Debrid/CDN 429s)
+const MAX_CACHE_BLOCKS = 32; // 32 x 1 MiB = 32 MiB bounded RAM cache
+const READAHEAD_BLOCKS = 4; // 4 parallel read-ahead blocks (max 5 concurrent connections -> fast startup without 429s)
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
 const UPSTREAM_TIMEOUT_MS = 18_000;
@@ -294,6 +294,10 @@ export class LocalStreamProxy {
         this.abortStreamById(this.activeStreamId);
       }
       this.activeStreamId = id;
+      // If this stream was already prewarmed, start striped read-ahead immediately before libmpv opens HTTP
+      if (state.meta?.acceptRanges) {
+        this.triggerReadahead(state, state.meta, 0);
+      }
     }
 
     void this.ensureMetadata(state);
@@ -340,31 +344,32 @@ export class LocalStreamProxy {
       const meta = await this.ensureMetadata(state);
       if (!meta) return { ok: false, bytesWarmed: 0 };
 
-      // Await Block 0 completion (or existing cached block 0)
+      // Kick off extra opening blocks & tail prefetch in parallel with Block 0 finishing!
+      const waitTasks: Array<Promise<Buffer | null>> = [];
       const inFlight0 = state.inFlightBlocks.get(0);
-      if (inFlight0) await inFlight0.promise;
-      let bytesWarmed = state.blocks.get(0)?.byteLength ?? 0;
+      if (inFlight0) waitTasks.push(inFlight0.promise);
 
-      // Optionally prefetch extra opening blocks (e.g. 2 MiB for Next Episode binge start)
       const extraBlocks = Math.max(0, Math.min(4, (normalized.prefetchBlocks ?? 1) - 1));
       if (extraBlocks > 0 && meta.acceptRanges && meta.totalSize) {
-        const extraPromises: Array<Promise<Buffer | null>> = [];
         for (let b = 1; b <= extraBlocks; b++) {
           if (b * BLOCK_SIZE < meta.totalSize) {
             const inf = this.startBlockFetch(state, meta, b);
-            if (inf) extraPromises.push(inf.promise);
+            if (inf) waitTasks.push(inf.promise);
           }
-        }
-        const results = await Promise.all(extraPromises);
-        for (const buf of results) {
-          if (buf) bytesWarmed += buf.byteLength;
         }
       }
 
       if (meta.acceptRanges && meta.totalSize && meta.totalSize > TAIL_PREFETCH_BYTES) {
-        const tail = await this.ensureTail(state, meta);
-        bytesWarmed += tail?.byteLength ?? 0;
+        waitTasks.push(this.ensureTail(state, meta));
       }
+
+      await Promise.all(waitTasks);
+
+      let bytesWarmed = state.blocks.get(0)?.byteLength ?? 0;
+      for (let b = 1; b <= extraBlocks; b++) {
+        bytesWarmed += state.blocks.get(b)?.byteLength ?? 0;
+      }
+      bytesWarmed += state.tailBuffer?.byteLength ?? 0;
 
       return { ok: true, finalUrl: meta.finalUrl, bytesWarmed };
     } finally {
@@ -572,8 +577,18 @@ export class LocalStreamProxy {
     };
     state.inFlightBlocks.set(blockIdx, inFlight);
 
+    const signal = state.abortController.signal;
+    const onAbort = () => {
+      if (!res.destroyed) res.destroy();
+      finishFail();
+    };
+    const cleanupAbort = () => {
+      signal.removeEventListener('abort', onAbort);
+    };
+
     const finishSuccess = () => {
       if (inFlight.done) return;
+      cleanupAbort();
       const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
       const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
       this.storeBlock(state, blockIdx, trimmed);
@@ -585,12 +600,19 @@ export class LocalStreamProxy {
 
     const finishFail = () => {
       if (inFlight.done) return;
+      cleanupAbort();
       inFlight.failed = true;
       inFlight.done = true;
       state.inFlightBlocks.delete(blockIdx);
       notifyWaiters(inFlight);
       resolvePromise(null);
     };
+
+    if (signal.aborted) {
+      onAbort();
+      return inFlight;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
 
     res.on('data', (chunk: Buffer) => {
       if (inFlight.done) return;
@@ -860,8 +882,22 @@ export class LocalStreamProxy {
             meta.finalUrl = finalUrl;
           }
 
+          const onResAbort = () => {
+            if (!res.destroyed) res.destroy();
+            scheduleRetryOrFail();
+          };
+          const cleanupResAbort = () => {
+            signal.removeEventListener('abort', onResAbort);
+          };
+          if (signal.aborted) {
+            onResAbort();
+            return;
+          }
+          signal.addEventListener('abort', onResAbort, { once: true });
+
           const finishSuccess = () => {
             if (inFlight.done) return;
+            cleanupResAbort();
             const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
             const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
             this.storeBlock(state, blockIdx, trimmed);
@@ -884,12 +920,14 @@ export class LocalStreamProxy {
             }
           });
           res.on('end', () => {
+            cleanupResAbort();
             if (!inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail();
             }
           });
           res.on('error', () => {
+            cleanupResAbort();
             if (!inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail();

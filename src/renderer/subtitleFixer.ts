@@ -58,8 +58,12 @@ export class SubtitleFixer {
   private onToggleTop5Picker?: () => void;
   private onToggleTapToSync?: () => void;
   private onSubtitleMenuRendered?: (menuRoot: Element) => void;
+  private onSubtitleMenuClosed?: () => void;
   private lastSyncStatusLabel = '';
   private sizeMenuSyncTimer: number | null = null;
+  private sizeMenuRafId: number | null = null;
+  private subMenuObserver: MutationObserver | null = null;
+  private subMenuObserverActive = false;
 
   constructor(
     initialSettings: AppSettings,
@@ -309,24 +313,79 @@ export class SubtitleFixer {
     }
   }
 
+  private isElementActuallyVisible(el: HTMLElement | null): boolean {
+    if (!el || !el.isConnected) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 120 || rect.height < 60) return false;
+    let cur: HTMLElement | null = el;
+    for (let depth = 0; cur && depth < 5; depth++, cur = cur.parentElement) {
+      const style = window.getComputedStyle(cur);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.visibility === 'collapse' ||
+        parseFloat(style.opacity || '1') <= 0.02
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private setSubMenuObserverActive(active: boolean): void {
+    if (!this.subMenuObserver) return;
+    if (active && !this.subMenuObserverActive && document.body) {
+      this.subMenuObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['style', 'class', 'hidden', 'aria-hidden'],
+      });
+      this.subMenuObserverActive = true;
+    } else if (!active && this.subMenuObserverActive) {
+      this.subMenuObserver.disconnect();
+      this.subMenuObserverActive = false;
+    }
+  }
+
   /**
-   * When the user opens Stremio's native Subtitles Settings menu while an ASS track is active,
-   * replaces the disabled `Size` (`-  --  +`) stepper with an interactive `- 100% +` control
-   * that live-resizes the active ASS subtitles immediately.
+   * Keeps the Enhanced Subtitles bar & ASS size stepper strictly locked to the visibility
+   * of Stremio's native Subtitles Settings popup — hiding on the exact next frame when closed.
    */
   private installNativeSizeMenuPatcher(): void {
-    const scheduleSync = () => {
+    const scheduleImmediateSync = () => {
+      if (this.sizeMenuRafId === null) {
+        this.sizeMenuRafId = window.requestAnimationFrame(() => {
+          this.sizeMenuRafId = null;
+          this.syncNativeSizeMenuOverlay();
+        });
+      }
       if (this.sizeMenuSyncTimer !== null) {
         window.clearTimeout(this.sizeMenuSyncTimer);
       }
       this.sizeMenuSyncTimer = window.setTimeout(() => {
         this.sizeMenuSyncTimer = null;
         this.syncNativeSizeMenuOverlay();
-      }, 100);
+      }, 110);
     };
-    window.addEventListener('click', scheduleSync, true);
-    window.addEventListener('keyup', scheduleSync, true);
-    window.addEventListener('resize', scheduleSync);
+
+    this.subMenuObserver = new MutationObserver(() => {
+      if (this.sizeMenuRafId === null) {
+        this.sizeMenuRafId = window.requestAnimationFrame(() => {
+          this.sizeMenuRafId = null;
+          this.syncNativeSizeMenuOverlay();
+        });
+      }
+    });
+
+    window.addEventListener('pointerdown', scheduleImmediateSync, true);
+    window.addEventListener('mousedown', scheduleImmediateSync, true);
+    window.addEventListener('click', scheduleImmediateSync, true);
+    window.addEventListener('keydown', scheduleImmediateSync, true);
+    window.addEventListener('keyup', scheduleImmediateSync, true);
+    window.addEventListener('resize', scheduleImmediateSync);
+    window.addEventListener('hashchange', scheduleImmediateSync);
+    document.addEventListener('fullscreenchange', scheduleImmediateSync);
   }
 
   setSubtitleMenuCallbacks(callbacks: {
@@ -335,12 +394,14 @@ export class SubtitleFixer {
     onToggleTop5Picker?: () => void;
     onToggleTapToSync?: () => void;
     onSubtitleMenuRendered?: (menuRoot: Element) => void;
+    onSubtitleMenuClosed?: () => void;
   }): void {
     this.onRequestAutoSync = callbacks.onRequestAutoSync;
     this.onRequestCycleNextSub = callbacks.onRequestCycleNextSub;
     this.onToggleTop5Picker = callbacks.onToggleTop5Picker;
     this.onToggleTapToSync = callbacks.onToggleTapToSync;
     this.onSubtitleMenuRendered = callbacks.onSubtitleMenuRendered;
+    this.onSubtitleMenuClosed = callbacks.onSubtitleMenuClosed;
   }
 
   private async loadBundledFonts(): Promise<void> {
@@ -350,10 +411,22 @@ export class SubtitleFixer {
       const fonts = await this.bridge.getBundledFonts();
       for (const f of fonts) {
         if (!f.bytes || f.bytes.byteLength === 0) continue;
-        const copy = new Uint8Array(f.bytes);
-        const face = new FontFace(f.family, copy.buffer, { weight: '400 800', style: 'normal' });
-        await face.load();
-        document.fonts.add(face);
+        // Register both "SE <Name>" and "<Name>" for explicit 400 and 700 weights
+        // so static TTFs (like Tajawal-Bold.ttf) never fail Chromium weight matching.
+        const rawFamily = f.family.replace(/^SE\s+/i, '').trim();
+        const families = rawFamily && rawFamily !== f.family ? [f.family, rawFamily] : [f.family];
+        for (const family of families) {
+          for (const weight of ['400', '700']) {
+            try {
+              const copy = new Uint8Array(f.bytes);
+              const face = new FontFace(family, copy.buffer, { weight, style: 'normal' });
+              await face.load();
+              document.fonts.add(face);
+            } catch {
+              // Ignore individual descriptor failures
+            }
+          }
+        }
       }
     } catch {
       // Non-fatal; falls back to Windows Segoe UI / Tahoma / Arial
@@ -368,13 +441,21 @@ export class SubtitleFixer {
       this.presetStyleEl = null;
       return;
     }
-    if (!this.presetStyleEl && document.head) {
-      this.presetStyleEl = document.createElement('style');
-      this.presetStyleEl.id = 'se-subtitle-preset-style';
-      document.head.appendChild(this.presetStyleEl);
-    }
-    if (this.presetStyleEl) {
+    const ensureStyle = () => {
+      if (!document.head) return;
+      if (!this.presetStyleEl || !this.presetStyleEl.isConnected) {
+        this.presetStyleEl = document.createElement('style');
+        this.presetStyleEl.id = 'se-subtitle-preset-style';
+        document.head.appendChild(this.presetStyleEl);
+      } else if (document.head.lastElementChild !== this.presetStyleEl) {
+        document.head.appendChild(this.presetStyleEl);
+      }
       this.presetStyleEl.textContent = css;
+    };
+    if (document.head) {
+      ensureStyle();
+    } else {
+      document.addEventListener('DOMContentLoaded', ensureStyle, { once: true });
     }
   }
 
@@ -383,13 +464,16 @@ export class SubtitleFixer {
       settingsContainer.closest<HTMLElement>('[class*="subtitles-menu-container"]') ??
       settingsContainer.parentElement ??
       settingsContainer;
-    this.onSubtitleMenuRendered?.(menuRoot);
 
-    const rect = menuRoot.getBoundingClientRect();
-    if (rect.width < 120 || rect.height < 60) {
+    if (!this.isElementActuallyVisible(settingsContainer) || !this.isElementActuallyVisible(menuRoot)) {
       this.removeFloatingSubToolbar();
       return;
     }
+
+    this.onSubtitleMenuRendered?.(menuRoot);
+    this.setSubMenuObserverActive(true);
+
+    const rect = menuRoot.getBoundingClientRect();
 
     const mountRoot = document.fullscreenElement || document.body;
     let bar = document.getElementById('se-inline-sub-toolbar') as HTMLDivElement | null;
@@ -415,6 +499,7 @@ export class SubtitleFixer {
         fontFamily: '"DM Sans", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif',
         boxSizing: 'border-box',
       });
+      bar.addEventListener('pointerdown', (e) => e.stopPropagation());
       bar.addEventListener('mousedown', (e) => e.stopPropagation());
       bar.addEventListener('click', (e) => e.stopPropagation());
 
@@ -477,8 +562,8 @@ export class SubtitleFixer {
 
       const top5Btn = makeActionBtn('Top 5');
       const syncBtn = makeActionBtn('Auto-Sync', true);
-      const tapBtn = makeActionBtn('Spoken Now');
-      tapBtn.title = 'Tap-to-Sync (Shift+S)';
+      const tapBtn = makeActionBtn('Sync ±');
+      tapBtn.title = 'Quick Subtitle Sync (Shift+S)';
       const nextBtn = makeActionBtn('Next (V)');
 
       const select = document.createElement('select');
@@ -587,14 +672,19 @@ export class SubtitleFixer {
   }
 
   private removeFloatingSubToolbar(): void {
-    document.getElementById('se-inline-sub-toolbar')?.remove();
+    const existing = document.getElementById('se-inline-sub-toolbar');
+    if (existing) {
+      existing.remove();
+      this.onSubtitleMenuClosed?.();
+    }
+    this.setSubMenuObserverActive(false);
   }
 
   private syncNativeSizeMenuOverlay(): void {
     const settingsContainer = document.querySelector<HTMLElement>(
       '[class*="subtitles-settings-container"]',
     );
-    if (!settingsContainer) {
+    if (!settingsContainer || !this.isElementActuallyVisible(settingsContainer)) {
       this.removeFloatingSubToolbar();
       return;
     }

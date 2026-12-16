@@ -5,6 +5,7 @@ export interface SubtitlePresetDefinition {
   name: string;
   description: string;
   fontFamily: string;
+  mpvAssOverride: 'no' | 'yes';
   mpvProps: Record<string, string>;
   buildCss: () => string;
 }
@@ -13,7 +14,10 @@ const HTML_CUE_SELECTOR = [
   '[class*="subtitles-cue"]',
   '[class*="subtitle-cue"]',
   '[class*="html-subtitles"] span',
+  '[class*="html-subtitles"] div',
+  '[class*="subtitles-renderer"] span',
   '[class*="subtitles-container"] [class*="cue"]',
+  '[class*="subtitles-layer"] span',
 ].join(', ');
 
 export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefinition> = {
@@ -22,6 +26,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     name: 'Stremio Default',
     description: 'Unmodified native Stremio subtitle styling.',
     fontFamily: 'inherit',
+    mpvAssOverride: 'no',
     mpvProps: {
       'sub-font': 'sans-serif',
       'sub-color': '#FFFFFFFF',
@@ -39,7 +44,8 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     id: 'arabic_cinema',
     name: 'Arabic Cinema',
     description: 'Cairo Bold, crisp white with soft outline, drop shadow, and generous Arabic line height.',
-    fontFamily: '"SE Cairo", "Cairo", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif',
+    fontFamily: '"SE Cairo", "Cairo", "SE Tajawal", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif',
+    mpvAssOverride: 'yes',
     mpvProps: {
       'sub-font': 'Cairo',
       'sub-color': '#FFFFFFFF',
@@ -52,7 +58,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     },
     buildCss: () => `
       ${HTML_CUE_SELECTOR} {
-        font-family: "SE Cairo", "Cairo", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif !important;
+        font-family: "SE Cairo", "Cairo", "SE Tajawal", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background: transparent !important;
@@ -68,7 +74,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
           -1px 1px 0 rgba(0, 0, 0, 0.95) !important;
       }
       video::cue {
-        font-family: "SE Cairo", "Cairo", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif !important;
+        font-family: "SE Cairo", "Cairo", "SE Tajawal", "Tajawal", "Segoe UI", Tahoma, Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background-color: transparent !important;
@@ -83,7 +89,8 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     id: 'arabic_pill',
     name: 'Arabic Glass Pill',
     description: 'Tajawal Bold inside a sleek translucent dark glass pill — ultra-readable on bright anime scenes.',
-    fontFamily: '"SE Tajawal", "Tajawal", "SE Cairo", "Segoe UI", Tahoma, Arial, sans-serif',
+    fontFamily: '"SE Tajawal", "Tajawal", "SE Cairo", "Cairo", "Segoe UI", Tahoma, Arial, sans-serif',
+    mpvAssOverride: 'yes',
     mpvProps: {
       'sub-font': 'Tajawal',
       'sub-color': '#FFFFFFFF',
@@ -96,7 +103,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     },
     buildCss: () => `
       ${HTML_CUE_SELECTOR} {
-        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Segoe UI", Tahoma, Arial, sans-serif !important;
+        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Cairo", "Segoe UI", Tahoma, Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background: rgba(10, 10, 18, 0.74) !important;
@@ -109,7 +116,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
         text-shadow: 0 1px 3px rgba(0, 0, 0, 0.75) !important;
       }
       video::cue {
-        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Segoe UI", Tahoma, Arial, sans-serif !important;
+        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Cairo", "Segoe UI", Tahoma, Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background-color: rgba(10, 10, 18, 0.74) !important;
@@ -124,6 +131,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     name: 'Cinema Yellow',
     description: 'Warm cinema yellow (#FDE047) with bold black outline and drop shadow.',
     fontFamily: '"SE Cairo", "Cairo", "Segoe UI", Tahoma, Arial, sans-serif',
+    mpvAssOverride: 'yes',
     mpvProps: {
       'sub-font': 'Cairo',
       'sub-color': '#FFFDE047',
@@ -165,7 +173,8 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     id: 'clean_minimal',
     name: 'Clean White Minimal',
     description: 'Lightweight clean white typography with soft ambient shadow and zero box.',
-    fontFamily: '"Segoe UI", "SE Cairo", Tahoma, Arial, sans-serif',
+    fontFamily: '"Segoe UI", "SE Cairo", "Cairo", Tahoma, Arial, sans-serif',
+    mpvAssOverride: 'yes',
     mpvProps: {
       'sub-font': 'Segoe UI',
       'sub-color': '#F5FFFFFF',
@@ -178,7 +187,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     },
     buildCss: () => `
       ${HTML_CUE_SELECTOR} {
-        font-family: "Segoe UI", "SE Cairo", Tahoma, Arial, sans-serif !important;
+        font-family: "Segoe UI", "SE Cairo", "Cairo", Tahoma, Arial, sans-serif !important;
         font-weight: 600 !important;
         color: rgba(255, 255, 255, 0.96) !important;
         background: transparent !important;
@@ -187,7 +196,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
         text-shadow: 0 1px 4px rgba(0, 0, 0, 0.92), 0 0 8px rgba(0, 0, 0, 0.65) !important;
       }
       video::cue {
-        font-family: "Segoe UI", "SE Cairo", Tahoma, Arial, sans-serif !important;
+        font-family: "Segoe UI", "SE Cairo", "Cairo", Tahoma, Arial, sans-serif !important;
         font-weight: 600 !important;
         color: rgba(255, 255, 255, 0.96) !important;
         background-color: transparent !important;
@@ -201,7 +210,8 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     id: 'high_contrast',
     name: 'High Contrast Box',
     description: 'Large bold white text on an 88% solid black bar for maximum legibility.',
-    fontFamily: '"SE Tajawal", "Tajawal", "SE Cairo", Arial, sans-serif',
+    fontFamily: '"SE Tajawal", "Tajawal", "SE Cairo", "Cairo", Arial, sans-serif',
+    mpvAssOverride: 'yes',
     mpvProps: {
       'sub-font': 'Tajawal',
       'sub-color': '#FFFFFFFF',
@@ -214,7 +224,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
     },
     buildCss: () => `
       ${HTML_CUE_SELECTOR} {
-        font-family: "SE Tajawal", "Tajawal", "SE Cairo", Arial, sans-serif !important;
+        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Cairo", Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background: rgba(0, 0, 0, 0.88) !important;
@@ -226,7 +236,7 @@ export const SUBTITLE_PRESETS: Record<SubtitleStylePresetId, SubtitlePresetDefin
         -webkit-box-decoration-break: clone !important;
       }
       video::cue {
-        font-family: "SE Tajawal", "Tajawal", "SE Cairo", Arial, sans-serif !important;
+        font-family: "SE Tajawal", "Tajawal", "SE Cairo", "Cairo", Arial, sans-serif !important;
         font-weight: 700 !important;
         color: #ffffff !important;
         background-color: rgba(0, 0, 0, 0.88) !important;

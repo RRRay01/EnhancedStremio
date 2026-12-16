@@ -50,23 +50,38 @@ const KNOWN_GROUPS = [
   'erai-raws',
   'judas',
   'ember',
+  'varyg',
+  'toonshub',
   'horriblesubs',
   'commie',
   'asw',
+  'mtbb',
+  'kaleido',
+  'gjm',
   'yify',
   'yts',
   'rarbg',
+  'tgx',
   'psa',
   'qxr',
   'tigole',
   'sparks',
+  'geckos',
+  'rovers',
   'ntb',
   'flux',
+  'tepes',
+  'cmrg',
+  'playweb',
   'amzn',
   'nf',
   'dsnp',
   'atvp',
+  'hmax',
 ];
+
+const MACHINE_TRANSLATED_REGEX =
+  /\b(?:machine[\s.-]?trans|auto[\s.-]?trans|google[\s.-]?trans|deepl|ai[\s.-]?trans|chatgpt|gpt[\s.-]?4|mtl)\b|ترجمة\s*آلية/i;
 
 function decodeSafe(input: string): string {
   try {
@@ -74,6 +89,20 @@ function decodeSafe(input: string): string {
   } catch {
     return input;
   }
+}
+
+function detectSourceFamily(text: string): 'web' | 'disc' | 'hdtv' | null {
+  const lower = decodeSafe(text).toLowerCase();
+  if (/\b(?:web-?dl|webrip|amzn|atvp|dsnp|hmax|nf)\b/i.test(lower)) return 'web';
+  if (/\b(?:blu-?ray|bdrip|brrip|remux)\b/i.test(lower)) return 'disc';
+  if (/\bhdtv\b/i.test(lower)) return 'hdtv';
+  return null;
+}
+
+function extractEpisodeToken(text: string): string | null {
+  const m = /\bs(\d{1,2})e(\d{1,3})\b/i.exec(decodeSafe(text));
+  if (!m) return null;
+  return `s${String(Number(m[1])).padStart(2, '0')}e${String(Number(m[2])).padStart(2, '0')}`;
 }
 
 function extractReleaseTokens(text: string): Set<string> {
@@ -128,6 +157,9 @@ export function extractSubtitleMetadataTags(track: SubtitleTrackCandidate): stri
   if (/\b(?:forced|signs|songs)\b/i.test(lower)) {
     tags.push('Forced');
   }
+  if (MACHINE_TRANSLATED_REGEX.test(lower)) {
+    tags.push('Auto-TL');
+  }
 
   return Array.from(new Set(tags));
 }
@@ -151,6 +183,8 @@ export function rankSubtitleTracks(
   options: SubtitleRankOptions,
 ): RankedSubtitleTrack[] {
   const releaseTokens = options.activeReleaseText ? extractReleaseTokens(options.activeReleaseText) : new Set<string>();
+  const activeSourceFamily = options.activeReleaseText ? detectSourceFamily(options.activeReleaseText) : null;
+  const activeEpisodeToken = options.activeReleaseText ? extractEpisodeToken(options.activeReleaseText) : null;
   const tried = options.triedIds ?? new Set<string>();
   const rememberedOriginLower = options.rememberedOrigin?.toLowerCase().trim() ?? '';
 
@@ -161,6 +195,7 @@ export function rankSubtitleTracks(
     const isAss = tags.includes('ASS');
     const isHi = tags.includes('HI');
     const isForced = tags.includes('Forced');
+    const isMachineTranslated = tags.includes('Auto-TL');
 
     let score = 0;
     if (isPreferredLang) score += 200;
@@ -178,14 +213,32 @@ export function rankSubtitleTracks(
       else if (originLower.includes('opensubtitles')) score += 5;
     }
 
-    // Match release tokens (WEB-DL / BluRay / SubsPlease / resolution) against active stream
+    const subText = `${track.label ?? ''} ${track.url ?? ''}`;
+
+    // Match release tokens (WEB-DL / BluRay / SubsPlease / FLUX / resolution) against active stream
     if (releaseTokens.size > 0) {
-      const subTokens = extractReleaseTokens(`${track.label ?? ''} ${track.url ?? ''}`);
+      const subTokens = extractReleaseTokens(subText);
       let matches = 0;
       for (const tok of subTokens) {
         if (releaseTokens.has(tok)) matches++;
       }
-      score += Math.min(36, matches * 18);
+      score += Math.min(44, matches * 18);
+    }
+
+    // Penalize WEB-DL vs BluRay source mismatch on external subs (major cause of sync drift)
+    if (track.kind === 'external' && activeSourceFamily) {
+      const subSourceFamily = detectSourceFamily(subText);
+      if (subSourceFamily && subSourceFamily !== activeSourceFamily) {
+        score -= 28;
+      }
+    }
+
+    // Reward exact episode match and heavily penalize wrong-episode external subtitles
+    if (track.kind === 'external' && activeEpisodeToken) {
+      const subEp = extractEpisodeToken(subText);
+      if (subEp) {
+        score += subEp === activeEpisodeToken ? 16 : -80;
+      }
     }
 
     // Per-series remembered preference
@@ -198,6 +251,7 @@ export function rankSubtitleTracks(
 
     if (isHi) score -= 12;
     if (isForced) score -= 30;
+    if (isMachineTranslated) score -= 65;
     if (isTried) score -= 120;
 
     return {

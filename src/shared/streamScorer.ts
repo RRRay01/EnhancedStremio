@@ -70,11 +70,17 @@ const MULTI_SUB_PATTERNS = [
   /\bember\b/i,
   /\bvaryg\b/i,
   /\btoons?hub\b/i,
+  /\basw\b/i,
+  /\bmtbb\b/i,
+  /\bkaleido\b/i,
   /\bcrunchyroll\b/i,
   /\bdual[\s.-]?audio\b/i,
   /\bmulti\b/i,
   /🇬🇧.*🇸🇦|🇸🇦.*🇬🇧/,
 ];
+
+const TRUSTED_WEB_GROUPS =
+  /\b(?:flux|ntb|amzn|atvp|dsnp|hmax|nf|tepes|cmrg|successfulcrab|playweb|ggwp|subsplease|erai[\s.-]?raws|varyg|toons?hub)\b/i;
 
 const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
   { provider: 'RD+', regex: /\[?\bRD\+\]?/i },
@@ -259,10 +265,13 @@ export function rankStreams(
       reasons.push('Multi-Sub Release');
     }
 
-    // 2. Cached debrid / instant HTTP stream
+    // 2. Cached debrid / instant HTTP stream (strongly penalize uncached debrid links!)
     if (debrid.isCached) {
       score += options.preferCachedDebrid ? 340 : 120;
       reasons.push(debrid.provider === 'Direct HTTP' ? 'Direct Stream' : `Cached ${debrid.provider}`);
+    } else if (debrid.isUncached) {
+      score -= 600;
+      reasons.push('Uncached');
     } else if (seeders !== null) {
       if (seeders === 0) {
         score -= 260;
@@ -289,7 +298,25 @@ export function rankStreams(
       score += codec === 'AV1' && !options.usingLibmpv ? -40 : 25;
     }
     if (isHdr) {
-      score += 15;
+      // Pure Dolby Vision without HDR10 fallback can show purple/green tint on SDR monitors
+      const hasDv = /\b(?:dolby\s*vision|dovi|dv)\b/i.test(combinedText);
+      const hasHdr10Fallback = /\bhdr10\+?\b|\bhdr\b/i.test(combinedText);
+      score += hasDv && !hasHdr10Fallback ? -20 : 15;
+    }
+
+    // Small quality boost for clean WEB-DL / anime release groups with reliable timing & subs
+    if (TRUSTED_WEB_GROUPS.test(combinedText)) {
+      score += 20;
+    }
+
+    // Smart streaming size sanity: penalize massive 65+ GB remuxes (slow start/buffering) and tiny low-bitrate encodes
+    if (size.bytes !== null) {
+      const gb = size.bytes / (1024 ** 3);
+      if (gb >= 65) {
+        score -= 45;
+      } else if (res.px >= 1080 && gb < 0.16) {
+        score -= 65;
+      }
     }
 
     // Penalize cam/ts/screener junk

@@ -19,7 +19,13 @@ describe('subtitlePresets', () => {
     expect(css).toContain('line-height: 1.48');
   });
 
-  it('returns empty CSS for native default preset', () => {
+  it('returns empty CSS for native default preset and sets mpvAssOverride correctly', () => {
     expect(getSubtitlePreset('default').buildCss()).toBe('');
+    expect(getSubtitlePreset('default').mpvAssOverride).toBe('no');
+    for (const preset of SUBTITLE_PRESET_LIST) {
+      if (preset.id !== 'default') {
+        expect(preset.mpvAssOverride).toBe('yes');
+      }
+    }
   });
 });

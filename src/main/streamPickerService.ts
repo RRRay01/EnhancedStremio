@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
@@ -36,9 +37,9 @@ const STREAM_CACHE_TTL_MS = 2 * 60 * 1000;
 const STREAM_CACHE_MAX_ENTRIES = 60;
 const PROBE_CACHE_MAX_ENTRIES = 600;
 const SERVER_BASE_URL = 'http://127.0.0.1:11470';
-const ADDON_TIMEOUT_MS = 3500;
-const FIRST_ADDON_COALESCE_MS = 180;
-const PROGRESSIVE_EMIT_THROTTLE_MS = 140;
+const ADDON_TIMEOUT_MS = 2500;
+const FIRST_ADDON_COALESCE_MS = 140;
+const PROGRESSIVE_EMIT_THROTTLE_MS = 120;
 
 function toSafeProbeCacheKey(streamId: string): string {
   if (streamId.startsWith('url:')) {
@@ -193,6 +194,9 @@ export class StreamPickerService {
   private activeDetailVideoId = '';
   private lastContinueWatchingPrewarmKey = '';
 
+  private saveCacheTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveCacheDirty = false;
+
   constructor(
     userDataDir: string,
     private readonly settingsStore: SettingsStore,
@@ -208,6 +212,13 @@ export class StreamPickerService {
 
   dispose(): void {
     this.abortBackgroundProbes();
+    if (this.saveCacheTimer) {
+      clearTimeout(this.saveCacheTimer);
+      this.saveCacheTimer = null;
+    }
+    if (this.saveCacheDirty) {
+      this.saveProbeCacheSync();
+    }
     this.fastProber.dispose();
   }
 
@@ -247,26 +258,50 @@ export class StreamPickerService {
     }
   }
 
-  private saveProbeCache(): void {
+  private trimProbeCaches(): Array<[string, ProbedSubtitleTrack[]]> {
+    while (this.diskProbeCache.size > PROBE_CACHE_MAX_ENTRIES) {
+      const oldest = this.diskProbeCache.keys().next().value;
+      if (oldest !== undefined) this.diskProbeCache.delete(oldest);
+      else break;
+    }
+    while (this.probedSubtitles.size > PROBE_CACHE_MAX_ENTRIES) {
+      const oldest = this.probedSubtitles.keys().next().value;
+      if (oldest !== undefined) this.probedSubtitles.delete(oldest);
+      else break;
+    }
+    return Array.from(this.diskProbeCache.entries()).slice(-PROBE_CACHE_MAX_ENTRIES);
+  }
+
+  private saveProbeCacheSync(): void {
     try {
+      this.saveCacheDirty = false;
       mkdirSync(join(this.probeCachePath, '..'), { recursive: true });
-      while (this.diskProbeCache.size > PROBE_CACHE_MAX_ENTRIES) {
-        const oldest = this.diskProbeCache.keys().next().value;
-        if (oldest !== undefined) this.diskProbeCache.delete(oldest);
-        else break;
-      }
-      while (this.probedSubtitles.size > PROBE_CACHE_MAX_ENTRIES) {
-        const oldest = this.probedSubtitles.keys().next().value;
-        if (oldest !== undefined) this.probedSubtitles.delete(oldest);
-        else break;
-      }
-      const entries = Array.from(this.diskProbeCache.entries()).slice(-PROBE_CACHE_MAX_ENTRIES);
+      const entries = this.trimProbeCaches();
       const tmpPath = `${this.probeCachePath}.tmp`;
-      writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(entries), null, 2), 'utf8');
+      writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(entries)), 'utf8');
       renameSync(tmpPath, this.probeCachePath);
     } catch {
       // Ignore write failures
     }
+  }
+
+  private saveProbeCache(): void {
+    this.saveCacheDirty = true;
+    if (this.saveCacheTimer) return;
+    this.saveCacheTimer = setTimeout(() => {
+      this.saveCacheTimer = null;
+      if (!this.saveCacheDirty) return;
+      this.saveCacheDirty = false;
+      const entries = this.trimProbeCaches();
+      const serialized = JSON.stringify(Object.fromEntries(entries));
+      const tmpPath = `${this.probeCachePath}.tmp`;
+      void mkdir(join(this.probeCachePath, '..'), { recursive: true })
+        .then(() => writeFile(tmpPath, serialized, 'utf8'))
+        .then(() => rename(tmpPath, this.probeCachePath))
+        .catch(() => {
+          // Ignore async write failures
+        });
+    }, 350);
   }
 
   private lookupCachedProbe(stream: StremioStreamRaw, streamId: string): ProbedSubtitleTrack[] | undefined {
@@ -765,21 +800,28 @@ export class StreamPickerService {
       }
     }
 
-    // Fire-and-forget prewarm of #1 direct stream in parallel (no blocking barrier!)
-    const topDirect = ranked[0];
-    if (
-      !extraRankHints?.skipBackgroundWarmup &&
-      topDirect &&
-      !topDirect.isUncachedDebrid &&
-      topDirect.stream.url &&
-      /^https?:\/\//i.test(topDirect.stream.url)
-    ) {
-      if (this.localStreamProxy?.canProxyUrl(topDirect.stream.url)) {
-        void this.localStreamProxy.prewarmUrl(topDirect.stream.url).catch(() => {});
-      } else if (this.urlResolver) {
-        void this.urlResolver.resolveAndWarm(topDirect.stream.url).catch(() => {});
+    let lastPrewarmedUrl = '';
+    const fireAndForgetPrewarm = (candidate: RankedStream | undefined) => {
+      if (
+        extraRankHints?.skipBackgroundWarmup ||
+        !candidate ||
+        candidate.isUncachedDebrid ||
+        !candidate.stream.url ||
+        !/^https?:\/\//i.test(candidate.stream.url) ||
+        candidate.stream.url === lastPrewarmedUrl
+      ) {
+        return;
       }
-    }
+      lastPrewarmedUrl = candidate.stream.url;
+      if (this.localStreamProxy?.canProxyUrl(candidate.stream.url)) {
+        void this.localStreamProxy.prewarmUrl(candidate.stream.url).catch(() => {});
+      } else if (this.urlResolver) {
+        void this.urlResolver.resolveAndWarm(candidate.stream.url).catch(() => {});
+      }
+    };
+
+    // Fire-and-forget prewarm of Pass-1 #1 direct stream in parallel (no blocking barrier!)
+    fireAndForgetPrewarm(ranked[0]);
 
     // Run fast parallel incremental EBML probe pool (concurrency = 6) with live per-probe UI updates!
     const runProbeBatch = async (emitProgressively: boolean): Promise<void> => {
@@ -788,6 +830,7 @@ export class StreamPickerService {
       const concurrency = 6;
       let cursor = 0;
       let newlyProbed = 0;
+      let verifiedTopWinners = 0;
       let lastEmitAt = 0;
 
       const maybeEmitLive = (force = false) => {
@@ -796,6 +839,7 @@ export class StreamPickerService {
         if (!force && now - lastEmitAt < PROGRESSIVE_EMIT_THROTTLE_MS) return;
         lastEmitAt = now;
         ranked = rankAll(currentRawStreams);
+        fireAndForgetPrewarm(ranked[0]);
         this.onStreamsUpdated(
           buildSafeResponse(ranked, countProbedInTop(ranked), currentQueriedAddons),
         );
@@ -803,6 +847,10 @@ export class StreamPickerService {
 
       const worker = async () => {
         while (cursor < candidatesToProbe.length && !batchSignal.aborted) {
+          // Early exit during automatic background probing once 2+ verified preferred-sub cached >=1080p winners are confirmed
+          if (!request.probeTop && verifiedTopWinners >= 2 && newlyProbed >= 4) {
+            break;
+          }
           const idx = cursor++;
           const { item, allowTorrent } = candidatesToProbe[idx];
           const tracks = await this.probeStreamSubtitles(
@@ -813,6 +861,17 @@ export class StreamPickerService {
           );
           if (tracks !== null) {
             newlyProbed++;
+            if (item.isCachedDebrid && item.resolutionPx >= 1080) {
+              const updatedRank = rankStreams([item.stream], {
+                preferredSubLang,
+                preferCachedDebrid,
+                usingLibmpv: this.isUsingLibmpv(),
+                probedSubtitlesById: this.probedSubtitles,
+              })[0];
+              if (updatedRank?.hasVerifiedPreferredSub) {
+                verifiedTopWinners++;
+              }
+            }
             maybeEmitLive(false);
           }
         }
@@ -825,6 +884,7 @@ export class StreamPickerService {
       if (newlyProbed > 0) {
         this.saveProbeCache();
         ranked = rankAll(currentRawStreams);
+        fireAndForgetPrewarm(ranked[0]);
         maybeEmitLive(true);
       } else if (emitProgressively && !batchSignal.aborted) {
         maybeEmitLive(true);

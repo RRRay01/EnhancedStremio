@@ -65,4 +65,48 @@ describe('subtitleRanker', () => {
     expect(ranked[0].track.id).toBe('ext-2');
     expect(ranked.find((r) => r.track.id === 'emb-1')?.isTried).toBe(true);
   });
+
+  it('penalizes machine-translated subs, source mismatches, and wrong episode numbers', () => {
+    const candidates: SubtitleTrackCandidate[] = [
+      {
+        id: 'wrong-ep',
+        kind: 'external',
+        lang: 'ara',
+        origin: 'SubSource',
+        url: 'https://subsource.net/dl/Show.S01E03.1080p.WEB-DL.FLUX.srt',
+      },
+      {
+        id: 'auto-tl',
+        kind: 'external',
+        lang: 'ara',
+        origin: 'OpenSubtitles',
+        label: 'Arabic (Machine Translated)',
+        url: 'https://opensubtitles.org/Show.S01E02.1080p.WEB-DL.MTL.srt',
+      },
+      {
+        id: 'bluray-mismatch',
+        kind: 'external',
+        lang: 'ara',
+        origin: 'SubSource',
+        url: 'https://subsource.net/dl/Show.S01E02.1080p.BluRay.srt',
+      },
+      {
+        id: 'clean-match',
+        kind: 'external',
+        lang: 'ara',
+        origin: 'SubSource',
+        url: 'https://subsource.net/dl/Show.S01E02.1080p.WEB-DL.FLUX.srt',
+      },
+    ];
+
+    const ranked = rankSubtitleTracks(candidates, {
+      preferredLang: 'ara',
+      activeReleaseText: 'Show.S01E02.1080p.WEB-DL.FLUX.mkv',
+    });
+
+    expect(ranked[0].track.id).toBe('clean-match');
+    expect(ranked[1].track.id).toBe('bluray-mismatch');
+    expect(ranked.findIndex((r) => r.track.id === 'auto-tl')).toBeGreaterThan(1);
+    expect(ranked.findIndex((r) => r.track.id === 'wrong-ep')).toBeGreaterThan(1);
+  });
 });

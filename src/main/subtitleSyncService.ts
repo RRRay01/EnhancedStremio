@@ -267,7 +267,7 @@ const MAX_SERVED_VTT_ENTRIES = 24;
 
 export class SubtitleSyncService {
   private readonly ffmpegPath: string | null;
-  private activeChild: ChildProcess | null = null;
+  private readonly activeChildren = new Set<ChildProcess>();
   private runSeq = 0;
 
   private readonly refCache = new Map<string, CachedVideoReference>();
@@ -282,15 +282,33 @@ export class SubtitleSyncService {
     this.ffmpegPath = findLocalFfmpegPath();
   }
 
-  private killActiveChild(): void {
-    if (this.activeChild) {
+  private trackChild(child: ChildProcess | null, mySeq: number): void {
+    if (!child) return;
+    if (mySeq !== this.runSeq) {
       try {
-        this.activeChild.kill('SIGKILL');
+        child.kill('SIGKILL');
       } catch {
         // Ignore
       }
-      this.activeChild = null;
+      return;
     }
+    this.activeChildren.add(child);
+    const cleanup = () => {
+      this.activeChildren.delete(child);
+    };
+    child.once('close', cleanup);
+    child.once('error', cleanup);
+  }
+
+  private killActiveChild(): void {
+    for (const child of Array.from(this.activeChildren)) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore
+      }
+    }
+    this.activeChildren.clear();
   }
 
   private async ensureVttServer(): Promise<number> {
@@ -397,9 +415,9 @@ export class SubtitleSyncService {
           'srt',
           'pipe:1',
         ],
-        18_000,
+        15_000,
         (child) => {
-          if (mySeq === this.runSeq) this.activeChild = child;
+          this.trackChild(child, mySeq);
         },
       );
       const refIntervals = parseSubtitleIntervals(extracted.stdout);
@@ -433,9 +451,9 @@ export class SubtitleSyncService {
         'null',
         '-',
       ],
-      18_000,
+      15_000,
       (child) => {
-        if (mySeq === this.runSeq) this.activeChild = child;
+        this.trackChild(child, mySeq);
       },
     );
     const speechIntervals = parseFfmpegSilenceDetect(audioRun.stderr, startSec, windowDurationSec);
@@ -463,36 +481,33 @@ export class SubtitleSyncService {
       return cached;
     }
 
-    const windowDuration = 75;
-    let w1Start = Math.max(0, Math.floor(currentTimeSec - 15));
+    const windowDuration = 50;
+    let w1Start = Math.max(0, Math.floor(currentTimeSec - 10));
     if (currentTimeSec < 30 && durationSec >= 300) {
       w1Start = Math.max(45, Math.floor(durationSec * 0.2));
     }
 
     const w2Start =
       durationSec >= 360
-        ? Math.min(Math.max(w1Start + 180, Math.floor(durationSec * 0.7)), Math.floor(durationSec - 90))
+        ? Math.min(Math.max(w1Start + 180, Math.floor(durationSec * 0.7)), Math.floor(durationSec - 70))
         : -1;
+    const hasW2 = w2Start > w1Start + 150;
 
-    // 1. Try embedded text subtitle reference first
+    // 1. Try embedded text subtitle reference first (run Window 1 & Window 2 in parallel!)
     if (source.hasEmbeddedSubs) {
       const subIdx = source.embeddedSubStreamIndex ?? 0;
-      let win1 = await this.extractSingleWindowRef(
-        source.mediaUrl,
-        w1Start,
-        windowDuration,
-        true,
-        subIdx,
-        mySeq,
-      );
+      const [firstWin1, firstWin2] = await Promise.all([
+        this.extractSingleWindowRef(source.mediaUrl, w1Start, windowDuration, true, subIdx, mySeq),
+        hasW2
+          ? this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, true, subIdx, mySeq)
+          : Promise.resolve(null),
+      ]);
+      let win1 = firstWin1;
       if (!win1 && w1Start < 180 && mySeq === this.runSeq) {
         win1 = await this.extractSingleWindowRef(source.mediaUrl, 180, windowDuration, true, subIdx, mySeq);
       }
       if (win1) {
-        const win2 =
-          w2Start > win1.windowStartSec + 150 && mySeq === this.runSeq
-            ? await this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, true, subIdx, mySeq)
-            : null;
+        const win2 = firstWin2 && firstWin2.windowStartSec > win1.windowStartSec + 120 ? firstWin2 : null;
         const entry: CachedVideoReference = {
           mediaUrl: source.mediaUrl,
           method: 'embedded-reference',
@@ -505,21 +520,19 @@ export class SubtitleSyncService {
       }
     }
 
-    // 2. Fall back to voice-band audio isolation
+    // 2. Fall back to voice-band audio isolation (run Window 1 & Window 2 in parallel!)
     if (mySeq !== this.runSeq) return null;
-    const audioWin1 = await this.extractSingleWindowRef(
-      source.mediaUrl,
-      w1Start,
-      windowDuration,
-      false,
-      0,
-      mySeq,
-    );
+    const [audioWin1, audioWin2Raw] = await Promise.all([
+      this.extractSingleWindowRef(source.mediaUrl, w1Start, windowDuration, false, 0, mySeq),
+      hasW2
+        ? this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, false, 0, mySeq)
+        : Promise.resolve(null),
+    ]);
     if (!audioWin1) return null;
 
     const audioWin2 =
-      w2Start > audioWin1.windowStartSec + 150 && mySeq === this.runSeq
-        ? await this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, false, 0, mySeq)
+      audioWin2Raw && audioWin2Raw.windowStartSec > audioWin1.windowStartSec + 120
+        ? audioWin2Raw
         : null;
 
     const entry: CachedVideoReference = {
@@ -693,6 +706,8 @@ export class SubtitleSyncService {
       rankScore: number;
     }
 
+    const preferArabic = /^(?:ar|ara|arb)/i.test(request.preferredLang || '');
+
     const scored: ScoredItem[] = uniqueCandidates.map((item) => {
       const sync = computeTwoWindowSync(videoRef.win1, videoRef.win2, item.cues, {
         stepSec,
@@ -712,10 +727,30 @@ export class SubtitleSyncService {
         : originLower.includes('subdl')
           ? 0.02
           : 0;
+
+      // Verify script purity for Arabic subtitles so mis-tagged Latin/mojibake files sink to the bottom
+      let scriptAdjustment = 0;
+      if (preferArabic && item.cues.length > 0) {
+        const sample = item.cues
+          .slice(0, 40)
+          .map((c) => c.text)
+          .join(' ');
+        const letters = sample.match(/\p{L}/gu)?.length ?? 0;
+        const arabicLetters = sample.match(/[\u0600-\u06FF]/g)?.length ?? 0;
+        if (letters >= 20) {
+          const ratio = arabicLetters / letters;
+          if (ratio < 0.15) scriptAdjustment = -0.55;
+          else if (ratio >= 0.75) scriptAdjustment = 0.03;
+        }
+      }
+
+      // Slight cue density bonus (full episode subs vs truncated partial files)
+      const densityBonus = item.cues.length >= 120 ? 0.02 : item.cues.length < 30 ? -0.15 : 0;
+
       return {
         item,
         sync,
-        rankScore: sync.confidence + modeBonus + originBonus,
+        rankScore: sync.confidence + modeBonus + originBonus + scriptAdjustment + densityBonus,
       };
     });
 
@@ -884,7 +919,7 @@ export class SubtitleSyncService {
         confidence: 0,
         method: 'none',
         matchedCues: 0,
-        message: 'Could not find a high-confidence alignment. Try Tap-to-Sync (Shift+S).',
+        message: 'Could not find a high-confidence alignment. Use Quick Sync (Shift+S) or [ / ] to nudge timing.',
       };
     }
 
@@ -902,7 +937,7 @@ export class SubtitleSyncService {
         confidence: sync.confidence,
         method: 'none',
         matchedCues: 0,
-        message: 'Low confidence alignment. Try Tap-to-Sync (Shift+S).',
+        message: 'Low confidence alignment. Use Quick Sync (Shift+S) or [ / ] to nudge timing.',
       };
     }
 

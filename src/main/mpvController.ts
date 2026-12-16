@@ -203,6 +203,7 @@ export class MpvController {
   private mpvVersion: string | undefined;
   private ffmpegVersion: string | undefined;
   private pollTimer: NodeJS.Timeout | null = null;
+  private startupPollTimer: NodeJS.Timeout | null = null;
 
   private readonly observedProps = new Set<string>([
     'time-pos',
@@ -233,6 +234,18 @@ export class MpvController {
   private hasActiveFile = false;
   private assFontSizePercent = 100;
   private assStylingActive = false;
+  private activeStylePreset: SubtitleStylePresetId = 'arabic_cinema';
+  private static readonly PRESET_GUARDED_PROPS = new Set<string>([
+    'sub-font',
+    'sub-color',
+    'sub-border-color',
+    'sub-border-size',
+    'sub-shadow-offset',
+    'sub-shadow-color',
+    'sub-back-color',
+    'sub-bold',
+    'sub-ass-override',
+  ]);
   private lastPlaybackJson = '';
   private cachedChaptersRaw: string | null = null;
   private cachedChapters: MpvChapter[] = [];
@@ -396,10 +409,10 @@ export class MpvController {
       bindings.mpv_set_option_string(ctx, 'network-timeout', '15');
       bindings.mpv_set_option_string(ctx, 'cache', 'yes');
       bindings.mpv_set_option_string(ctx, 'cache-pause-initial', 'yes');
-      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.5');
+      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.2');
       bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '150MiB');
       bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '75MiB');
-      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '30');
+      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '35');
       bindings.mpv_set_option_string(
         ctx,
         'stream-lavf-o',
@@ -412,6 +425,22 @@ export class MpvController {
       const fontsDir = resolveBundledResourceDir('fonts');
       if (fontsDir) {
         bindings.mpv_set_option_string(ctx, 'sub-fonts-dir', fontsDir);
+        if (process.platform === 'win32') {
+          try {
+            const gdi32 = bindings.koffi.load('gdi32.dll');
+            const AddFontResourceExW = gdi32.func(
+              'int __stdcall AddFontResourceExW(str16 lpszFilename, uint32 fl, void* pdv)',
+            );
+            for (const fileName of ['Cairo-Bold.ttf', 'Tajawal-Bold.ttf']) {
+              const fullFontPath = join(fontsDir, fileName);
+              if (existsSync(fullFontPath)) {
+                AddFontResourceExW(fullFontPath, 0x10, null); // FR_PRIVATE
+              }
+            }
+          } catch {
+            // Non-fatal: libass still loads via sub-fonts-dir
+          }
+        }
       }
 
       const rc = bindings.mpv_initialize(ctx);
@@ -682,8 +711,14 @@ export class MpvController {
           this.assStylingActive = propVal === 'no';
         }
 
-        // Preserve user's ASS font scaling slider when Stremio resets sub-scale to 1 for ASS
-        if (propName === 'sub-scale' && this.assStylingActive && Number(propVal) === 1) {
+        // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
+        if (
+          this.activeStylePreset !== 'default' &&
+          MpvController.PRESET_GUARDED_PROPS.has(propName)
+        ) {
+          this.applyActiveSubtitlePresetProps();
+        } else if (propName === 'sub-scale' && this.assStylingActive && Number(propVal) === 1) {
+          // Preserve user's ASS font scaling slider when Stremio resets sub-scale to 1 for ASS
           this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
         } else {
           this.setPropString(propName, formatMpvPropertyArg(propVal));
@@ -757,11 +792,13 @@ export class MpvController {
             loadId: this.loadId,
             ready: false,
           });
+          this.startFastStartupPolling();
         } else if (cmdName === 'sub-add') {
           if (cmdArgs[1] && /^https?:\/\//i.test(cmdArgs[1])) {
             this.activeExternalSubUrl = cmdArgs[1];
           }
         } else if (cmdName === 'stop') {
+          this.stopFastStartupPolling();
           this.callbacks.onPlaybackStopped?.();
           this.activeMediaUrl = null;
           this.activeRawUrl = null;
@@ -785,6 +822,9 @@ export class MpvController {
         }
 
         this.runCommand(cmdArgs);
+        if (cmdName === 'loadfile' || cmdName === 'sub-add') {
+          this.applyActiveSubtitlePresetProps();
+        }
         break;
       }
 
@@ -819,6 +859,26 @@ export class MpvController {
     }
   }
 
+  private startFastStartupPolling(): void {
+    this.stopFastStartupPolling();
+    const startedAt = Date.now();
+    this.startupPollTimer = setInterval(() => {
+      if (!this.hasActiveFile || this.videoReadyEmitted || Date.now() - startedAt > 12_000) {
+        this.stopFastStartupPolling();
+        return;
+      }
+      this.drainEvents();
+      this.checkAndEmitVideoReady();
+    }, 35);
+  }
+
+  private stopFastStartupPolling(): void {
+    if (this.startupPollTimer) {
+      clearInterval(this.startupPollTimer);
+      this.startupPollTimer = null;
+    }
+  }
+
   private startEventLoop(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
@@ -848,6 +908,9 @@ export class MpvController {
         ev.event_id === MPV_EVENT_VIDEO_RECONFIG ||
         ev.event_id === MPV_EVENT_PLAYBACK_RESTART
       ) {
+        if (ev.event_id === MPV_EVENT_FILE_LOADED) {
+          this.applyActiveSubtitlePresetProps();
+        }
         this.checkAndEmitVideoReady();
       } else if (ev.event_id === MPV_EVENT_END_FILE) {
         let reason = 'eof';
@@ -1074,12 +1137,18 @@ export class MpvController {
     return { ok: rc >= 0, preset };
   }
 
-  setSubtitleStylePreset(presetId: SubtitleStylePresetId): void {
+  private applyActiveSubtitlePresetProps(): void {
     if (!this.ctx || !this.bindings) return;
-    const preset = getSubtitlePreset(presetId);
+    const preset = getSubtitlePreset(this.activeStylePreset);
+    this.setPropString('sub-ass-override', preset.mpvAssOverride);
     for (const [prop, val] of Object.entries(preset.mpvProps)) {
       this.setPropString(prop, val);
     }
+  }
+
+  setSubtitleStylePreset(presetId: SubtitleStylePresetId): void {
+    this.activeStylePreset = presetId;
+    this.applyActiveSubtitlePresetProps();
   }
 
   playLocalFile(filePath: string, subtitlePaths: string[] = []): { ok: boolean; error?: string } {
@@ -1192,6 +1261,7 @@ export class MpvController {
   }
 
   dispose(): void {
+    this.stopFastStartupPolling();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;

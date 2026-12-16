@@ -95,7 +95,58 @@ describe('streamScorer', () => {
 
     expect(ranked[0].isCachedDebrid).toBe(true);
     expect(ranked[0].debridProvider).toBe('RD+');
-    expect(ranked[2].seeders).toBe(0);
+    // Uncached debrid triggers an instant wait/download screen so it must rank last behind P2P
+    expect(ranked[2].stream.infoHash).toBe(uncached.infoHash);
+  });
+
+  it('keeps uncached debrid below cached RD+ even when uncached hints preferred subtitles', () => {
+    const uncachedWithHint: StremioStreamRaw = {
+      name: '[RD download] Torrentio 4K',
+      title: 'Show.S01E02.2160p.WEB-DL.Arabic.Multi-Subs.mkv\n💾 4.8 GB',
+      infoHash: '5555555555555555555555555555555555555555',
+      fileIdx: 0,
+    };
+    const cachedClean: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Show.S01E02.1080p.WEB-DL.NTb.mkv\n💾 1.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/example/show.mkv',
+    };
+
+    const ranked = rankStreams([uncachedWithHint, cachedClean], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+
+    expect(ranked[0].isCachedDebrid).toBe(true);
+    expect(ranked[0].stream.url).toBe(cachedClean.url);
+  });
+
+  it('penalizes bloated 70GB remuxes and suspiciously tiny 1080p encodes vs clean WEB-DL', () => {
+    const bloatedRemux: StremioStreamRaw = {
+      name: '[RD+] Torrentio 4K',
+      title: 'Movie.2025.2160p.REMUX.DV.mkv\n💾 74.5 GB',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/example/remux.mkv',
+    };
+    const tinyEncode: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.mkv\n💾 0.11 GB',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/example/tiny.mkv',
+    };
+    const cleanWebDl: StremioStreamRaw = {
+      name: '[RD+] Torrentio 4K',
+      title: 'Movie.2025.2160p.WEB-DL.HDR10.FLUX.mkv\n💾 12.4 GB',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/example/clean.mkv',
+    };
+
+    const ranked = rankStreams([bloatedRemux, tinyEncode, cleanWebDl], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+
+    expect(ranked[0].stream.url).toBe(cleanWebDl.url);
+    expect(ranked[2].stream.url).toBe(tinyEncode.url);
   });
 
   it('gives continuity bonus for matching bingeGroup when picking next episode stream', () => {
