@@ -21,6 +21,14 @@ const MIME: Record<string, string> = {
 };
 
 const INITIAL_SETTINGS_JSON = JSON.stringify(DEFAULT_APP_SETTINGS);
+const PKG_VERSION: string = (() => {
+  try {
+    const raw = readFileSync(resolve(ROOT_DIR, 'package.json'), 'utf8');
+    return (JSON.parse(raw) as { version?: string }).version || '1.5.0';
+  } catch {
+    return '1.5.0';
+  }
+})();
 
 function renderPreviewHtml(): string {
   return `<!doctype html>
@@ -313,7 +321,7 @@ function renderPreviewHtml(): string {
 
         var updateStatus = {
           phase: 'up-to-date',
-          currentVersion: '1.4.0',
+          currentVersion: ${JSON.stringify(PKG_VERSION)},
           checkedAt: Date.now(),
         };
 
@@ -565,7 +573,7 @@ function renderPreviewHtml(): string {
           }
         });
         document.getElementById('btn-update-banner').addEventListener('click', function () {
-          updateStatus = { phase: 'available', currentVersion: '1.4.0', availableVersion: '1.5.0', checkedAt: Date.now() };
+          updateStatus = { phase: 'available', currentVersion: ${JSON.stringify(PKG_VERSION)}, availableVersion: '1.6.0', checkedAt: Date.now() };
           emit('update', updateStatus);
         });
         document.getElementById('btn-tap-sync').addEventListener('click', function () {
