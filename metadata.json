@@ -1,0 +1,5 @@
+{
+  "name": "Stremio Enhanced",
+  "description": "Web edition of Stremio Enhanced featuring IntroDB + AniSkip skip overlays, <1s playback tracking, E2EE Watch Party, Cinemeta + AniList recommendations, and opt-in local plugins & CSS themes.",
+  "requestFramePermissions": []
+}

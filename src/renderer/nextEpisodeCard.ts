@@ -4,14 +4,7 @@ import type {
   NextEpisodePreloadState,
   PlaybackSnapshot,
 } from '../shared/types';
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
 export class NextEpisodeCard {
   private readonly host: HTMLDivElement;
@@ -38,109 +31,132 @@ export class NextEpisodeCard {
     this.host = document.createElement('div');
     this.host.id = 'stremio-enhanced-next-episode';
     this.host.style.cssText =
-      'position:fixed;right:24px;bottom:96px;z-index:2147483643;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;';
+      'position:fixed;right:28px;bottom:calc(108px + var(--se-skip-offset, 0px));z-index:2147483643;pointer-events:none;transition:bottom 180ms cubic-bezier(0.16, 1, 0.3, 1);';
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; }
+        ${UI_BASE_CSS}
+
         .card {
-          pointer-events: auto;
-          width: 336px;
-          border-radius: 13px;
-          background: rgba(14, 13, 22, 0.96);
-          border: 1px solid rgba(167, 139, 250, 0.45);
-          box-shadow: 0 14px 34px rgba(0, 0, 0, 0.68);
-          color: #fff;
+          pointer-events: none;
+          width: 348px;
+          max-width: calc(100vw - 40px);
+          border-radius: var(--se-radius-lg);
+          background: rgba(18, 22, 31, 0.96);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(14px);
+          color: var(--se-text);
           overflow: hidden;
-          display: none;
+          opacity: 0;
+          visibility: hidden;
+          transform: translateY(10px);
+          transition: opacity 180ms var(--se-ease), transform 200ms var(--se-ease), visibility 180ms;
         }
-        .card.visible { display: block; }
+        .card.visible {
+          visibility: visible;
+          opacity: 1;
+          transform: translateY(0);
+          pointer-events: auto;
+        }
         .top {
           display: flex;
-          gap: 10px;
-          padding: 11px 12px;
+          gap: 12px;
+          padding: 14px 14px 12px;
           align-items: center;
         }
         .thumb {
-          width: 82px;
-          height: 50px;
-          border-radius: 7px;
+          width: 88px;
+          height: 52px;
+          border-radius: var(--se-radius-sm);
           object-fit: cover;
-          background: rgba(255, 255, 255, 0.08);
+          background: var(--se-bg-elevated);
+          border: 1px solid var(--se-border);
           flex-shrink: 0;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: var(--se-text-muted);
+          font-family: var(--se-font-mono);
+          font-size: 11px;
+          font-weight: 600;
         }
         .meta {
           min-width: 0;
           flex: 1;
         }
         .kicker {
-          font-size: 10.5px;
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.05em;
-          color: #c4b5fd;
+          font-size: 11.5px;
+          font-weight: 600;
+          color: var(--se-text-muted);
           display: flex;
           align-items: center;
           gap: 6px;
-        }
-        .status-pill {
-          font-size: 10px;
-          font-weight: 700;
-          padding: 1px 6px;
-          border-radius: 999px;
-          background: rgba(34, 197, 94, 0.22);
-          color: #86efac;
-          border: 1px solid rgba(74, 222, 128, 0.45);
-          text-transform: none;
-          letter-spacing: 0;
-        }
-        .status-pill.loading {
-          background: rgba(245, 158, 11, 0.2);
-          color: #fde68a;
-          border-color: rgba(251, 191, 36, 0.4);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          font-variant-numeric: tabular-nums;
         }
         .ep-title {
           margin-top: 3px;
-          font-size: 13px;
+          font-family: var(--se-font-display);
+          font-size: 13.5px;
           font-weight: 700;
-          color: #fff;
+          color: var(--se-text);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .ep-sub {
           margin-top: 2px;
-          font-size: 11px;
-          color: rgba(255, 255, 255, 0.65);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .actions {
           display: flex;
-          gap: 7px;
-          padding: 0 12px 11px;
+          gap: 8px;
+          padding: 0 14px 14px;
         }
         .btn {
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          background: rgba(255, 255, 255, 0.07);
-          color: #e5e7eb;
-          border-radius: 8px;
-          padding: 7px 11px;
+          height: 34px;
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text);
+          border-radius: var(--se-radius-sm);
+          padding: 0 12px;
           font-size: 12px;
           font-weight: 600;
+          white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
           cursor: pointer;
+          transition: background 140ms var(--se-ease), border-color 140ms var(--se-ease);
         }
-        .btn:hover { background: rgba(255, 255, 255, 0.14); }
+        .btn:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.1);
+        }
+        .btn:disabled {
+          opacity: 0.45;
+          cursor: not-allowed;
+        }
         .btn.primary {
           flex: 1;
-          border: none;
-          background: linear-gradient(135deg, #7c5bf5, #6366f1);
-          color: #fff;
+          border-color: var(--se-accent);
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
           font-weight: 700;
+          font-variant-numeric: tabular-nums;
         }
-        .btn.primary:hover { filter: brightness(1.1); }
+        .btn.primary:hover:not(:disabled) {
+          background: var(--se-accent-hover);
+          border-color: var(--se-accent-hover);
+        }
       </style>
       <div class="card" id="card"></div>
     `;
@@ -206,7 +222,6 @@ export class NextEpisodeCard {
     const progress = snap.duration > 0 ? snap.currentTime / snap.duration : 0;
     const inOutro = snap.activeSegment?.type === 'outro';
 
-    // Trigger background preload at outro OR last 95s OR >= 88% watched
     const shouldPreload = inOutro || remaining <= 95 || progress >= 0.88;
     if (shouldPreload && this.triggeredVideoId !== currentVideoId) {
       this.triggeredVideoId = currentVideoId;
@@ -218,7 +233,6 @@ export class NextEpisodeCard {
       });
     }
 
-    // Show "Up Next" card during outro or final 25s
     const shouldShow =
       this.dismissedVideoId !== currentVideoId &&
       (inOutro || remaining <= 25) &&
@@ -275,10 +289,11 @@ export class NextEpisodeCard {
   private updatePlayButtonLabel(): void {
     const playBtn = this.cardEl.querySelector<HTMLButtonElement>('[data-action="play-next"]');
     if (!playBtn) return;
-    playBtn.textContent =
+    const label =
       this.autoPlayRemaining > 0
-        ? `▶ Play Next (${this.autoPlayRemaining}s)`
-        : '▶ Play Next Episode';
+        ? `Play Next (${this.autoPlayRemaining}s)`
+        : 'Play Next Episode';
+    playBtn.innerHTML = `${SE_ICONS.play} <span>${escapeHtml(label)}</span>`;
   }
 
   private clearAutoPlayTimer(): void {
@@ -332,28 +347,32 @@ export class NextEpisodeCard {
 
     const mb =
       this.preloadState.bytesPreloaded && this.preloadState.bytesPreloaded > 0
-        ? ` · ${(this.preloadState.bytesPreloaded / (1024 * 1024)).toFixed(1)} MB`
+        ? ` ${(this.preloadState.bytesPreloaded / (1024 * 1024)).toFixed(1)} MB`
         : '';
-    const statusBadge = isReady
-      ? `<span class="status-pill">⚡ Preloaded${mb}</span>`
-      : `<span class="status-pill loading">Preloading...</span>`;
+    const statusHtml = isReady
+      ? `<span class="se-status ok">Ready${escapeHtml(mb)}</span>`
+      : `<span class="se-status warn">Preloading...</span>`;
 
     const playLabel =
       this.autoPlayRemaining > 0
-        ? `▶ Play Next (${this.autoPlayRemaining}s)`
-        : '▶ Play Next Episode';
+        ? `Play Next (${this.autoPlayRemaining}s)`
+        : 'Play Next Episode';
+
+    const thumbHtml = ep.thumbnail
+      ? `<img class="thumb" src="${escapeHtml(ep.thumbnail)}" alt="${escapeHtml(ep.episodeTitle || epCode)}" referrerpolicy="no-referrer" />`
+      : `<div class="thumb" aria-hidden="true">${escapeHtml(epCode)}</div>`;
 
     this.cardEl.innerHTML = `
       <div class="top">
-        ${ep.thumbnail ? `<img class="thumb" src="${escapeHtml(ep.thumbnail)}" alt="" />` : ''}
+        ${thumbHtml}
         <div class="meta">
-          <div class="kicker">Up Next · ${escapeHtml(epCode)} ${statusBadge}</div>
+          <div class="kicker"><span>Up Next · ${escapeHtml(epCode)}</span><span>·</span>${statusHtml}</div>
           <div class="ep-title">${escapeHtml(ep.episodeTitle || `${ep.seriesTitle} ${epCode}`)}</div>
           <div class="ep-sub">${escapeHtml(this.preloadState.stream?.displayName || ep.seriesTitle)}</div>
         </div>
       </div>
       <div class="actions">
-        <button class="btn primary" data-action="play-next" ${hasTarget ? '' : 'disabled'}>${escapeHtml(playLabel)}</button>
+        <button class="btn primary" data-action="play-next" ${hasTarget ? '' : 'disabled'}>${SE_ICONS.play} <span>${escapeHtml(playLabel)}</span></button>
         <button class="btn" data-action="dismiss">Dismiss</button>
       </div>
     `;

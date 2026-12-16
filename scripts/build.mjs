@@ -47,6 +47,16 @@ await Promise.all([
     format: 'iife',
     target: 'chrome134',
   }),
+
+  // 4. Local UI Preview Harness (serves dist/renderer.iife.js on PORT for overlay testing)
+  build({
+    ...common,
+    entryPoints: [resolve(rootDir, 'scripts/previewServer.ts')],
+    outfile: resolve(distDir, 'web-server.cjs'),
+    platform: 'node',
+    format: 'cjs',
+    target: 'node22',
+  }),
 ]);
 
 const iconSrc = resolve(rootDir, 'assets/icon.png');
@@ -54,4 +64,4 @@ if (existsSync(iconSrc)) {
   copyFileSync(iconSrc, resolve(distDir, 'icon.png'));
 }
 
-console.log('Built dist/main.cjs, dist/preload.cjs, and dist/renderer.iife.js');
+console.log('Built dist/main.cjs, dist/preload.cjs, dist/renderer.iife.js, and dist/web-server.cjs');

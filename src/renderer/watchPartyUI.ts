@@ -5,17 +5,10 @@ import type {
   WatchPartyState,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
 /**
- * Floating Watch Party status pill + collapsible in-player Chat & Quick Sync popover +
+ * Floating Watch Party status bar + collapsible in-player Chat popover +
  * real-time playback synchronization controller for both libmpv and HTML5 playback.
  */
 export class WatchPartyUI {
@@ -51,126 +44,195 @@ export class WatchPartyUI {
     this.host = document.createElement('div');
     this.host.id = 'stremio-enhanced-watch-party';
     this.host.style.cssText =
-      'position:fixed;top:56px;right:20px;z-index:2147483643;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;';
+      'position:fixed;top:64px;right:20px;z-index:2147483643;pointer-events:none;';
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; }
+        ${UI_BASE_CSS}
+
         .stack {
           display: flex;
           flex-direction: column;
           align-items: flex-end;
           gap: 8px;
         }
-        .pill-wrap { pointer-events: auto; display: none; flex-direction: column; align-items: flex-end; gap: 8px; }
-        .pill-wrap.visible { display: flex; }
-        .pill {
+        .pill-wrap {
+          pointer-events: none;
+          display: none;
+          flex-direction: column;
+          align-items: flex-end;
+          gap: 8px;
+        }
+        .pill-wrap.visible {
+          display: flex;
+          pointer-events: auto;
+        }
+        .bar {
+          height: 36px;
           display: inline-flex;
           align-items: center;
-          gap: 8px;
-          padding: 7px 12px;
-          border-radius: 999px;
-          background: rgba(15, 14, 24, 0.92);
-          border: 1px solid rgba(167, 139, 250, 0.5);
-          color: #f3f4f6;
+          gap: 10px;
+          padding: 0 8px 0 12px;
+          border-radius: var(--se-radius-md);
+          background: rgba(18, 22, 31, 0.94);
+          border: 1px solid var(--se-border-strong);
+          backdrop-filter: blur(12px);
+          color: var(--se-text);
           font-size: 12px;
-          font-weight: 700;
-          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+          font-weight: 600;
+          font-variant-numeric: tabular-nums;
+          box-shadow: var(--se-shadow-md);
         }
         .dot {
-          width: 8px;
-          height: 8px;
+          width: 7px;
+          height: 7px;
           border-radius: 50%;
-          background: #4ade80;
-          box-shadow: 0 0 8px rgba(74, 222, 128, 0.75);
+          background: var(--se-ok);
+          flex-shrink: 0;
         }
-        .dot.connecting { background: #fbbf24; }
-        .dot.error { background: #f87171; }
+        .dot.connecting { background: var(--se-warn); }
+        .dot.error { background: var(--se-err); }
+        .summary {
+          font-family: var(--se-font-mono);
+          font-size: 11.5px;
+          color: var(--se-text);
+          white-space: nowrap;
+        }
         .mini-btn {
-          border: 1px solid rgba(255, 255, 255, 0.16);
-          background: rgba(255, 255, 255, 0.08);
-          color: #fff;
-          border-radius: 7px;
-          padding: 3px 8px;
-          font-size: 11px;
+          height: 26px;
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text-secondary);
+          border-radius: var(--se-radius-sm);
+          padding: 0 9px;
+          font-size: 11.5px;
           font-weight: 600;
+          white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
           cursor: pointer;
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
         }
-        .mini-btn:hover { background: rgba(124, 91, 245, 0.35); }
+        .mini-btn:hover {
+          background: rgba(255, 255, 255, 0.12);
+          color: var(--se-text);
+        }
+        .mini-btn.primary {
+          background: var(--se-accent);
+          border-color: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-weight: 700;
+        }
+        .mini-btn.primary:hover {
+          background: var(--se-accent-hover);
+        }
+
         .chat-box {
-          width: 310px;
-          border-radius: 12px;
-          background: rgba(14, 13, 22, 0.96);
-          border: 1px solid rgba(167, 139, 250, 0.35);
-          box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+          width: 324px;
+          max-width: calc(100vw - 36px);
+          border-radius: var(--se-radius-lg);
+          background: rgba(18, 22, 31, 0.97);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(14px);
           overflow: hidden;
         }
+        .chat-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          padding: 10px 12px;
+          border-bottom: 1px solid var(--se-border);
+          font-family: var(--se-font-display);
+          font-size: 12.5px;
+          font-weight: 700;
+          color: var(--se-text);
+        }
         .chat-list {
-          max-height: 210px;
+          max-height: 220px;
           overflow-y: auto;
-          padding: 10px;
+          padding: 10px 12px;
           display: flex;
           flex-direction: column;
           gap: 6px;
         }
         .msg {
-          font-size: 12px;
-          line-height: 1.35;
-          color: #e5e7eb;
+          font-size: 12.5px;
+          line-height: 1.4;
+          color: var(--se-text-secondary);
           word-break: break-word;
         }
-        .msg.sys { color: #fde68a; font-style: italic; font-size: 11px; }
-        .msg b { color: #c4b5fd; }
+        .msg.sys {
+          color: var(--se-warn-text);
+          font-size: 11.5px;
+        }
+        .msg b {
+          color: var(--se-text);
+          font-weight: 600;
+        }
         .chat-form {
           display: flex;
           gap: 6px;
-          padding: 8px;
-          border-top: 1px solid rgba(255, 255, 255, 0.08);
+          padding: 8px 10px;
+          border-top: 1px solid var(--se-border);
         }
         .chat-input {
           flex: 1;
-          background: rgba(255, 255, 255, 0.07);
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          border-radius: 8px;
-          color: #fff;
-          padding: 6px 9px;
+          height: 30px;
+          background: var(--se-bg-canvas);
+          border: 1px solid var(--se-border-strong);
+          border-radius: var(--se-radius-sm);
+          color: var(--se-text);
+          padding: 0 9px;
           font-size: 12px;
           outline: none;
         }
+        .chat-input:focus {
+          border-color: var(--se-accent);
+        }
+
         .toast {
           pointer-events: none;
-          padding: 8px 13px;
-          border-radius: 10px;
-          background: rgba(15, 14, 24, 0.94);
-          border: 1px solid rgba(251, 191, 36, 0.45);
-          color: #fef3c7;
-          font-size: 12px;
+          padding: 9px 13px;
+          border-radius: var(--se-radius-md);
+          background: rgba(18, 22, 31, 0.96);
+          border: 1px solid var(--se-accent-border);
+          color: var(--se-text);
+          font-size: 12.5px;
           font-weight: 600;
-          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+          box-shadow: var(--se-shadow-md);
           opacity: 0;
           transform: translateY(-4px);
-          transition: opacity 180ms ease, transform 180ms ease;
+          transition: opacity 160ms var(--se-ease), transform 180ms var(--se-ease);
         }
-        .toast.visible { opacity: 1; transform: translateY(0); }
+        .toast.visible {
+          opacity: 1;
+          transform: translateY(0);
+        }
       </style>
       <div class="stack">
         <div class="pill-wrap">
-          <div class="pill">
+          <div class="bar">
             <span class="dot" data-dot></span>
-            <span data-summary></span>
-            <button class="mini-btn" type="button" data-toggle-chat>Chat</button>
+            <span class="summary" data-summary></span>
+            <button class="mini-btn" type="button" data-toggle-chat>${SE_ICONS.message} <span>Chat</span></button>
             <button class="mini-btn" type="button" data-open-panel>Controls</button>
           </div>
           <div class="chat-box" style="display:none;" data-chat-box>
+            <div class="chat-head">
+              <span>Party Chat</span>
+              <button class="mini-btn" type="button" data-close-chat aria-label="Close chat">${SE_ICONS.close}</button>
+            </div>
             <div class="chat-list" data-chat-list></div>
             <form class="chat-form" data-chat-form>
               <input class="chat-input" type="text" placeholder="Message party..." maxlength="240" />
-              <button class="mini-btn" type="submit">Send</button>
+              <button class="mini-btn primary" type="submit">Send</button>
             </form>
           </div>
         </div>
-        <div class="toast"></div>
+        <div class="toast" role="status" aria-live="polite"></div>
       </div>
     `;
     this.pillEl = this.shadow.querySelector('.pill-wrap')!;
@@ -187,12 +249,21 @@ export class WatchPartyUI {
       this.render();
       if (this.chatOpen) this.chatInputEl.focus();
     });
+    this.shadow.querySelector('[data-close-chat]')?.addEventListener('click', () => {
+      this.chatOpen = false;
+      this.render();
+    });
     this.shadow.querySelector('[data-open-panel]')?.addEventListener('click', () => {
       this.onOpenPartyTab();
     });
 
     const stopKeyLeak = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') e.stopPropagation();
+      if (e.key === 'Escape') {
+        this.chatOpen = false;
+        this.render();
+        return;
+      }
+      e.stopPropagation();
     };
     this.chatInputEl.addEventListener('keydown', stopKeyLeak);
     this.chatInputEl.addEventListener('keyup', stopKeyLeak);
@@ -247,7 +318,6 @@ export class WatchPartyUI {
     if (!snap.isPlayerRoute || !snap.media?.imdbId) return;
     if (this.state.hostOnlyControl && !this.state.isHost) return;
     if (Date.now() < this.suppressLocalPublishUntil) {
-      // Keep tracking local time while suppressed so we don't fire a false jump echo when suppression ends
       this.lastBroadcastTime = snap.currentTime;
       this.lastBroadcastPaused = snap.paused;
       return;
@@ -336,8 +406,8 @@ export class WatchPartyUI {
           ? 'connecting'
           : 'error';
     this.dotEl.className = dotCls ? `dot ${dotCls}` : 'dot';
-    this.summaryEl.textContent = `Party ${this.state.roomCode || ''} · ${this.state.members.length}`;
-    this.toggleChatBtn.textContent = this.chatOpen ? 'Hide Chat' : 'Chat';
+    this.summaryEl.textContent = `${this.state.roomCode || 'Party'} · ${this.state.members.length}`;
+    this.toggleChatBtn.innerHTML = `${SE_ICONS.message} <span>${this.chatOpen ? 'Hide' : 'Chat'}</span>`;
     this.chatBoxEl.style.display = this.chatOpen ? 'block' : 'none';
 
     if (this.chatOpen) {
@@ -345,13 +415,16 @@ export class WatchPartyUI {
       const chatSig = recent.map((m) => m.id).join(',');
       if (chatSig !== this.lastChatSig) {
         this.lastChatSig = chatSig;
-        this.chatListEl.innerHTML = recent
-          .map((m) =>
-            m.system
-              ? `<div class="msg sys">${escapeHtml(m.text)}</div>`
-              : `<div class="msg"><b>${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
-          )
-          .join('');
+        this.chatListEl.innerHTML =
+          recent.length === 0
+            ? `<div class="msg sys">No messages yet.</div>`
+            : recent
+                .map((m) =>
+                  m.system
+                    ? `<div class="msg sys">${escapeHtml(m.text)}</div>`
+                    : `<div class="msg"><b>${escapeHtml(m.nickname)}:</b> ${escapeHtml(m.text)}</div>`,
+                )
+                .join('');
         this.chatListEl.scrollTop = this.chatListEl.scrollHeight;
       }
     }

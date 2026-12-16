@@ -13,6 +13,7 @@ import type {
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
 import type { SubtitleFixer } from './subtitleFixer';
+import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
 const PREFS_STORAGE_KEY = 'se_sub_series_prefs_v1';
 const MAX_SAVED_SERIES_PREFS = 200;
@@ -32,28 +33,20 @@ const ANIME_PRESET_LABELS: Record<AnimeUpscalePreset, string> = {
   mode_ca: 'Mode C+A (Denoise)',
 };
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
 function formatSyncBadge(c: VerifiedSubtitleCandidate): { text: string; kind: 'ok' | 'fps' | 'shift' } {
   const pct = Math.round(c.confidence * 100);
   if (c.syncMode === 'in-sync') {
-    return { text: `✓ ${pct}% In Sync`, kind: 'ok' };
+    return { text: `${pct}% In Sync`, kind: 'ok' };
   }
   if (c.syncMode === 'fps-fixed') {
-    return { text: `🔧 ${c.fpsLabel ?? 'FPS Fixed'} (${pct}%)`, kind: 'fps' };
+    return { text: `${c.fpsLabel ?? 'FPS Fixed'} · ${pct}%`, kind: 'fps' };
   }
   if (c.syncMode === 'piecewise') {
-    return { text: `🔧 Cut-Fixed (${pct}%)`, kind: 'fps' };
+    return { text: `Cut-Fixed · ${pct}%`, kind: 'fps' };
   }
   if (c.syncMode === 'shifted') {
     const sign = c.offsetSec >= 0 ? '+' : '';
-    return { text: `⚡ ${sign}${c.offsetSec.toFixed(1)}s (${pct}%)`, kind: 'shift' };
+    return { text: `${sign}${c.offsetSec.toFixed(1)}s · ${pct}%`, kind: 'shift' };
   }
   return { text: 'Unverified', kind: 'shift' };
 }
@@ -72,8 +65,8 @@ function isEditableTarget(e: KeyboardEvent): boolean {
 
 /**
  * 1. Smart Auto-Pick + Batch Auto-Verify (parallel fetch top 10 external subtitles, dedup, CP1256 & FPS fix).
- * 2. Top-5 Verified Subtitle Picker Popover with live RTL Arabic preview lines & sync badges.
- * 3. 1-Click Tap-to-Sync HUD (`Shift+S` / `🎯 Spoken Now`).
+ * 2. Top-5 Verified Subtitle Picker Popover with live RTL Arabic preview lines & sync indicators.
+ * 3. 1-Click Tap-to-Sync HUD (`Shift+S` / Spoken Now).
  * 4. One-key `V` subtitle cycling + per-series memory + Anime4K GPU hotkey (`Ctrl+Shift+U`).
  */
 export class SubtitleAssist {
@@ -92,14 +85,12 @@ export class SubtitleAssist {
   private autoPickPollTimer: number | null = null;
   private activeAnimePreset: AnimeUpscalePreset = 'off';
 
-  // Batch verify state
   private batchVerifying = false;
   private cachedBatchMediaKey = '';
   private cachedBatchResult: SubtitleBatchVerifyResponse | null = null;
   private popoverOpen = false;
   private activeVerifiedTrackId = '';
 
-  // Tap-to-Sync HUD state
   private tapHudOpen = false;
   private tapCues: SubtitleCueItem[] = [];
   private tapCueIdx = 0;
@@ -127,119 +118,148 @@ export class SubtitleAssist {
     this.shadow = this.host.attachShadow({ mode: 'closed' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; font-family: "SE Cairo", "Cairo", "Segoe UI", system-ui, sans-serif; }
+        ${UI_BASE_CSS}
+
         .toast {
           position: fixed;
           left: 24px;
-          bottom: 92px;
-          pointer-events: auto;
-          display: none;
+          bottom: 28px;
+          pointer-events: none;
+          display: inline-flex;
           align-items: center;
-          gap: 8px;
+          gap: 10px;
           padding: 9px 13px;
-          border-radius: 11px;
-          background: rgba(15, 14, 24, 0.95);
-          border: 1px solid rgba(167, 139, 250, 0.45);
-          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-          color: #f4f4f8;
+          border-radius: var(--se-radius-md);
+          background: rgba(18, 22, 31, 0.96);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
+          color: var(--se-text);
           font-size: 12.5px;
-          backdrop-filter: blur(10px);
+          backdrop-filter: blur(12px);
           max-width: calc(100vw - 48px);
+          opacity: 0;
+          visibility: hidden;
+          transform: translateY(8px);
+          transition: opacity 160ms var(--se-ease), transform 180ms var(--se-ease), visibility 160ms;
         }
-        .toast.visible { display: inline-flex; }
-        .badge {
-          font-size: 10px;
-          font-weight: 700;
-          padding: 2px 7px;
-          border-radius: 999px;
-          background: rgba(123, 91, 245, 0.28);
-          color: #d8c8ff;
-          border: 1px solid rgba(167, 139, 250, 0.4);
+        .toast.visible {
+          visibility: visible;
+          opacity: 1;
+          transform: translateY(0);
+          pointer-events: auto;
+        }
+        .kicker {
+          font-family: var(--se-font-mono);
+          font-size: 11px;
+          font-weight: 600;
+          color: var(--se-accent-hover);
           white-space: nowrap;
         }
         .text {
           font-weight: 600;
-          color: #ffffff;
-          max-width: 320px;
+          color: var(--se-text);
+          max-width: 300px;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .btn {
-          border: 1px solid rgba(255, 255, 255, 0.16);
-          background: rgba(255, 255, 255, 0.08);
-          color: #f4f4f8;
-          border-radius: 7px;
-          padding: 4px 9px;
-          font-size: 11px;
+          height: 28px;
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text);
+          border-radius: var(--se-radius-sm);
+          padding: 0 10px;
+          font-size: 11.5px;
           font-weight: 600;
           cursor: pointer;
           white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
+          transition: background 140ms var(--se-ease), border-color 140ms var(--se-ease);
+        }
+        .btn:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.12);
+        }
+        .btn:disabled {
+          opacity: 0.48;
+          cursor: wait;
         }
         .btn.primary {
-          background: rgba(123, 91, 245, 0.45);
-          border-color: rgba(167, 139, 250, 0.7);
+          background: var(--se-accent);
+          border-color: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-weight: 700;
         }
-        .btn:hover { background: rgba(123, 91, 245, 0.55); border-color: rgba(167, 139, 250, 0.7); }
+        .btn.primary:hover:not(:disabled) {
+          background: var(--se-accent-hover);
+          border-color: var(--se-accent-hover);
+        }
 
         .popover {
           position: fixed;
           right: 28px;
-          bottom: 148px;
-          width: 440px;
+          bottom: 108px;
+          width: 444px;
           max-width: calc(100vw - 40px);
           max-height: 70vh;
-          display: none;
+          display: flex;
           flex-direction: column;
-          pointer-events: auto;
-          border-radius: 14px;
-          background: rgba(15, 13, 27, 0.97);
-          border: 1px solid rgba(167, 139, 250, 0.42);
-          box-shadow: 0 18px 46px rgba(0, 0, 0, 0.68);
+          pointer-events: none;
+          border-radius: var(--se-radius-lg);
+          background: rgba(18, 22, 31, 0.97);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
           backdrop-filter: blur(14px);
-          color: #f4f4f8;
+          color: var(--se-text);
           overflow: hidden;
+          opacity: 0;
+          visibility: hidden;
+          transform: translateY(10px);
+          transition: opacity 170ms var(--se-ease), transform 190ms var(--se-ease), visibility 170ms;
         }
-        .popover.open { display: flex; }
+        .popover.open {
+          visibility: visible;
+          opacity: 1;
+          transform: translateY(0);
+          pointer-events: auto;
+        }
         .pop-head {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 8px;
-          padding: 11px 14px;
-          background: linear-gradient(135deg, rgba(123, 91, 245, 0.24), rgba(15, 13, 27, 0.4));
-          border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+          gap: 10px;
+          padding: 13px 16px;
+          border-bottom: 1px solid var(--se-border);
         }
         .pop-title {
-          font-size: 13px;
+          font-family: var(--se-font-display);
+          font-size: 13.5px;
           font-weight: 700;
-          color: #e9d5ff;
+          color: var(--se-text);
         }
         .pop-sub {
-          font-size: 11px;
-          color: rgba(255, 255, 255, 0.62);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
           margin-top: 2px;
         }
         .pop-body {
-          padding: 10px 12px;
+          padding: 12px 16px;
           overflow-y: auto;
           display: flex;
           flex-direction: column;
-          gap: 8px;
         }
         .v-row {
-          padding: 9px 11px;
-          border-radius: 10px;
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid rgba(255, 255, 255, 0.08);
+          padding: 11px 0;
+          border-top: 1px solid var(--se-border);
           display: flex;
           flex-direction: column;
-          gap: 5px;
+          gap: 7px;
         }
-        .v-row.active {
-          border-color: rgba(167, 139, 250, 0.65);
-          background: rgba(123, 91, 245, 0.16);
-        }
+        .v-row:first-child { border-top: none; padding-top: 2px; }
+        .v-row:last-child { padding-bottom: 2px; }
         .v-top {
           display: flex;
           align-items: center;
@@ -247,36 +267,26 @@ export class SubtitleAssist {
           gap: 8px;
         }
         .v-name {
-          font-size: 12.5px;
-          font-weight: 700;
-          color: #fff;
-        }
-        .v-pills {
-          display: flex;
-          gap: 5px;
-          flex-wrap: wrap;
-          align-items: center;
-        }
-        .pill-ok {
-          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
-          background: rgba(34, 197, 94, 0.22); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.4);
-        }
-        .pill-fps {
-          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
-          background: rgba(56, 189, 248, 0.22); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.4);
-        }
-        .pill-shift {
-          font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
-          background: rgba(245, 158, 11, 0.22); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.4);
-        }
-        .v-preview {
           font-size: 13px;
           font-weight: 600;
-          color: rgba(255, 255, 255, 0.9);
-          background: rgba(0, 0, 0, 0.34);
-          padding: 5px 9px;
-          border-radius: 7px;
-          line-height: 1.45;
+          color: var(--se-text);
+        }
+        .v-meta {
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+          margin-top: 2px;
+          font-variant-numeric: tabular-nums;
+        }
+        .v-preview {
+          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
+          font-size: 13.5px;
+          font-weight: 600;
+          color: var(--se-text-secondary);
+          background: var(--se-bg-canvas);
+          border: 1px solid var(--se-border);
+          padding: 7px 10px;
+          border-radius: var(--se-radius-sm);
+          line-height: 1.5;
           unicode-bidi: plaintext;
           text-align: start;
         }
@@ -284,35 +294,45 @@ export class SubtitleAssist {
         .tap-hud {
           position: fixed;
           left: 50%;
-          bottom: 112px;
-          transform: translateX(-50%);
-          display: none;
+          bottom: 104px;
+          transform: translateX(-50%) translateY(8px);
+          display: flex;
           align-items: center;
-          gap: 10px;
+          gap: 8px;
           padding: 10px 14px;
-          border-radius: 12px;
-          background: rgba(15, 13, 27, 0.96);
-          border: 1px solid rgba(167, 139, 250, 0.55);
-          box-shadow: 0 12px 34px rgba(0, 0, 0, 0.66);
-          pointer-events: auto;
+          border-radius: var(--se-radius-md);
+          background: rgba(18, 22, 31, 0.97);
+          border: 1px solid var(--se-accent-border);
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(12px);
+          pointer-events: none;
           max-width: min(680px, calc(100vw - 32px));
-          color: #fff;
+          color: var(--se-text);
+          opacity: 0;
+          visibility: hidden;
+          transition: opacity 160ms var(--se-ease), transform 180ms var(--se-ease), visibility 160ms;
         }
-        .tap-hud.open { display: flex; }
+        .tap-hud.open {
+          visibility: visible;
+          opacity: 1;
+          transform: translateX(-50%) translateY(0);
+          pointer-events: auto;
+        }
         .tap-line {
+          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
           font-size: 13.5px;
-          font-weight: 700;
-          color: #fde68a;
-          max-width: 340px;
+          font-weight: 600;
+          color: var(--se-accent-hover);
+          max-width: 320px;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
           unicode-bidi: plaintext;
         }
       </style>
-      <div class="toast" id="toast"></div>
-      <div class="popover" id="popover"></div>
-      <div class="tap-hud" id="taphud"></div>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+      <div class="popover" id="popover" role="dialog" aria-label="Verified Subtitles"></div>
+      <div class="tap-hud" id="taphud" role="dialog" aria-label="Tap to sync subtitles"></div>
     `;
     this.toastEl = this.shadow.getElementById('toast') as HTMLDivElement;
     this.popoverEl = this.shadow.getElementById('popover') as HTMLDivElement;
@@ -411,7 +431,7 @@ export class SubtitleAssist {
               this.subtitleFixer.selectSubtitleTrack(best.track.kind, best.track.id);
             }
             this.showToast(
-              'AUTO SUB',
+              'Auto Sub',
               `${best.displayLabel} (1/${ranked.length})`,
               ranked.length > 1,
               best.track.kind === 'external',
@@ -420,7 +440,6 @@ export class SubtitleAssist {
           return;
         }
 
-        // Batch-verify top 10 external preferred-language tracks in parallel!
         void this.runBatchVerification(false).then((res) => {
           if (this.currentMediaKey !== key) return;
           const winner = res?.verified[0];
@@ -431,7 +450,7 @@ export class SubtitleAssist {
             if (this.subtitleFixer.getActiveSelectedSubtitleId() !== fallback.track.id) {
               this.subtitleFixer.selectSubtitleTrack(fallback.track.kind, fallback.track.id);
             }
-            this.showToast('AUTO SUB', fallback.displayLabel, ranked.length > 1, true);
+            this.showToast('Auto Sub', fallback.displayLabel, ranked.length > 1, true);
           }
         });
       }, 650);
@@ -518,7 +537,7 @@ export class SubtitleAssist {
 
     const badge = formatSyncBadge(candidate);
     this.showToast(
-      'VERIFIED SUB',
+      'Verified Sub',
       `${candidate.origin} · ${badge.text}`,
       true,
       !candidate.needsRetimedVtt,
@@ -556,32 +575,31 @@ export class SubtitleAssist {
 
     let bodyHtml = '';
     if (this.batchVerifying && !res) {
-      bodyHtml = `<div style="padding:18px;text-align:center;color:#d8c8ff;font-size:12.5px;">Verifying top 10 external subtitles in parallel (CP1256 + FPS + sync check)...</div>`;
+      bodyHtml = `<div style="padding:20px 8px; text-align:center; color:var(--se-text-muted); font-size:12.5px;">Verifying top 10 external subtitles in parallel...</div>`;
     } else if (!res || res.verified.length === 0) {
-      bodyHtml = `<div style="padding:14px;color:rgba(255,255,255,0.68);font-size:12px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Try Tap-to-Sync (Shift+S).')}</div>`;
+      bodyHtml = `<div style="padding:14px 4px; color:var(--se-text-muted); font-size:12.5px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Try Spoken Now (Shift+S).')}</div>`;
     } else {
       bodyHtml = res.verified
         .map((c, idx) => {
           const badge = formatSyncBadge(c);
-          const pillClass =
-            badge.kind === 'ok' ? 'pill-ok' : badge.kind === 'fps' ? 'pill-fps' : 'pill-shift';
+          const statusCls =
+            badge.kind === 'ok' ? 'ok' : badge.kind === 'fps' ? 'info' : 'warn';
           const active = c.trackId === this.activeVerifiedTrackId;
           return `
-            <div class="v-row ${active ? 'active' : ''}">
+            <div class="v-row">
               <div class="v-top">
-                <div>
-                  <span class="v-name">#${idx + 1} · ${escapeHtml(c.origin)}</span>
-                  ${c.encodingRepaired ? `<span class="pill-fps" style="margin-left:5px;">CP1256 Fixed</span>` : ''}
+                <div style="min-width:0; flex:1;">
+                  <div class="v-name"><span class="se-mono" style="color:var(--se-text-muted);">#${idx + 1}</span> ${escapeHtml(c.origin)}</div>
+                  <div class="v-meta">
+                    <span class="se-status ${statusCls}">${escapeHtml(badge.text)}</span>${c.encodingRepaired ? ' · <span class="se-status info">CP1256 Repaired</span>' : ''}
+                  </div>
                 </div>
-                <div class="v-pills">
-                  <span class="${pillClass}">${escapeHtml(badge.text)}</span>
-                  <button class="btn ${active ? 'primary' : ''}" data-use-verified="${idx}">${active ? 'Active ✓' : 'Use'}</button>
-                </div>
+                <button class="btn ${active ? 'primary' : ''}" data-use-verified="${idx}">${active ? 'Active' : 'Use'}</button>
               </div>
               ${
                 c.previewLine
                   ? `<div class="v-preview" dir="auto">${escapeHtml(c.previewLine)}</div>`
-                  : `<div style="font-size:11px;color:rgba(255,255,255,0.5);">${c.cueCount} cues</div>`
+                  : `<div style="font-size:11.5px; color:var(--se-text-subtle);">${c.cueCount} cues</div>`
               }
             </div>
           `;
@@ -592,12 +610,12 @@ export class SubtitleAssist {
     this.popoverEl.innerHTML = `
       <div class="pop-head">
         <div>
-          <div class="pop-title">★ Verified Subtitles · Top ${res?.verified.length ?? 5}</div>
-          <div class="pop-sub">${escapeHtml(summaryParts.join(' · ') || 'Sorted by true alignment & release match')}</div>
+          <div class="pop-title">Verified Subtitles · Top ${res?.verified.length ?? 5}</div>
+          <div class="pop-sub">${escapeHtml(summaryParts.join(' · ') || 'Ranked by timing alignment and release match')}</div>
         </div>
-        <div style="display:flex;gap:5px;">
-          <button class="btn" id="pop-refresh" ${this.batchVerifying ? 'disabled' : ''}>${this.batchVerifying ? 'Checking…' : 'Refresh'}</button>
-          <button class="btn" id="pop-close">×</button>
+        <div style="display:flex; gap:6px;">
+          <button class="btn" id="pop-refresh" ${this.batchVerifying ? 'disabled' : ''}>${this.batchVerifying ? 'Checking...' : 'Refresh'}</button>
+          <button class="btn" id="pop-close" aria-label="Close">${SE_ICONS.close}</button>
         </div>
       </div>
       <div class="pop-body">${bodyHtml}</div>
@@ -619,7 +637,6 @@ export class SubtitleAssist {
   async triggerTapToSync(): Promise<void> {
     if (!this.tracker.getSnapshot().isPlayerRoute) return;
 
-    // If HUD is already open, Shift+S snaps immediately to the spoken moment!
     if (this.tapHudOpen && this.tapCues.length > 0) {
       const cue = this.tapCues[this.tapCueIdx];
       if (cue) {
@@ -632,7 +649,7 @@ export class SubtitleAssist {
         }
         this.closeTapHud();
         const sign = offset >= 0 ? '+' : '';
-        this.showToast('🎯 TAP-TO-SYNC', `Snapped ${sign}${offset.toFixed(2)}s ✓`, false, false, false);
+        this.showToast('Tap-to-Sync', `Snapped ${sign}${offset.toFixed(2)}s`, false, false, false);
         return;
       }
     }
@@ -641,7 +658,7 @@ export class SubtitleAssist {
     const subtitleText = this.subtitleFixer.getCapturedSubtitleText() ?? undefined;
     const cues = await this.bridge.getSubtitleCueList({ subtitleUrl, subtitleText });
     if (cues.length === 0) {
-      this.showToast('TAP-TO-SYNC', 'Load an external subtitle first', false, false, false);
+      this.showToast('Tap-to-Sync', 'Load an external subtitle first', false, false, false);
       return;
     }
 
@@ -677,11 +694,11 @@ export class SubtitleAssist {
     const cue = this.tapCues[this.tapCueIdx];
     this.tapHudEl.classList.add('open');
     this.tapHudEl.innerHTML = `
-      <button class="btn" id="tap-prev" title="Previous line">‹</button>
+      <button class="btn" id="tap-prev" title="Previous line" aria-label="Previous subtitle line">${SE_ICONS.chevronLeft}</button>
       <div class="tap-line" dir="auto">${escapeHtml(cue.text.replace(/\s+/g, ' '))}</div>
-      <button class="btn" id="tap-next" title="Next line">›</button>
-      <button class="btn primary" id="tap-snap">🎯 Spoken Now (Shift+S)</button>
-      <button class="btn" id="tap-close">×</button>
+      <button class="btn" id="tap-next" title="Next line" aria-label="Next subtitle line">${SE_ICONS.chevronRight}</button>
+      <button class="btn primary" id="tap-snap">Spoken Now (Shift+S)</button>
+      <button class="btn" id="tap-close" aria-label="Close">${SE_ICONS.close}</button>
     `;
     this.tapHudEl.querySelector('#tap-prev')?.addEventListener('click', () => {
       if (this.tapCueIdx > 0) {
@@ -717,7 +734,7 @@ export class SubtitleAssist {
       if (res.ok) {
         this.activeAnimePreset = res.preset;
         if (isAnime && res.preset !== 'off') {
-          this.showToast('ANIME4K GPU', `Auto-enabled ${ANIME_PRESET_LABELS[res.preset]}`, false, false);
+          this.showToast('Anime4K', `Enabled ${ANIME_PRESET_LABELS[res.preset]}`, false, false);
         }
       }
     }
@@ -730,7 +747,7 @@ export class SubtitleAssist {
     const res = await this.bridge.mpvSetAnimeUpscale(next);
     if (res.ok) {
       this.activeAnimePreset = res.preset;
-      this.showToast('ANIME4K GPU', ANIME_PRESET_LABELS[res.preset], false, false);
+      this.showToast('Anime4K', ANIME_PRESET_LABELS[res.preset], false, false);
     }
   }
 
@@ -757,7 +774,7 @@ export class SubtitleAssist {
     }
     const ranked = this.getRankedPreferredTracks();
     if (ranked.length === 0) {
-      this.showToast('SUBTITLES', 'No subtitles available yet', false, false);
+      this.showToast('Subtitles', 'No subtitles available yet', false, false);
       return;
     }
 
@@ -780,7 +797,7 @@ export class SubtitleAssist {
 
     const pos = Math.max(1, ranked.findIndex((r) => r.track.id === next!.track.id) + 1);
     this.showToast(
-      `SUB ${pos}/${ranked.length}`,
+      `Sub ${pos}/${ranked.length}`,
       next.displayLabel,
       ranked.length > 1,
       next.track.kind === 'external',
@@ -793,7 +810,9 @@ export class SubtitleAssist {
     if (ranked.length === 0) return;
 
     const variantButtons = Array.from(
-      menuContainer.querySelectorAll<HTMLElement>('[class*="variant-option"], [class*="track-option"], [class*="subtitles-option"]'),
+      menuContainer.querySelectorAll<HTMLElement>(
+        '[class*="variant-option"], [class*="track-option"], [class*="subtitles-option"]',
+      ),
     );
     if (variantButtons.length === 0) return;
 
@@ -821,13 +840,13 @@ export class SubtitleAssist {
       usedIds.add(match.track.id);
 
       const verifiedMatch = this.cachedBatchResult?.verified.find((v) => v.trackId === match!.track.id);
-      const badge = document.createElement('span');
-      badge.className = 'se-sub-variant-badge';
+      const label = document.createElement('span');
+      label.className = 'se-sub-variant-badge';
       const parts: string[] = [];
       if (verifiedMatch) {
         parts.push(formatSyncBadge(verifiedMatch).text);
       } else {
-        if (ranked[0]?.track.id === match.track.id) parts.push('#1 Best');
+        if (ranked[0]?.track.id === match.track.id) parts.push('Best');
         for (const t of match.tags.slice(0, 2)) {
           if (t !== 'Embedded') parts.push(t);
         }
@@ -835,28 +854,20 @@ export class SubtitleAssist {
       if (match.isTried) parts.push('Tried');
       if (parts.length === 0) continue;
 
-      badge.textContent = parts.join(' · ');
-      Object.assign(badge.style, {
+      label.textContent = `· ${parts.join(' · ')}`;
+      Object.assign(label.style, {
         display: 'inline-block',
         marginLeft: '6px',
-        padding: '1px 6px',
-        borderRadius: '999px',
-        fontSize: '10px',
-        fontWeight: '700',
-        background: match.isTried
-          ? 'rgba(255,255,255,0.08)'
-          : verifiedMatch || ranked[0]?.track.id === match.track.id
-            ? 'rgba(34, 197, 94, 0.25)'
-            : 'rgba(123, 91, 245, 0.26)',
+        fontSize: '11px',
+        fontWeight: '600',
         color: match.isTried
-          ? '#9ca3af'
+          ? '#94a3b8'
           : verifiedMatch || ranked[0]?.track.id === match.track.id
             ? '#86efac'
-            : '#d8c8ff',
-        border: '1px solid rgba(255,255,255,0.12)',
+            : '#fbbf24',
         verticalAlign: 'middle',
       });
-      btn.appendChild(badge);
+      btn.appendChild(label);
     }
   }
 
@@ -869,7 +880,7 @@ export class SubtitleAssist {
   ): void {
     this.toastEl.innerHTML = '';
     const b = document.createElement('span');
-    b.className = 'badge';
+    b.className = 'kicker';
     b.textContent = badge;
     const t = document.createElement('span');
     t.className = 'text';
@@ -880,7 +891,7 @@ export class SubtitleAssist {
       const topBtn = document.createElement('button');
       topBtn.className = 'btn primary';
       topBtn.type = 'button';
-      topBtn.textContent = '★ Top 5';
+      topBtn.textContent = 'Top 5';
       topBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.toggleVerifiedPicker();
@@ -904,7 +915,7 @@ export class SubtitleAssist {
       const syncBtn = document.createElement('button');
       syncBtn.className = 'btn';
       syncBtn.type = 'button';
-      syncBtn.textContent = '⚡ Auto-Sync';
+      syncBtn.textContent = 'Auto-Sync';
       syncBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         void this.onRunAutoSync?.();
@@ -920,24 +931,32 @@ export class SubtitleAssist {
   }
 
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'Escape') {
+      if (this.popoverOpen) {
+        this.closePopover();
+        return;
+      }
+      if (this.tapHudOpen) {
+        this.closeTapHud();
+        return;
+      }
+    }
+
     if (isEditableTarget(e)) return;
     if (!this.tracker.getSnapshot().isPlayerRoute) return;
 
-    // Ctrl+Shift+U -> Cycle Anime4K GPU upscaling preset
     if (e.ctrlKey && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'u') {
       e.preventDefault();
       void this.cycleAnimeUpscalePreset();
       return;
     }
 
-    // Shift+S -> 1-Click Tap-to-Sync HUD / Snap immediately
     if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 's') {
       e.preventDefault();
       void this.triggerTapToSync();
       return;
     }
 
-    // Plain V -> Cycle next best preferred-language subtitle
     if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v') {
       e.preventDefault();
       this.cycleNextSubtitle();

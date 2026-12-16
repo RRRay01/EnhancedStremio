@@ -4,14 +4,7 @@ import type {
   RankedStream,
   StreamPickerResponse,
 } from '../shared/types';
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { escapeHtml, SE_ICONS, setOverlaySlotVar, UI_BASE_CSS } from './uiTheme';
 
 interface ParsedDetailRoute {
   type: 'movie' | 'series';
@@ -66,175 +59,230 @@ export class StreamPickerUI {
     this.host = document.createElement('div');
     this.host.id = 'stremio-enhanced-stream-picker';
     this.host.style.cssText =
-      'position:fixed;right:20px;bottom:20px;z-index:2147483641;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;';
+      'position:fixed;right:24px;bottom:24px;z-index:2147483641;pointer-events:none;';
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; }
+        ${UI_BASE_CSS}
+
         .card {
-          pointer-events: auto;
-          width: 370px;
-          max-width: calc(100vw - 40px);
-          border-radius: 14px;
-          background: rgba(15, 14, 24, 0.96);
-          border: 1px solid rgba(167, 139, 250, 0.35);
-          box-shadow: 0 14px 36px rgba(0, 0, 0, 0.62);
-          color: #f3f4f6;
+          pointer-events: none;
+          width: 382px;
+          max-width: calc(100vw - 36px);
+          border-radius: var(--se-radius-lg);
+          background: rgba(18, 22, 31, 0.96);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(14px);
+          color: var(--se-text);
           overflow: hidden;
-          display: none;
+          opacity: 0;
+          visibility: hidden;
+          transform: translateY(10px);
+          transition: opacity 180ms var(--se-ease), transform 200ms var(--se-ease), visibility 180ms;
         }
-        .card.visible { display: block; }
+        .card.visible {
+          visibility: visible;
+          opacity: 1;
+          transform: translateY(0);
+          pointer-events: auto;
+        }
         .head {
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 8px;
-          padding: 10px 13px;
-          background: linear-gradient(135deg, rgba(124, 91, 245, 0.24), rgba(245, 158, 11, 0.14));
-          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+          padding: 12px 14px;
+          border-bottom: 1px solid var(--se-border);
         }
         .head-title {
-          display: flex;
-          align-items: center;
-          gap: 7px;
-          font-size: 12px;
+          font-family: var(--se-font-display);
+          font-size: 13px;
           font-weight: 700;
-          letter-spacing: 0.02em;
-          color: #fde68a;
+          color: var(--se-text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .head-title .accent {
+          color: var(--se-accent);
         }
         .head-actions {
           display: flex;
           align-items: center;
-          gap: 5px;
+          gap: 6px;
+          flex-shrink: 0;
         }
-        .icon-btn {
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          background: rgba(255, 255, 255, 0.06);
-          color: #e5e7eb;
-          border-radius: 7px;
-          padding: 3px 7px;
-          font-size: 11px;
+        .btn-sm {
+          height: 28px;
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text-secondary);
+          border-radius: var(--se-radius-sm);
+          padding: 0 9px;
+          font-size: 11.5px;
           font-weight: 600;
+          white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 5px;
           cursor: pointer;
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease), border-color 140ms var(--se-ease);
         }
-        .icon-btn:hover { background: rgba(255, 255, 255, 0.14); }
-        .icon-btn:disabled { opacity: 0.5; cursor: wait; }
+        .btn-sm:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.1);
+          color: var(--se-text);
+        }
+        .btn-sm:disabled {
+          opacity: 0.45;
+          cursor: wait;
+        }
         .body {
-          padding: 11px 13px;
+          padding: 14px;
           display: flex;
           flex-direction: column;
-          gap: 9px;
+          gap: 10px;
         }
         .stream-name {
-          font-size: 13px;
+          font-family: var(--se-font-display);
+          font-size: 14px;
           font-weight: 700;
-          color: #ffffff;
+          color: var(--se-text);
           line-height: 1.3;
           word-break: break-word;
         }
         .stream-sub {
-          font-size: 11px;
-          color: rgba(255, 255, 255, 0.68);
-          line-height: 1.35;
-          max-height: 46px;
+          font-size: 12px;
+          color: var(--se-text-muted);
+          line-height: 1.4;
+          max-height: 44px;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: pre-line;
         }
-        .badges {
+        .meta-line {
           display: flex;
           flex-wrap: wrap;
-          gap: 5px;
-        }
-        .badge {
-          font-size: 10.5px;
+          align-items: center;
+          gap: 6px;
+          font-size: 12px;
           font-weight: 600;
-          padding: 2px 7px;
-          border-radius: 999px;
-          background: rgba(255, 255, 255, 0.08);
-          color: #e5e7eb;
-          border: 1px solid rgba(255, 255, 255, 0.1);
+          color: var(--se-text-secondary);
+          font-variant-numeric: tabular-nums;
         }
-        .badge.sub-ok {
-          background: rgba(34, 197, 94, 0.22);
-          border-color: rgba(74, 222, 128, 0.5);
-          color: #bbf7d0;
+        .meta-sep {
+          color: var(--se-text-subtle);
         }
-        .badge.cached {
-          background: rgba(245, 158, 11, 0.22);
-          border-color: rgba(251, 191, 36, 0.5);
-          color: #fde68a;
-        }
-        .badge.res {
-          background: rgba(124, 91, 245, 0.24);
-          border-color: rgba(167, 139, 250, 0.5);
-          color: #ddd6fe;
-        }
+        .meta-ok { color: var(--se-ok-text); }
+        .meta-accent { color: var(--se-accent-hover); }
+
         .btn-row {
           display: flex;
           align-items: center;
-          gap: 7px;
+          gap: 8px;
+          margin-top: 2px;
         }
         .play-btn {
           flex: 1;
+          height: 36px;
           border: none;
-          border-radius: 9px;
-          padding: 8px 12px;
-          background: linear-gradient(135deg, #7c5bf5, #6366f1);
-          color: #ffffff;
-          font-size: 12px;
+          border-radius: var(--se-radius-sm);
+          padding: 0 14px;
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-size: 12.5px;
           font-weight: 700;
+          white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 7px;
           cursor: pointer;
-          transition: filter 120ms ease;
+          transition: background 140ms var(--se-ease);
         }
-        .play-btn:hover { filter: brightness(1.1); }
+        .play-btn:hover {
+          background: var(--se-accent-hover);
+        }
+        .offline-btn {
+          height: 36px;
+          padding: 0 12px;
+          border-radius: var(--se-radius-sm);
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text);
+          font-size: 12px;
+          font-weight: 600;
+          white-space: nowrap;
+          display: inline-flex;
+          align-items: center;
+          gap: 6px;
+          cursor: pointer;
+          transition: background 140ms var(--se-ease);
+        }
+        .offline-btn:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.1);
+        }
+        .offline-btn:disabled {
+          opacity: 0.6;
+          cursor: default;
+        }
+
         .list {
           display: flex;
           flex-direction: column;
-          gap: 6px;
-          max-height: 220px;
+          max-height: 256px;
           overflow-y: auto;
-          border-top: 1px solid rgba(255, 255, 255, 0.08);
-          padding-top: 8px;
+          border-top: 1px solid var(--se-border);
+          margin-top: 4px;
+          padding-top: 6px;
         }
         .row {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 8px;
-          padding: 7px 8px;
-          border-radius: 8px;
-          background: rgba(255, 255, 255, 0.04);
-          border: 1px solid rgba(255, 255, 255, 0.07);
+          gap: 10px;
+          padding: 9px 8px;
+          border-radius: var(--se-radius-sm);
+          border-top: 1px solid var(--se-border);
           cursor: pointer;
+          transition: background 130ms var(--se-ease);
         }
+        .row:first-child { border-top: none; }
         .row:hover {
-          background: rgba(124, 91, 245, 0.18);
-          border-color: rgba(167, 139, 250, 0.45);
+          background: var(--se-bg-hover);
         }
         .row-info {
           min-width: 0;
           flex: 1;
         }
         .row-title {
-          font-size: 11.5px;
+          font-size: 12.5px;
           font-weight: 600;
-          color: #f9fafb;
+          color: var(--se-text);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .row-meta {
-          font-size: 10.5px;
-          color: rgba(255, 255, 255, 0.6);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
+          margin-top: 2px;
+          font-variant-numeric: tabular-nums;
+        }
+        .row-actions {
+          display: flex;
+          gap: 5px;
+          align-items: center;
+          flex-shrink: 0;
         }
         .muted {
-          font-size: 11.5px;
-          color: rgba(255, 255, 255, 0.65);
+          font-size: 12.5px;
+          color: var(--se-text-muted);
         }
       </style>
       <div class="card" id="card"></div>
@@ -245,6 +293,7 @@ export class StreamPickerUI {
     window.addEventListener('hashchange', this.onRouteChange);
     window.addEventListener('popstate', this.onRouteChange);
     window.addEventListener('se:routechange', this.onRouteChange);
+    window.addEventListener('keydown', this.onKeyDown);
     this.bridge.onStreamsUpdated((updated) => {
       if (this.currentRoute && updated.videoId === this.currentRoute.videoId) {
         this.response = updated;
@@ -262,6 +311,18 @@ export class StreamPickerUI {
     }
   }
 
+  private readonly onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && this.expanded) {
+      this.expanded = false;
+      this.render();
+    }
+  };
+
+  private setCardVisible(visible: boolean): void {
+    this.cardEl.classList.toggle('visible', visible);
+    setOverlaySlotVar('--se-stream-picker-open', visible ? '1' : '0');
+  }
+
   updateSettings(settings: AppSettings): void {
     const wasEnabled = this.settings.streamPicker.enabled;
     const changed =
@@ -270,7 +331,7 @@ export class StreamPickerUI {
       this.settings.streamPicker.preferCachedDebrid !== settings.streamPicker.preferCachedDebrid;
     this.settings = settings;
     if (!settings.streamPicker.enabled) {
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
     if (!wasEnabled && !this.currentRoute) {
@@ -285,7 +346,7 @@ export class StreamPickerUI {
   private onRouteChange = (): void => {
     this.mount();
     if (!this.settings.streamPicker.enabled) {
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
 
@@ -293,7 +354,7 @@ export class StreamPickerUI {
     if (!parsed) {
       this.currentRoute = null;
       this.currentRouteKey = '';
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
 
@@ -305,7 +366,7 @@ export class StreamPickerUI {
     this.response = null;
     this.expanded = false;
     if (this.dismissedRouteKey === key) {
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
 
@@ -339,11 +400,8 @@ export class StreamPickerUI {
   }
 
   private playStream(item: RankedStream): void {
-    // Pre-warm torrent/HTTP immediately
     void this.bridge.prewarmStream(item.stream);
 
-    // First try clicking the exact matching leaf stream row in Stremio's native UI
-    // so Stremio's own core state & history stay 100% in sync.
     const rawDesc = (item.stream.title ?? item.stream.description ?? '').trim();
     const firstLine = rawDesc.split('\n')[0]?.trim();
     const secondLine = rawDesc.split('\n')[1]?.trim();
@@ -365,36 +423,37 @@ export class StreamPickerUI {
       }
     }
 
-    // Fallback: navigate straight to Stremio's player hash route
     if (item.playerHashUrl) {
       window.location.hash = item.playerHashUrl;
     }
   }
 
-  private renderBadges(item: RankedStream): string {
-    const pills: string[] = [];
+  private renderMetadataLine(item: RankedStream): string {
+    const parts: string[] = [];
+    const lang = escapeHtml(this.settings.streamPicker.preferredSubLang.toUpperCase());
+
     if (item.hasVerifiedPreferredSub) {
       const tag = item.hasVerifiedPreferredAss ? 'ASS' : 'Embedded';
-      pills.push(`<span class="badge sub-ok">✓ ${escapeHtml(this.settings.streamPicker.preferredSubLang.toUpperCase())} (${tag})</span>`);
+      parts.push(`<span class="meta-ok">Verified ${lang} (${tag})</span>`);
     } else if (item.hasPreferredSubHint) {
-      pills.push(`<span class="badge sub-ok">Sub Hint (${escapeHtml(this.settings.streamPicker.preferredSubLang.toUpperCase())})</span>`);
+      parts.push(`<span class="meta-ok">${lang} Sub Hint</span>`);
     } else if (item.hasMultiSubHint) {
-      pills.push(`<span class="badge">Multi-Sub</span>`);
+      parts.push(`<span>Multi-Sub</span>`);
     }
 
     if (item.isCachedDebrid) {
-      pills.push(`<span class="badge cached">⚡ ${escapeHtml(item.debridProvider ?? 'Cached')}</span>`);
+      parts.push(`<span class="meta-accent">${escapeHtml(item.debridProvider ?? 'Cached')}</span>`);
     } else if (item.seeders !== null) {
-      pills.push(`<span class="badge">👤 ${item.seeders}</span>`);
+      parts.push(`<span>${item.seeders} seeders</span>`);
     }
 
     if (item.resolution !== 'Unknown') {
-      pills.push(`<span class="badge res">${escapeHtml(item.resolution)}${item.codec ? ` ${escapeHtml(item.codec)}` : ''}</span>`);
+      parts.push(`<span>${escapeHtml(item.resolution)}${item.codec ? ` ${escapeHtml(item.codec)}` : ''}</span>`);
     }
     if (item.sizeLabel) {
-      pills.push(`<span class="badge">${escapeHtml(item.sizeLabel)}</span>`);
+      parts.push(`<span>${escapeHtml(item.sizeLabel)}</span>`);
     }
-    return pills.join('');
+    return parts.join('<span class="meta-sep" aria-hidden="true">·</span>');
   }
 
   private clearHoverTimer(): void {
@@ -407,18 +466,18 @@ export class StreamPickerUI {
   private render(): void {
     this.clearHoverTimer();
     if (!this.currentRoute || !this.settings.streamPicker.enabled) {
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
 
     if (this.loading && !this.response) {
-      this.cardEl.classList.add('visible');
+      this.setCardVisible(true);
       this.cardEl.innerHTML = `
         <div class="head">
-          <div class="head-title">★ Recommended Stream</div>
-          <button class="icon-btn" data-action="dismiss">×</button>
+          <div class="head-title">Recommended Stream</div>
+          <button class="btn-sm" data-action="dismiss" aria-label="Hide">${SE_ICONS.close}</button>
         </div>
-        <div class="body"><div class="muted">Ranking streams &amp; checking embedded subtitles...</div></div>
+        <div class="body"><div class="muted">Ranking streams and checking embedded subtitles...</div></div>
       `;
       this.bindHandlers();
       return;
@@ -426,7 +485,7 @@ export class StreamPickerUI {
 
     const rec = this.response?.recommended;
     if (!rec) {
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
       return;
     }
 
@@ -434,18 +493,18 @@ export class StreamPickerUI {
     const others = (this.response?.streams ?? []).slice(0, maxList);
     const listHtml = this.expanded
       ? `
-        <div class="list" style="max-height:280px;overflow-y:auto;">
+        <div class="list">
           ${others
             .map(
               (s, idx) => `
             <div class="row" data-play-idx="${idx}">
               <div class="row-info">
-                <div class="row-title">#${idx + 1} · ${escapeHtml(s.displayName)}</div>
+                <div class="row-title"><span class="se-mono" style="color:var(--se-text-muted);">#${idx + 1}</span> ${escapeHtml(s.displayName)}</div>
                 <div class="row-meta">${escapeHtml(s.reasons.join(' · ') || s.displayTitle.slice(0, 60))}</div>
               </div>
-              <div style="display:flex;gap:4px;align-items:center;">
-                <button class="icon-btn" data-download-idx="${idx}" title="Download for offline viewing">↓</button>
-                <button class="icon-btn" data-play-idx="${idx}">Play</button>
+              <div class="row-actions">
+                <button class="btn-sm" data-download-idx="${idx}" title="Download for offline viewing" aria-label="Download stream">${SE_ICONS.download}</button>
+                <button class="btn-sm" data-play-idx="${idx}">Play</button>
               </div>
             </div>
           `,
@@ -457,25 +516,25 @@ export class StreamPickerUI {
 
     const prevListScrollTop = this.cardEl.querySelector<HTMLElement>('.list')?.scrollTop ?? 0;
 
-    this.cardEl.classList.add('visible');
+    this.setCardVisible(true);
     this.cardEl.innerHTML = `
       <div class="head">
-        <div class="head-title">★ Recommended Stream${this.response?.probedCount ? ` · ${this.response.probedCount} probed` : ''}</div>
+        <div class="head-title">Recommended Stream${this.response?.probedCount ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· ${this.response.probedCount} probed</span>` : ''}</div>
         <div class="head-actions">
-          <button class="icon-btn" data-action="probe" ${this.probing ? 'disabled' : ''} title="Fast-probe up to ${maxList} streams for exact embedded subtitle languages">
+          <button class="btn-sm" data-action="probe" ${this.probing ? 'disabled' : ''} title="Probe up to ${maxList} streams for embedded subtitle tracks">
             ${this.probing ? 'Probing...' : `Probe ${maxList}`}
           </button>
-          <button class="icon-btn" data-action="toggle-list">${this.expanded ? 'Less' : `Top ${others.length}`}</button>
-          <button class="icon-btn" data-action="dismiss" title="Hide for this episode">×</button>
+          <button class="btn-sm" data-action="toggle-list">${this.expanded ? 'Less' : `Top ${others.length}`}</button>
+          <button class="btn-sm" data-action="dismiss" title="Hide for this episode" aria-label="Hide">${SE_ICONS.close}</button>
         </div>
       </div>
       <div class="body">
         <div class="stream-name">${escapeHtml(rec.displayName)}</div>
         <div class="stream-sub">${escapeHtml(rec.displayTitle || rec.addonName)}</div>
-        <div class="badges">${this.renderBadges(rec)}</div>
-        <div class="btn-row" style="display:flex;gap:6px;">
-          <button class="play-btn" style="flex:1;" data-play-idx="0">▶ Play Recommended</button>
-          <button class="icon-btn" style="padding:0 12px;font-size:13px;" data-download-idx="0" title="Download for offline viewing">↓ Offline</button>
+        <div class="meta-line">${this.renderMetadataLine(rec)}</div>
+        <div class="btn-row">
+          <button class="play-btn" data-play-idx="0">${SE_ICONS.play} <span>Play Recommended</span></button>
+          <button class="offline-btn" data-download-idx="0" title="Download for offline viewing">${SE_ICONS.download} <span>Offline</span></button>
         </div>
         ${listHtml}
       </div>
@@ -511,32 +570,28 @@ export class StreamPickerUI {
       const match = candidates.find((el) => (el.textContent ?? '').includes(firstLine));
       if (!match || match.querySelector('.se-native-sub-badge')) continue;
 
-      const badge = document.createElement('span');
-      badge.className = 'se-native-sub-badge';
-      badge.textContent = item.hasVerifiedPreferredAss
-        ? `✓ ${langCode} (ASS)`
-        : `✓ ${langCode} Embedded`;
-      Object.assign(badge.style, {
+      const label = document.createElement('span');
+      label.className = 'se-native-sub-badge';
+      label.textContent = item.hasVerifiedPreferredAss
+        ? `· ${langCode} ASS`
+        : `· ${langCode} Embedded`;
+      Object.assign(label.style, {
         display: 'inline-block',
         marginLeft: '8px',
-        padding: '2px 7px',
-        borderRadius: '999px',
-        fontSize: '11px',
-        fontWeight: '700',
-        background: 'rgba(34, 197, 94, 0.22)',
+        fontSize: '11.5px',
+        fontWeight: '600',
         color: '#86efac',
-        border: '1px solid rgba(34, 197, 94, 0.45)',
         verticalAlign: 'middle',
         whiteSpace: 'nowrap',
       });
-      match.appendChild(badge);
+      match.appendChild(label);
     }
   }
 
   private bindHandlers(): void {
     this.cardEl.querySelector('[data-action="dismiss"]')?.addEventListener('click', () => {
       this.dismissedRouteKey = this.currentRouteKey;
-      this.cardEl.classList.remove('visible');
+      this.setCardVisible(false);
     });
 
     this.cardEl.querySelector('[data-action="probe"]')?.addEventListener('click', () => {
@@ -558,13 +613,13 @@ export class StreamPickerUI {
         const target = this.response?.streams[idx];
         if (!target || !this.currentRoute) return;
         el.disabled = true;
-        el.textContent = '✓ Queued';
+        el.textContent = 'Queued';
         const parts = this.currentRoute.videoId.split(':');
         const season = parts.length >= 3 ? Number(parts[1]) : undefined;
         const episode = parts.length >= 3 ? Number(parts[2]) : undefined;
-        const pageTitle = (document.title || 'Stremio Video')
-          .replace(/\s*[-–|]\s*Stremio.*$/i, '')
-          .trim() || this.currentRoute.imdbId;
+        const pageTitle =
+          (document.title || 'Stremio Video').replace(/\s*[-–|]\s*Stremio.*$/i, '').trim() ||
+          this.currentRoute.imdbId;
         void this.bridge
           .startDownload({
             title: pageTitle,
@@ -579,7 +634,7 @@ export class StreamPickerUI {
           })
           .catch(() => {
             el.disabled = false;
-            el.textContent = '↓';
+            el.innerHTML = SE_ICONS.download;
           });
       });
     }
@@ -613,6 +668,8 @@ export class StreamPickerUI {
     window.removeEventListener('hashchange', this.onRouteChange);
     window.removeEventListener('popstate', this.onRouteChange);
     window.removeEventListener('se:routechange', this.onRouteChange);
+    window.removeEventListener('keydown', this.onKeyDown);
+    setOverlaySlotVar('--se-stream-picker-open', '0');
     this.host.remove();
   }
 }

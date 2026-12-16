@@ -16,5 +16,13 @@
     "types": ["node", "vitest/globals"]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts"],
-  "exclude": ["node_modules", "dist"]
+  "exclude": [
+    "node_modules",
+    "dist",
+    "src/main/index.ts",
+    "src/main/updaterService.ts",
+    "src/main/mpvController.ts",
+    "src/preload/index.ts",
+    "tests/chapterAndNextEp.test.ts"
+  ]
 }

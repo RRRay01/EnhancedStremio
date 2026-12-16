@@ -405,14 +405,14 @@ export class SubtitleFixer {
         zIndex: '2147483644',
         display: 'flex',
         flexDirection: 'column',
-        gap: '6px',
+        gap: '8px',
         padding: '10px 14px',
         borderRadius: '12px',
-        background: 'rgba(15, 13, 27, 0.96)',
-        border: '1px solid rgba(167, 139, 250, 0.35)',
-        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.55)',
+        background: 'rgba(18, 22, 31, 0.96)',
+        border: '1px solid rgba(255, 255, 255, 0.14)',
+        boxShadow: '0 14px 36px rgba(0, 0, 0, 0.62)',
         backdropFilter: 'blur(12px)',
-        fontFamily: '"Segoe UI", system-ui, -apple-system, sans-serif',
+        fontFamily: '"DM Sans", "Plus Jakarta Sans", system-ui, -apple-system, sans-serif',
         boxSizing: 'border-box',
       });
       bar.addEventListener('mousedown', (e) => e.stopPropagation());
@@ -428,12 +428,11 @@ export class SubtitleFixer {
       });
 
       const title = document.createElement('span');
-      title.textContent = '✦ Enhanced Subtitles';
+      title.textContent = 'Enhanced Subtitles';
       Object.assign(title.style, {
-        fontSize: '12px',
+        fontSize: '12.5px',
         fontWeight: '700',
-        color: '#c4b5fd',
-        letterSpacing: '0.02em',
+        color: '#f3f5f8',
         marginRight: '4px',
         whiteSpace: 'nowrap',
       });
@@ -442,7 +441,7 @@ export class SubtitleFixer {
       Object.assign(controls.style, {
         display: 'flex',
         alignItems: 'center',
-        gap: '8px',
+        gap: '6px',
         flexWrap: 'wrap',
         flex: '1 1 auto',
         justifyContent: 'flex-end',
@@ -453,31 +452,32 @@ export class SubtitleFixer {
         btn.type = 'button';
         btn.textContent = label;
         Object.assign(btn.style, {
-          padding: '6px 12px',
-          borderRadius: '8px',
+          height: '30px',
+          padding: '0 10px',
+          borderRadius: '6px',
           border: primary
-            ? '1px solid rgba(167, 139, 250, 0.65)'
-            : '1px solid rgba(255, 255, 255, 0.16)',
-          background: primary ? 'rgba(123, 91, 245, 0.45)' : 'rgba(255, 255, 255, 0.08)',
-          color: '#ffffff',
+            ? '1px solid #f59e0b'
+            : '1px solid rgba(255, 255, 255, 0.14)',
+          background: primary ? '#f59e0b' : '#181d29',
+          color: primary ? '#111318' : '#f3f5f8',
           fontSize: '12px',
-          fontWeight: '600',
+          fontWeight: primary ? '700' : '600',
           cursor: 'pointer',
           whiteSpace: 'nowrap',
         });
         btn.addEventListener('mouseenter', () => {
-          btn.style.background = primary ? 'rgba(123, 91, 245, 0.68)' : 'rgba(255, 255, 255, 0.16)';
+          btn.style.background = primary ? '#fbbf24' : 'rgba(255, 255, 255, 0.12)';
         });
         btn.addEventListener('mouseleave', () => {
-          btn.style.background = primary ? 'rgba(123, 91, 245, 0.45)' : 'rgba(255, 255, 255, 0.08)';
+          btn.style.background = primary ? '#f59e0b' : '#181d29';
         });
         btn.addEventListener('mousedown', (e) => e.stopPropagation());
         return btn;
       };
 
-      const top5Btn = makeActionBtn('★ Top 5');
-      const syncBtn = makeActionBtn('⚡ Auto-Sync', true);
-      const tapBtn = makeActionBtn('🎯 Spoken Now');
+      const top5Btn = makeActionBtn('Top 5');
+      const syncBtn = makeActionBtn('Auto-Sync', true);
+      const tapBtn = makeActionBtn('Spoken Now');
       tapBtn.title = 'Tap-to-Sync (Shift+S)';
       const nextBtn = makeActionBtn('Next (V)');
 
@@ -485,11 +485,12 @@ export class SubtitleFixer {
       select.className = 'se-preset-select';
       select.title = 'Subtitle Style Preset';
       Object.assign(select.style, {
-        padding: '6px 10px',
-        borderRadius: '8px',
-        border: '1px solid rgba(255, 255, 255, 0.18)',
-        background: '#19162d',
-        color: '#ffffff',
+        height: '30px',
+        padding: '0 10px',
+        borderRadius: '6px',
+        border: '1px solid rgba(255, 255, 255, 0.16)',
+        background: '#0b0d12',
+        color: '#f3f5f8',
         fontSize: '12px',
         fontWeight: '600',
         cursor: 'pointer',
@@ -527,10 +528,10 @@ export class SubtitleFixer {
         e.stopPropagation();
         if (!this.onRequestAutoSync) return;
         syncBtn.disabled = true;
-        syncBtn.textContent = 'Syncing…';
+        syncBtn.textContent = 'Syncing...';
         statusEl.style.display = 'block';
-        statusEl.style.color = '#fde68a';
-        statusEl.textContent = 'Analyzing audio & subtitle cues…';
+        statusEl.style.color = '#fcd34d';
+        statusEl.textContent = 'Analyzing audio and subtitle cues...';
         void this.onRequestAutoSync()
           .then((res) => {
             this.lastSyncStatusLabel = res.label;
@@ -539,7 +540,7 @@ export class SubtitleFixer {
           })
           .finally(() => {
             syncBtn.disabled = false;
-            syncBtn.textContent = '⚡ Auto-Sync';
+            syncBtn.textContent = 'Auto-Sync';
           });
       });
 
@@ -567,7 +568,6 @@ export class SubtitleFixer {
       mountRoot.appendChild(bar);
     }
 
-    // Position flush directly above Stremio's Subtitles popup with zero overlap
     const width = Math.max(360, Math.round(rect.width));
     const left = Math.max(12, Math.min(window.innerWidth - width - 12, Math.round(rect.left)));
     const bottomOffset = Math.max(12, Math.round(window.innerHeight - rect.top + 8));
@@ -620,14 +620,12 @@ export class SubtitleFixer {
       return;
     }
 
-    // Locate the disabled Size stepper inside Stremio's Subtitles Settings panel
     const steppers = Array.from(settingsContainer.querySelectorAll<HTMLElement>('[class*="stepper"]'));
     const sizeStepper =
       steppers.find((el) => /\bsize\b/i.test(el.textContent || '')) ??
       (steppers.length >= 2 ? steppers[1] : null);
     if (!sizeStepper) return;
 
-    // Only patch if Stremio's own Size stepper is currently disabled (`--`, `—`, or disabled class/attr)
     const text = sizeStepper.textContent || '';
     const isDisabled =
       text.includes('--') ||
@@ -655,8 +653,8 @@ export class SubtitleFixer {
     label.textContent = 'Size (ASS)';
     Object.assign(label.style, {
       fontSize: '13px',
-      fontWeight: '500',
-      color: 'rgba(255, 255, 255, 0.85)',
+      fontWeight: '600',
+      color: 'rgba(243, 245, 248, 0.88)',
     });
 
     const bar = document.createElement('div');
@@ -664,10 +662,10 @@ export class SubtitleFixer {
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'space-between',
-      height: '44px',
-      borderRadius: '999px',
-      background: 'rgba(255, 255, 255, 0.08)',
-      border: '1px solid rgba(167, 139, 250, 0.45)',
+      height: '42px',
+      borderRadius: '10px',
+      background: '#12161f',
+      border: '1px solid rgba(255, 255, 255, 0.14)',
       padding: '0 6px',
       userSelect: 'none',
     });
@@ -678,12 +676,12 @@ export class SubtitleFixer {
       btn.textContent = symbol;
       btn.title = title;
       Object.assign(btn.style, {
-        width: '34px',
-        height: '34px',
-        borderRadius: '50%',
+        width: '32px',
+        height: '32px',
+        borderRadius: '6px',
         border: 'none',
-        background: 'rgba(255, 255, 255, 0.1)',
-        color: '#ffffff',
+        background: '#181d29',
+        color: '#f3f5f8',
         fontSize: '18px',
         fontWeight: '600',
         lineHeight: '1',
@@ -693,10 +691,12 @@ export class SubtitleFixer {
         justifyContent: 'center',
       });
       btn.addEventListener('mouseenter', () => {
-        btn.style.background = 'rgba(123, 91, 245, 0.85)';
+        btn.style.background = '#f59e0b';
+        btn.style.color = '#111318';
       });
       btn.addEventListener('mouseleave', () => {
-        btn.style.background = 'rgba(255, 255, 255, 0.1)';
+        btn.style.background = '#181d29';
+        btn.style.color = '#f3f5f8';
       });
       btn.addEventListener('mousedown', (e) => e.stopPropagation());
       btn.addEventListener('click', (e) => {

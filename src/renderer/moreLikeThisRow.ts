@@ -3,14 +3,7 @@ import type {
   EnhancedBridgeAPI,
   RecommendationResponse,
 } from '../shared/types';
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
+import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
 function parseDetailImdbFromHash(
   hash: string,
@@ -32,8 +25,8 @@ function parseDetailImdbFromHash(
 }
 
 /**
- * Collapsible "More Like This" recommendation drawer/bar on Movie & Series Details pages.
- * Anchored bottom-left so it never overlaps Stremio's stream list or the Recommended Stream Picker (bottom-right).
+ * Collapsible "More Like This" recommendation drawer on Movie & Series Details pages.
+ * Anchored bottom-left with responsive max-width so it never overlaps StreamPickerUI on bottom-right.
  */
 export class MoreLikeThisRow {
   private readonly host: HTMLDivElement;
@@ -56,85 +49,107 @@ export class MoreLikeThisRow {
     this.host = document.createElement('div');
     this.host.id = 'stremio-enhanced-more-like-this';
     this.host.style.cssText =
-      'position:fixed;left:92px;bottom:20px;z-index:2147483640;pointer-events:none;font-family:"Segoe UI",system-ui,-apple-system,sans-serif;';
+      'position:fixed;left:24px;bottom:24px;z-index:2147483640;pointer-events:none;';
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
       <style>
-        * { box-sizing: border-box; }
+        ${UI_BASE_CSS}
+
         .wrap {
-          pointer-events: auto;
+          pointer-events: none;
           display: none;
           flex-direction: column;
           align-items: flex-start;
           gap: 8px;
         }
-        .wrap.visible { display: flex; }
-        .pill-btn {
+        .wrap.visible {
+          display: flex;
+          pointer-events: auto;
+        }
+        .trigger-btn {
+          height: 38px;
           display: inline-flex;
           align-items: center;
           gap: 8px;
-          padding: 9px 14px;
-          border-radius: 999px;
-          border: 1px solid rgba(167, 139, 250, 0.45);
-          background: rgba(16, 15, 26, 0.94);
-          color: #ede9fe;
+          padding: 0 14px;
+          border-radius: var(--se-radius-md);
+          border: 1px solid var(--se-border-strong);
+          background: rgba(18, 22, 31, 0.94);
+          backdrop-filter: blur(12px);
+          color: var(--se-text);
           font-size: 12.5px;
-          font-weight: 700;
+          font-weight: 600;
+          white-space: nowrap;
           cursor: pointer;
-          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-          transition: transform 140ms ease, background 140ms ease;
+          box-shadow: var(--se-shadow-md);
+          transition: transform 140ms var(--se-ease), background 140ms var(--se-ease), border-color 140ms var(--se-ease);
         }
-        .pill-btn:hover {
+        .trigger-btn:hover {
           transform: translateY(-1px);
-          background: rgba(34, 28, 58, 0.96);
+          background: var(--se-bg-elevated);
+          border-color: var(--se-accent-border);
         }
+        .trigger-btn svg {
+          color: var(--se-accent);
+        }
+        .trigger-count {
+          font-family: var(--se-font-mono);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+        }
+
         .drawer {
-          width: min(740px, calc(100vw - 490px));
-          min-width: 320px;
-          border-radius: 14px;
-          background: rgba(14, 13, 22, 0.97);
-          border: 1px solid rgba(167, 139, 250, 0.38);
-          box-shadow: 0 16px 40px rgba(0, 0, 0, 0.65);
+          width: min(680px, calc(100vw - 446px));
+          min-width: min(300px, calc(100vw - 48px));
+          border-radius: var(--se-radius-lg);
+          background: rgba(18, 22, 31, 0.97);
+          border: 1px solid var(--se-border-strong);
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(14px);
           overflow: hidden;
         }
         .head {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 10px 13px;
-          background: linear-gradient(135deg, rgba(124, 91, 245, 0.24), rgba(245, 158, 11, 0.12));
-          border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+          gap: 10px;
+          padding: 12px 14px;
+          border-bottom: 1px solid var(--se-border);
         }
         .head-title {
-          font-size: 12.5px;
+          font-family: var(--se-font-display);
+          font-size: 13px;
           font-weight: 700;
-          color: #fde68a;
+          color: var(--se-text);
         }
         .head-sub {
-          font-size: 11px;
-          color: rgba(255, 255, 255, 0.6);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
           margin-left: 8px;
           font-weight: 500;
         }
         .close-btn {
-          border: 1px solid rgba(255, 255, 255, 0.14);
-          background: rgba(255, 255, 255, 0.06);
-          color: #e5e7eb;
-          border-radius: 7px;
-          padding: 3px 8px;
-          font-size: 11px;
-          font-weight: 700;
+          height: 28px;
+          border: 1px solid var(--se-border-strong);
+          background: var(--se-bg-elevated);
+          color: var(--se-text-secondary);
+          border-radius: var(--se-radius-sm);
+          padding: 0 10px;
+          font-size: 11.5px;
+          font-weight: 600;
           cursor: pointer;
         }
-        .close-btn:hover { background: rgba(255, 255, 255, 0.16); }
+        .close-btn:hover {
+          background: rgba(255, 255, 255, 0.12);
+          color: var(--se-text);
+        }
+
         .strip {
           display: flex;
-          gap: 11px;
+          gap: 12px;
           overflow-x: auto;
-          padding: 12px;
-          scrollbar-width: thin;
-          scrollbar-color: rgba(255, 255, 255, 0.2) transparent;
+          padding: 14px;
         }
         .item {
           flex: 0 0 112px;
@@ -143,50 +158,67 @@ export class MoreLikeThisRow {
           display: flex;
           flex-direction: column;
           gap: 5px;
-          transition: transform 140ms ease;
+          transition: transform 150ms var(--se-ease);
         }
-        .item:hover { transform: translateY(-3px); }
+        .item:hover { transform: translateY(-2px); }
         .poster {
           position: relative;
           width: 112px;
-          height: 166px;
-          border-radius: 8px;
+          height: 164px;
+          border-radius: var(--se-radius-sm);
           overflow: hidden;
-          background: rgba(255, 255, 255, 0.06);
-          border: 1px solid rgba(255, 255, 255, 0.1);
+          background: var(--se-bg-elevated);
+          border: 1px solid var(--se-border);
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 8px;
+          text-align: center;
+          font-family: var(--se-font-display);
+          font-size: 12px;
+          font-weight: 600;
+          color: var(--se-text-muted);
         }
-        .item:hover .poster { border-color: rgba(167, 139, 250, 0.7); }
-        .poster img { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .item:hover .poster { border-color: var(--se-accent); }
+        .poster img {
+          position: absolute;
+          inset: 0;
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
         .rating {
           position: absolute;
-          top: 5px;
-          right: 5px;
-          font-size: 10px;
+          top: 6px;
+          right: 6px;
+          font-family: var(--se-font-mono);
+          font-size: 10.5px;
           font-weight: 700;
-          padding: 1px 5px;
+          padding: 2px 6px;
           border-radius: 5px;
-          background: rgba(12, 11, 18, 0.85);
-          color: #fbbf24;
+          background: rgba(11, 13, 18, 0.88);
+          color: var(--se-accent-hover);
         }
         .name {
-          font-size: 11.5px;
+          font-size: 12px;
           font-weight: 600;
-          color: #fff;
+          color: var(--se-text);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .reason {
-          font-size: 10px;
-          color: rgba(255, 255, 255, 0.56);
+          font-size: 11px;
+          color: var(--se-text-muted);
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .empty {
-          padding: 14px;
-          font-size: 12px;
-          color: rgba(255, 255, 255, 0.6);
+          padding: 16px;
+          font-size: 12.5px;
+          color: var(--se-text-muted);
         }
       </style>
       <div class="wrap"></div>
@@ -199,8 +231,16 @@ export class MoreLikeThisRow {
     window.addEventListener('hashchange', this.onHashChange);
     window.addEventListener('popstate', this.onHashChange);
     window.addEventListener('se:routechange', this.onHashChange);
+    window.addEventListener('keydown', this.onKeyDown);
     this.onHashChange();
   }
+
+  private readonly onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && this.expanded) {
+      this.expanded = false;
+      this.render();
+    }
+  };
 
   updateSettings(next: AppSettings): void {
     this.settings = next;
@@ -266,9 +306,10 @@ export class MoreLikeThisRow {
 
     if (!this.expanded) {
       this.wrapEl.innerHTML = `
-        <button class="pill-btn" data-toggle>
-          <span>✦ More Like This</span>
-          <span>${this.loading ? '...' : `(${items.length})`}</span>
+        <button class="trigger-btn" type="button" data-toggle>
+          ${SE_ICONS.sparkles}
+          <span>More Like This</span>
+          <span class="trigger-count">${this.loading ? '...' : String(items.length)}</span>
         </button>
       `;
       this.wrapEl.querySelector('[data-toggle]')?.addEventListener('click', () => {
@@ -284,10 +325,11 @@ export class MoreLikeThisRow {
         : `<div class="strip">${items
             .map(
               (item) => `
-          <div class="item" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
+          <div class="item" role="button" tabindex="0" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
             <div class="poster">
-              ${item.poster ? `<img src="${escapeHtml(item.poster)}" alt="${escapeHtml(item.name)}" loading="lazy" />` : ''}
-              ${item.imdbRating ? `<span class="rating">★ ${escapeHtml(item.imdbRating)}</span>` : ''}
+              <span>${escapeHtml(item.name)}</span>
+              ${item.poster ? `<img src="${escapeHtml(item.poster)}" alt="${escapeHtml(item.name)}" referrerpolicy="no-referrer" loading="lazy" />` : ''}
+              ${item.imdbRating ? `<span class="rating">${escapeHtml(item.imdbRating)}</span>` : ''}
             </div>
             <div class="name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
             <div class="reason" title="${escapeHtml(item.reason)}">${escapeHtml(item.reason)}</div>
@@ -300,10 +342,10 @@ export class MoreLikeThisRow {
       <div class="drawer">
         <div class="head">
           <div>
-            <span class="head-title">✦ More Like This</span>
-            <span class="head-sub">${escapeHtml(this.data?.sourceLabel || '')}</span>
+            <span class="head-title">More Like This</span>
+            ${this.data?.sourceLabel ? `<span class="head-sub">· ${escapeHtml(this.data.sourceLabel)}</span>` : ''}
           </div>
-          <button class="close-btn" data-close>Hide</button>
+          <button class="close-btn" type="button" data-close>Hide</button>
         </div>
         ${cardsHtml}
       </div>
@@ -314,11 +356,18 @@ export class MoreLikeThisRow {
       this.render();
     });
     for (const el of Array.from(this.wrapEl.querySelectorAll<HTMLElement>('[data-open-id]'))) {
-      el.addEventListener('click', () => {
+      const openItem = () => {
         const type = el.dataset.openType || 'movie';
         const id = el.dataset.openId;
         if (id) {
           window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
+        }
+      };
+      el.addEventListener('click', openItem);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openItem();
         }
       });
     }
@@ -328,6 +377,7 @@ export class MoreLikeThisRow {
     window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('popstate', this.onHashChange);
     window.removeEventListener('se:routechange', this.onHashChange);
+    window.removeEventListener('keydown', this.onKeyDown);
     this.host.remove();
   }
 }

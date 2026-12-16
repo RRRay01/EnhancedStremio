@@ -3,7 +3,8 @@ import { basename, join } from 'node:path';
 
 export function isFfmpegCommand(command: string): boolean {
   if (!command) return false;
-  const base = basename(command).toLowerCase();
+  const normalized = command.replace(/\\/g, '/');
+  const base = basename(normalized).toLowerCase();
   return base === 'ffmpeg' || base === 'ffmpeg.exe';
 }
 
@@ -125,7 +126,7 @@ Module.prototype._compile = function patchedCompile(content, filename) {
 // 2. FFmpeg spawn argument optimizer (keyframe-safe seeks + High-profile CRF 18 transcode)
 function isFfmpegCommand(cmd) {
   if (typeof cmd !== 'string' || !cmd) return false;
-  const base = path.basename(cmd).toLowerCase();
+  const base = path.basename(cmd.replace(/\\\\/g, '/')).toLowerCase();
   return base === 'ffmpeg' || base === 'ffmpeg.exe';
 }
 

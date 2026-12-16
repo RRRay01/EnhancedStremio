@@ -2,99 +2,22 @@
   "name": "stremio-enhanced-custom",
   "version": "1.4.0",
   "description": "Custom, security-first Stremio Enhanced desktop wrapper built with CastLabs Electron, IntroDB + AniSkip skip overlays, <1s playback tracking, and local opt-in plugins & CSS themes.",
-  "main": "dist/main.cjs",
+  "main": "dist/web-server.cjs",
   "private": true,
   "scripts": {
     "build": "node scripts/build.mjs",
-    "icon": "node scripts/make-icon.mjs",
-    "dev": "node scripts/build.mjs && electron .",
-    "start": "electron .",
-    "dist": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --publish never",
-    "publish": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --publish always",
-    "dist:dir": "node scripts/make-icon.mjs && node scripts/build.mjs && electron-builder --win --dir",
+    "dev": "node scripts/build.mjs && node dist/web-server.cjs",
+    "start": "node dist/web-server.cjs",
+    "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
   },
-  "dependencies": {
-    "electron-updater": "^6.3.9",
-    "koffi": "^3.5.0"
-  },
+  "dependencies": {},
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "github:castlabs/electron-releases#v36.9.5+wvcus",
-    "electron-builder": "^26.0.12",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.3",
     "vitest": "^3.0.5"
-  },
-  "build": {
-    "appId": "com.custom.stremio-enhanced",
-    "productName": "Stremio Enhanced",
-    "protocols": [
-      {
-        "name": "Stremio Enhanced Watch Party",
-        "schemes": [
-          "stremio-enhanced"
-        ]
-      }
-    ],
-    "directories": {
-      "output": "release"
-    },
-    "electronDist": "node_modules/electron/dist",
-    "electronVersion": "36.9.5",
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "RRRay01",
-        "repo": "EnhancedStremio",
-        "releaseType": "release"
-      }
-    ],
-    "files": [
-      "dist/**/*",
-      "!dist/**/*.map",
-      "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "assets/shaders",
-        "to": "shaders",
-        "filter": [
-          "*.glsl"
-        ]
-      },
-      {
-        "from": "assets/fonts",
-        "to": "fonts",
-        "filter": [
-          "*.ttf"
-        ]
-      }
-    ],
-    "asarUnpack": [
-      "node_modules/koffi/**/*",
-      "node_modules/@koromix/**/*"
-    ],
-    "win": {
-      "icon": "assets/icon.ico",
-      "verifyUpdateCodeSignature": false,
-      "target": [
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ]
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "artifactName": "Stremio-Enhanced-Setup-${version}.exe"
-    }
   }
 }

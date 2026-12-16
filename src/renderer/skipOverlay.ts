@@ -1,6 +1,7 @@
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import type { AppSettings, PlaybackSnapshot, SkipSegment } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
+import { SE_ICONS, setOverlaySlotVar, UI_BASE_CSS } from './uiTheme';
 
 function segmentKey(mediaId: string | undefined, seg: SkipSegment): string {
   return `${mediaId ?? 'unknown'}:${seg.type}:${seg.startSec.toFixed(1)}-${seg.endSec.toFixed(1)}`;
@@ -72,50 +73,60 @@ export class SkipOverlay {
     this.shadow = this.host.attachShadow({ mode: 'closed' });
     this.shadow.innerHTML = `
       <style>
-        :host {
-          all: initial;
-          font-family: 'Inter', system-ui, -apple-system, 'Segoe UI', sans-serif;
-        }
+        ${UI_BASE_CSS}
+
         .skip-card {
           position: fixed;
-          right: 36px;
-          bottom: 118px;
-          display: none;
+          right: 28px;
+          bottom: 108px;
+          display: flex;
           align-items: center;
           gap: 6px;
           opacity: 0;
-          transform: translateY(12px) scale(0.97);
+          transform: translateY(10px);
           pointer-events: none;
-          transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+          visibility: hidden;
+          transition: opacity 170ms var(--se-ease), transform 190ms var(--se-ease), visibility 170ms;
         }
         .skip-card.visible {
-          display: flex;
+          visibility: visible;
           opacity: 1;
-          transform: translateY(0) scale(1);
+          transform: translateY(0);
           pointer-events: auto;
         }
         .skip-btn {
           position: relative;
           overflow: hidden;
+          height: 44px;
           display: inline-flex;
           align-items: center;
           gap: 10px;
-          padding: 11px 18px;
-          border-radius: 12px;
-          border: 1px solid rgba(255, 255, 255, 0.24);
-          background: rgba(14, 12, 24, 0.94);
-          color: #ffffff;
+          padding: 0 16px;
+          border-radius: var(--se-radius-md);
+          border: 1px solid var(--se-border-strong);
+          background: rgba(18, 22, 31, 0.94);
+          backdrop-filter: blur(12px);
+          color: var(--se-text);
           cursor: pointer;
-          font-size: 14px;
+          font-size: 13.5px;
           font-weight: 600;
-          letter-spacing: 0.01em;
-          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
-          transition: background 150ms ease, border-color 150ms ease, transform 120ms ease;
+          white-space: nowrap;
+          box-shadow: var(--se-shadow-lg);
+          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease), transform 140ms var(--se-ease);
         }
         .skip-btn:hover {
-          background: rgba(123, 91, 245, 0.95);
-          border-color: rgba(255, 255, 255, 0.45);
+          background: var(--se-accent);
+          border-color: var(--se-accent);
+          color: var(--se-accent-ink);
           transform: translateY(-1px);
+        }
+        .skip-btn:hover .skip-meta {
+          color: rgba(17, 19, 24, 0.78);
+        }
+        .skip-btn:hover .hotkey {
+          background: rgba(17, 19, 24, 0.14);
+          border-color: rgba(17, 19, 24, 0.22);
+          color: var(--se-accent-ink);
         }
         .skip-btn:active {
           transform: translateY(0);
@@ -126,102 +137,110 @@ export class SkipOverlay {
           bottom: 0;
           height: 3px;
           width: 0%;
-          background: linear-gradient(90deg, #a78bfa, #38bdf8);
+          background: var(--se-accent);
           transition: width 80ms linear;
         }
-        .skip-icon {
-          width: 16px;
-          height: 16px;
-          flex-shrink: 0;
+        .skip-btn:hover .skip-progress {
+          background: var(--se-accent-ink);
         }
         .skip-meta {
-          font-size: 11px;
+          font-family: var(--se-font-mono);
+          font-variant-numeric: tabular-nums;
+          font-size: 11.5px;
           font-weight: 500;
-          color: rgba(255, 255, 255, 0.72);
+          color: var(--se-text-muted);
         }
         .hotkey {
+          font-family: var(--se-font-mono);
           font-size: 11px;
           font-weight: 600;
           padding: 2px 7px;
-          border-radius: 6px;
-          background: rgba(255, 255, 255, 0.14);
-          border: 1px solid rgba(255, 255, 255, 0.18);
-          color: #f3f0ff;
+          border-radius: 5px;
+          background: rgba(255, 255, 255, 0.08);
+          border: 1px solid var(--se-border-strong);
+          color: var(--se-text-secondary);
         }
         .dismiss-btn {
-          width: 34px;
-          height: 34px;
-          border-radius: 10px;
-          border: 1px solid rgba(255, 255, 255, 0.18);
-          background: rgba(14, 12, 24, 0.92);
-          color: rgba(255, 255, 255, 0.78);
+          width: 40px;
+          height: 44px;
+          border-radius: var(--se-radius-md);
+          border: 1px solid var(--se-border);
+          background: rgba(18, 22, 31, 0.92);
+          backdrop-filter: blur(12px);
+          color: var(--se-text-muted);
           cursor: pointer;
-          font-size: 16px;
-          line-height: 1;
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          transition: background 140ms ease, color 140ms ease;
+          box-shadow: var(--se-shadow-md);
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease), border-color 140ms var(--se-ease);
         }
         .dismiss-btn:hover {
-          background: rgba(239, 68, 68, 0.92);
-          color: #fff;
+          background: rgba(239, 68, 68, 0.18);
+          border-color: rgba(239, 68, 68, 0.45);
+          color: var(--se-err-text);
         }
+
         .toast {
           position: fixed;
           left: 50%;
-          bottom: 118px;
-          transform: translateX(-50%) translateY(10px);
-          display: none;
+          bottom: 40px;
+          transform: translateX(-50%) translateY(8px);
+          display: inline-flex;
           align-items: center;
           gap: 12px;
           padding: 9px 14px;
-          border-radius: 10px;
-          background: rgba(14, 12, 24, 0.95);
-          border: 1px solid rgba(167, 139, 250, 0.42);
-          color: #f5f3ff;
+          border-radius: var(--se-radius-md);
+          background: rgba(18, 22, 31, 0.96);
+          border: 1px solid var(--se-border-strong);
+          color: var(--se-text);
           font-size: 13px;
-          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+          font-variant-numeric: tabular-nums;
+          box-shadow: var(--se-shadow-lg);
+          backdrop-filter: blur(12px);
           opacity: 0;
+          visibility: hidden;
           pointer-events: none;
-          transition: opacity 160ms ease, transform 180ms ease;
+          transition: opacity 160ms var(--se-ease), transform 180ms var(--se-ease), visibility 160ms;
         }
         .toast.visible {
-          display: inline-flex;
+          visibility: visible;
           opacity: 1;
           transform: translateX(-50%) translateY(0);
           pointer-events: auto;
         }
         .toast-undo {
           display: none;
-          padding: 4px 10px;
-          border-radius: 6px;
-          border: 1px solid rgba(167, 139, 250, 0.55);
-          background: rgba(123, 91, 245, 0.25);
-          color: #ede9fe;
+          height: 28px;
+          padding: 0 10px;
+          border-radius: var(--se-radius-sm);
+          border: 1px solid var(--se-accent-border);
+          background: var(--se-accent-soft);
+          color: var(--se-accent-hover);
           font-size: 12px;
           font-weight: 600;
           cursor: pointer;
+          white-space: nowrap;
         }
         .toast-undo.visible {
           display: inline-flex;
+          align-items: center;
         }
         .toast-undo:hover {
-          background: rgba(123, 91, 245, 0.6);
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
         }
       </style>
 
       <div class="skip-card" part="skip-card">
         <button class="skip-btn" type="button">
-          <svg class="skip-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M5.5 5.2v13.6L14.8 12 5.5 5.2zm10.5 0h2.5v13.6H16V5.2z"/>
-          </svg>
+          ${SE_ICONS.skipForward}
           <span class="skip-label">Skip Intro</span>
           <span class="skip-meta"></span>
           <span class="hotkey">Enter</span>
           <div class="skip-progress"></div>
         </button>
-        <button class="dismiss-btn" type="button" title="Dismiss">&times;</button>
+        <button class="dismiss-btn" type="button" title="Dismiss" aria-label="Dismiss skip button">${SE_ICONS.close}</button>
       </div>
 
       <div class="toast" role="status" aria-live="polite">
@@ -291,6 +310,11 @@ export class SkipOverlay {
     }, durationMs);
   }
 
+  private setSkipCardVisible(visible: boolean): void {
+    this.skipCard.classList.toggle('visible', visible);
+    setOverlaySlotVar('--se-skip-offset', visible ? '60px' : '0px');
+  }
+
   private attachToViewport(): void {
     const parent = document.fullscreenElement || document.documentElement;
     if (this.host.parentElement !== parent) {
@@ -318,7 +342,7 @@ export class SkipOverlay {
     if (!snapshot.isPlayerRoute || !this.settings.skip.enabled || !seg) {
       this.clearAutoSkip();
       this.currentSegment = null;
-      this.skipCard.classList.remove('visible');
+      this.setSkipCardVisible(false);
       return;
     }
 
@@ -326,7 +350,7 @@ export class SkipOverlay {
     if (this.dismissedKeys.has(key)) {
       this.clearAutoSkip();
       this.currentSegment = null;
-      this.skipCard.classList.remove('visible');
+      this.setSkipCardVisible(false);
       return;
     }
 
@@ -353,7 +377,7 @@ export class SkipOverlay {
     }
 
     if (this.currentSegment) {
-      this.skipCard.classList.add('visible');
+      this.setSkipCardVisible(true);
     }
   }
 
@@ -410,7 +434,7 @@ export class SkipOverlay {
     }
     this.clearAutoSkip();
     this.currentSegment = null;
-    this.skipCard.classList.remove('visible');
+    this.setSkipCardVisible(false);
   }
 
   private performSkip(isAuto = false): void {
@@ -424,7 +448,7 @@ export class SkipOverlay {
 
     const ok = this.tracker.seek(seg.endSec);
     if (ok) {
-      this.skipCard.classList.remove('visible');
+      this.setSkipCardVisible(false);
       this.currentSegment = null;
 
       if (this.settings.skip.showUndoToast) {
