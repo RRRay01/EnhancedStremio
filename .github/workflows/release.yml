@@ -33,23 +33,74 @@ jobs:
       - name: Run unit tests
         run: npm test
 
-      - name: Ensure single GitHub Release exists for tag
+      - name: Build Windows installer and auto-update metadata
+        run: npm run dist
+
+      - name: Publish GitHub Release and upload assets
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v$version" }
-          gh release view $tag 2>$null
-          if ($LASTEXITCODE -ne 0) {
-            if ($env:GITHUB_REF_TYPE -eq 'tag') {
-              gh release create $tag --title "Stremio Enhanced $tag" --generate-notes
-            } else {
-              gh release create $tag --title "Stremio Enhanced $tag" --generate-notes --target $env:GITHUB_SHA
+
+          $exeName = "Stremio-Enhanced-Setup-$version.exe"
+          $exe = "release/$exeName"
+          $blockmap = "release/$exeName.blockmap"
+          $latestYml = "release/latest.yml"
+
+          foreach ($f in @($exe, $blockmap)) {
+            if (-not (Test-Path $f)) {
+              Write-Error "Expected release artifact missing: $f"
+              exit 1
             }
           }
 
-      - name: Build and publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npm run publish
+          # Generate electron-updater latest.yml if --publish never skipped writing it
+          if (-not (Test-Path $latestYml)) {
+            $sha = [System.Security.Cryptography.SHA512]::Create()
+            $stream = [System.IO.File]::OpenRead((Resolve-Path $exe))
+            try {
+              $hashB64 = [Convert]::ToBase64String($sha.ComputeHash($stream))
+            } finally {
+              $stream.Dispose()
+              $sha.Dispose()
+            }
+            $size = (Get-Item $exe).Length
+            $releaseDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
+            $yaml = @(
+              "version: $version",
+              "files:",
+              "  - url: $exeName",
+              "    sha512: $hashB64",
+              "    size: $size",
+              "path: $exeName",
+              "sha512: $hashB64",
+              "releaseDate: '$releaseDate'"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText((Join-Path (Get-Location) $latestYml), "$yaml`n", (New-Object System.Text.UTF8Encoding($false)))
+          }
+
+          # Ensure remote git tag exists before creating/updating a published release
+          $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+          if (-not $remoteTag) {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f $tag $env:GITHUB_SHA
+            git push origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # Ensure a single GitHub Release exists for this tag
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "Stremio Enhanced $tag" --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # Upload installer, blockmap, and latest.yml (overwriting any previous failed upload)
+          gh release upload $tag $exe $blockmap $latestYml --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
