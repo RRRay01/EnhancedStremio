@@ -116,9 +116,13 @@ function isStremioPageUrl(rawUrl: string): boolean {
   }
 }
 
-// Allow video autoplay & enable native HEVC hardware decode (keeps stable default D3D11 GPU decode)
+// Allow video autoplay, native HEVC hardware decode, and loopback access to local Stremio streaming server
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
+app.commandLine.appendSwitch(
+  'disable-features',
+  'BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks',
+);
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -1315,6 +1319,22 @@ async function createMainWindow(
       saveWindowState(userDataDir, win);
     });
   }
+
+  // Ensure https://web.stremio.com can always reach local Stremio streaming server (127.0.0.1:11470)
+  // even under Chromium 136's Private Network Access checks in fresh user profiles.
+  win.webContents.session.webRequest.onHeadersReceived(
+    { urls: ['http://127.0.0.1:11470/*', 'http://localhost:11470/*'] },
+    (details, callback) => {
+      const responseHeaders = { ...(details.responseHeaders ?? {}) };
+      const hasPna = Object.keys(responseHeaders).some(
+        (k) => k.toLowerCase() === 'access-control-allow-private-network',
+      );
+      if (!hasPna) {
+        responseHeaders['Access-Control-Allow-Private-Network'] = ['true'];
+      }
+      callback({ responseHeaders });
+    },
+  );
 
   // Safe external link handling
   win.webContents.setWindowOpenHandler(({ url }) => {

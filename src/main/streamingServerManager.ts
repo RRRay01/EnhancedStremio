@@ -9,6 +9,7 @@ export interface ServerInstallPaths {
   installDir: string;
   runtimePath: string;
   serverJsPath: string;
+  useElectronAsNode?: boolean;
   ffmpegPath?: string;
   ffprobePath?: string;
 }
@@ -16,34 +17,56 @@ export interface ServerInstallPaths {
 export function findLocalStremioServerInstall(): ServerInstallPaths | null {
   const localAppData = process.env.LOCALAPPDATA ?? '';
   const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
 
   const candidateDirs = [
     localAppData ? join(localAppData, 'Programs', 'Stremio') : '',
-    join(programFiles, 'Stremio'),
+    localAppData ? join(localAppData, 'Programs', 'LNV', 'Stremio-5') : '',
     localAppData ? join(localAppData, 'Programs', 'LNV', 'Stremio-4') : '',
     localAppData ? join(localAppData, 'Programs', 'StremioService') : '',
+    localAppData ? join(localAppData, 'Programs', 'Stremio Service') : '',
+    localAppData ? join(localAppData, 'StremioService') : '',
+    localAppData ? join(localAppData, 'Stremio') : '',
+    join(programFiles, 'Stremio'),
+    join(programFilesX86, 'Stremio'),
+    join(programFiles, 'LNV', 'Stremio-5'),
+    join(programFiles, 'LNV', 'Stremio-4'),
+    join(programFilesX86, 'LNV', 'Stremio-4'),
+    join(programFiles, 'StremioService'),
+    join(programFilesX86, 'StremioService'),
+    join(programFiles, 'Stremio Service'),
+    join(programFilesX86, 'Stremio Service'),
   ].filter(Boolean);
 
-  for (const dir of candidateDirs) {
-    const serverJsPath = join(dir, 'server.js');
-    if (!existsSync(serverJsPath)) continue;
+  for (const dir of Array.from(new Set(candidateDirs))) {
+    const serverJsCandidates = [join(dir, 'server.js'), join(dir, 'resources', 'server.js')];
+    const serverJsPath = serverJsCandidates.find((p) => existsSync(p));
+    if (!serverJsPath) continue;
 
     const runtimeCandidates = [
       join(dir, 'stremio-runtime.exe'),
       join(dir, 'node.exe'),
+      join(dir, 'resources', 'stremio-runtime.exe'),
+      join(dir, 'resources', 'node.exe'),
     ];
-    const runtimePath = runtimeCandidates.find((p) => existsSync(p));
-    if (!runtimePath) continue;
+    const foundRuntime = runtimeCandidates.find((p) => existsSync(p));
+    const runtimePath = foundRuntime ?? process.execPath;
+    const useElectronAsNode = !foundRuntime;
 
-    const ffmpegPath = join(dir, 'ffmpeg.exe');
-    const ffprobePath = join(dir, 'ffprobe.exe');
+    const ffmpegPath = [join(dir, 'ffmpeg.exe'), join(dir, 'resources', 'ffmpeg.exe')].find((p) =>
+      existsSync(p),
+    );
+    const ffprobePath = [join(dir, 'ffprobe.exe'), join(dir, 'resources', 'ffprobe.exe')].find(
+      (p) => existsSync(p),
+    );
 
     return {
       installDir: dir,
       runtimePath,
       serverJsPath,
-      ffmpegPath: existsSync(ffmpegPath) ? ffmpegPath : undefined,
-      ffprobePath: existsSync(ffprobePath) ? ffprobePath : undefined,
+      useElectronAsNode,
+      ffmpegPath,
+      ffprobePath,
     };
   }
 
@@ -232,16 +255,18 @@ export class StreamingServerManager {
 
     // 3. Spawn background process hidden with stdout ignored (prevents OS pipe buffer blocking!)
     //    Preload our keyframe-safe FFmpeg hook (-r) to strip `-seek2any 1` on MKV seeks without
-    //    modifying Stremio's installed server.js.
-    if (!this.child || this.child.killed || this.child.exitCode !== null) {
+    //    modifying Stremio's installed server.js. If the hooked spawn exits early (e.g. antivirus
+    //    blocking a script in %TEMP% or runtime incompatibility), automatically retry cleanly.
+    const spawnServer = (useHook: boolean): boolean => {
       this.lastError = undefined;
       const env: NodeJS.ProcessEnv = {
         ...process.env,
+        ...(install.useElectronAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
         ...(install.ffmpegPath ? { FFMPEG_BIN: install.ffmpegPath } : {}),
         ...(install.ffprobePath ? { FFPROBE_BIN: install.ffprobePath } : {}),
       };
 
-      const hookPath = this.userDataDir ? writeServerFfmpegHook(this.userDataDir) : null;
+      const hookPath = useHook && this.userDataDir ? writeServerFfmpegHook(this.userDataDir) : null;
       const runtimeArgs = hookPath ? ['-r', hookPath, install.serverJsPath] : [install.serverJsPath];
 
       try {
@@ -275,25 +300,43 @@ export class StreamingServerManager {
         });
 
         this.child = proc;
+        return true;
       } catch (err) {
         this.keyframeSeekFixActive = false;
         this.lastError = err instanceof Error ? err.message : String(err);
-        return {
-          online: false,
-          url: 'http://127.0.0.1:11470',
-          checkedAt: Date.now(),
-          managedByApp: false,
-          serverDir: install.installDir,
-          keyframeSeekFixActive: false,
-          error: this.lastError,
-        };
+        return false;
+      }
+    };
+
+    let retriedWithoutHook = false;
+    if (!this.child || this.child.killed || this.child.exitCode !== null) {
+      if (!spawnServer(true)) {
+        retriedWithoutHook = true;
+        if (!spawnServer(false)) {
+          return {
+            online: false,
+            url: 'http://127.0.0.1:11470',
+            checkedAt: Date.now(),
+            managedByApp: false,
+            serverDir: install.installDir,
+            keyframeSeekFixActive: false,
+            error: this.lastError,
+          };
+        }
       }
     }
 
     // 4. Wait until 127.0.0.1:11470 responds so Stremio Web connects immediately on load
     const deadline = Date.now() + maxWaitMs;
     while (Date.now() < deadline) {
-      if (!this.child) break;
+      if (!this.child) {
+        if (!retriedWithoutHook) {
+          retriedWithoutHook = true;
+          if (!spawnServer(false)) break;
+        } else {
+          break;
+        }
+      }
       const status = await probeStreamingServer('http://127.0.0.1:11470', 600);
       if (status.online) {
         const profile = await this.syncSafeTranscodeProfile();
@@ -306,7 +349,6 @@ export class StreamingServerManager {
           keyframeSeekFixActive: managed && this.keyframeSeekFixActive,
         };
       }
-      if (!this.child) break;
       await new Promise((r) => setTimeout(r, 250));
     }
 
