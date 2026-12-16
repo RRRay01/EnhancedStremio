@@ -107,7 +107,7 @@ export class StremioDataService {
   private readonly cacheFilePath: string;
   private readonly skipService?: SkipSegmentService;
   private snapshot: StremioLibrarySnapshot;
-  private localImport: LocalStremioImportResult = { found: false, storageEntries: {} };
+  private localImport: LocalStremioImportResult = { found: false, storageEntries: {}, customAddonCount: 0 };
   private streamAddonEndpoints: StreamAddonEndpoint[] = [];
   private hydratedFromLocal = false;
   private syncSeq = 0;
@@ -282,14 +282,14 @@ export class StremioDataService {
     const baseUser: StremioUserSummary | null =
       normalizeUserSummary(options?.activeSessionUser) ??
       normalizeUserSummary(this.localImport.profile?.auth?.user);
-    const fallbackAddons: StremioAddonSummary[] =
-      normalizeAddons(options?.activeSessionAddons).length > 0
-        ? normalizeAddons(options?.activeSessionAddons)
-        : normalizeAddons(this.localImport.profile?.addons);
-    const fallbackStreamEndpoints =
-      extractStreamAddonEndpoints(options?.activeSessionAddons).length > 0
-        ? extractStreamAddonEndpoints(options?.activeSessionAddons)
-        : extractStreamAddonEndpoints(this.localImport.profile?.addons);
+    const webAddons = normalizeAddons(options?.activeSessionAddons);
+    const localAddons = normalizeAddons(this.localImport.profile?.addons);
+    const webEndpoints = extractStreamAddonEndpoints(options?.activeSessionAddons);
+    const localEndpoints = extractStreamAddonEndpoints(this.localImport.profile?.addons);
+
+    const useLocalFallback = localEndpoints.length > webEndpoints.length || (webAddons.length === 0 && localAddons.length > 0);
+    const fallbackAddons: StremioAddonSummary[] = useLocalFallback ? localAddons : webAddons;
+    const fallbackStreamEndpoints = useLocalFallback ? localEndpoints : webEndpoints;
     if (fallbackStreamEndpoints.length > 0) {
       this.streamAddonEndpoints = fallbackStreamEndpoints;
     }
@@ -390,17 +390,25 @@ export class StremioDataService {
     if (seq !== this.syncSeq) {
       return this.getSnapshot();
     }
+    const hasGuestAddons = fallbackAddons.length > 0;
     this.snapshot = {
       ...EMPTY_LIBRARY_SNAPSHOT,
       syncedAt: Date.now(),
+      source: hasGuestAddons
+        ? options?.activeSessionAddons
+          ? 'web-session'
+          : 'local-stremio'
+        : 'none',
       localStremioFound: this.localImport.found,
       localStremioPath: this.localImport.sourcePath,
       hydratedFromLocal: this.hydratedFromLocal,
       user: baseUser,
       addons: fallbackAddons,
-      error: authKey
-        ? 'Could not reach Stremio cloud API and no local library cache was found.'
-        : 'Not signed in yet and no local Stremio Desktop profile was found.',
+      error: hasGuestAddons
+        ? undefined
+        : authKey
+          ? 'Could not reach Stremio cloud API and no local library cache was found.'
+          : 'Not signed in yet and no local Stremio Desktop profile was found.',
     };
     this.saveCachedSnapshot(this.snapshot);
     return this.getSnapshot();

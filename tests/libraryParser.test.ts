@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  countCustomStremioAddons,
   decodeChromiumString,
+  mergeStremioProfiles,
   snappyUncompress,
 } from '../src/main/localStremioImporter';
 import {
@@ -174,5 +176,46 @@ describe('LevelDB / Chromium decoders', () => {
     // Copy-1 tag: len=6 -> ((6-4)<<2) | 1 = 0x09, offset=3 -> 0x03
     const compressed = Buffer.from([0x09, 0x08, 0x61, 0x62, 0x63, 0x09, 0x03]);
     expect(snappyUncompress(compressed).toString('utf8')).toBe('abcabcabc');
+  });
+});
+
+describe('guest account addon transfer helpers', () => {
+  const officialCinemeta = {
+    transportUrl: 'https://v3-cinemeta.strem.io/manifest.json',
+    manifest: { id: 'com.linvo.cinemeta', name: 'Cinemeta' },
+    flags: { official: true },
+  };
+  const customTorrentio = {
+    transportUrl: 'https://torrentio.strem.fun/manifest.json',
+    manifest: { id: 'com.stremio.torrentio.addon', name: 'Torrentio' },
+    flags: {},
+  };
+  const customSubsource = {
+    transportUrl: 'https://subsource.example/manifest.json',
+    manifest: { id: 'org.subsource.addon', name: 'SubSource' },
+  };
+
+  it('distinguishes custom user addons from built-in official Stremio addons', () => {
+    expect(countCustomStremioAddons([officialCinemeta])).toBe(0);
+    expect(countCustomStremioAddons([officialCinemeta, customTorrentio, customSubsource])).toBe(2);
+  });
+
+  it('merges guest addons from local Stremio into an existing guest profile without duplicates', () => {
+    const existingGuest = {
+      auth: null,
+      addons: [officialCinemeta],
+      settings: { interfaceLanguage: 'eng' },
+    };
+    const importedGuest = {
+      auth: null,
+      addons: [officialCinemeta, customTorrentio, customSubsource],
+      settings: { interfaceLanguage: 'ara' },
+    };
+
+    const merged = mergeStremioProfiles(existingGuest, importedGuest);
+    expect(merged.addedAddons).toBe(2);
+    expect(merged.totalAddons).toBe(3);
+    expect(merged.profile.auth).toBeNull();
+    expect(merged.profile.settings).toEqual({ interfaceLanguage: 'eng' });
   });
 });

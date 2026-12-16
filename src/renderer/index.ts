@@ -88,6 +88,9 @@ async function bootstrap(): Promise<void> {
   const watchPartyUI = new WatchPartyUI(bridge, tracker, initialWatchParty, () => {
     panel.openWatchPartyTab();
   });
+  panel.setOnJoinRemotePlayback(() => {
+    void watchPartyUI.joinRemotePlayback();
+  });
   const subtitleAssist = new SubtitleAssist(bridge, tracker, subtitleFixer, initialSettings);
   panelRef = panel;
 

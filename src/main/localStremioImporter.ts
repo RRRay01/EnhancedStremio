@@ -14,12 +14,28 @@ export const STREMIO_SYNC_STORAGE_KEYS = [
   'dismissed_events',
 ] as const;
 
+const LEGACY_ADDON_STORAGE_KEYS = ['addons', 'addonCollection', 'addon_collection'] as const;
+
+const OFFICIAL_STREMIO_ADDON_IDS = new Set([
+  'com.linvo.cinemeta',
+  'org.stremio.cinemeta',
+  'org.stremio.local',
+  'org.stremio.opensubtitles',
+  'org.stremio.opensubtitlesv3',
+  'org.stremio.youtube',
+  'com.stremio.youtube',
+  'org.stremio.publicdomainmovies',
+  'com.stremio.watchhub',
+  'org.stremio.watchhub',
+]);
+
 export interface LocalStremioProfileRaw {
   auth?: {
     key?: string;
     user?: Record<string, unknown>;
   } | null;
   addons?: unknown[];
+  addonsLocked?: boolean;
   settings?: Record<string, unknown>;
 }
 
@@ -30,13 +46,108 @@ export interface LocalStremioImportResult {
   authKey?: string;
   profile?: LocalStremioProfileRaw;
   libraryRecent?: unknown;
+  customAddonCount: number;
 }
 
 const STREMIO_ORIGINS = new Set([
   'https://web.stremio.com',
+  'https://web.strem.io',
   'https://app.strem.io',
   'http://127.0.0.1:11470',
+  'http://localhost:11470',
 ]);
+
+function getAddonDedupKey(entry: unknown): string {
+  if (!entry || typeof entry !== 'object') return '';
+  const obj = entry as { transportUrl?: unknown; manifest?: { id?: unknown } };
+  if (typeof obj.transportUrl === 'string' && obj.transportUrl.trim()) {
+    return `url:${obj.transportUrl.trim().toLowerCase()}`;
+  }
+  if (typeof obj.manifest?.id === 'string' && obj.manifest.id.trim()) {
+    return `id:${obj.manifest.id.trim().toLowerCase()}`;
+  }
+  return '';
+}
+
+export function isCustomStremioAddon(entry: unknown): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const obj = entry as {
+    transportUrl?: unknown;
+    flags?: { official?: unknown };
+    manifest?: { id?: unknown };
+  };
+  if (obj.flags?.official === true) return false;
+  const id = typeof obj.manifest?.id === 'string' ? obj.manifest.id.trim().toLowerCase() : '';
+  if (id && OFFICIAL_STREMIO_ADDON_IDS.has(id)) return false;
+  const hasUrl = typeof obj.transportUrl === 'string' && /^https?:\/\//i.test(obj.transportUrl.trim());
+  return Boolean(hasUrl || id);
+}
+
+export function countCustomStremioAddons(rawAddons: unknown): number {
+  if (!Array.isArray(rawAddons)) return 0;
+  let count = 0;
+  for (const entry of rawAddons) {
+    if (isCustomStremioAddon(entry)) count++;
+  }
+  return count;
+}
+
+/**
+ * Merges addons from an imported local Stremio profile into an existing Stremio Web profile
+ * without wiping guest sessions or duplicating already-installed addons.
+ */
+export function mergeStremioProfiles(
+  existingProfile: LocalStremioProfileRaw | null | undefined,
+  importedProfile: LocalStremioProfileRaw | null | undefined,
+): { profile: LocalStremioProfileRaw; addedAddons: number; totalAddons: number } {
+  const existingHasAuth = Boolean(existingProfile?.auth?.key?.trim());
+  const importedHasAuth = Boolean(importedProfile?.auth?.key?.trim());
+
+  const base: LocalStremioProfileRaw =
+    importedHasAuth && !existingHasAuth
+      ? { ...(importedProfile ?? {}) }
+      : existingProfile
+        ? { ...existingProfile }
+        : { auth: null, addons: [], addonsLocked: false, settings: {}, ...(importedProfile ?? {}) };
+
+  const primaryList = Array.isArray(base.addons) ? [...base.addons] : [];
+  const secondaryList =
+    importedHasAuth && !existingHasAuth
+      ? Array.isArray(existingProfile?.addons)
+        ? existingProfile.addons
+        : []
+      : Array.isArray(importedProfile?.addons)
+        ? importedProfile.addons
+        : [];
+
+  const seen = new Set<string>();
+  const merged: unknown[] = [];
+  for (const item of primaryList) {
+    const key = getAddonDedupKey(item);
+    if (key && seen.has(key)) continue;
+    if (key) seen.add(key);
+    merged.push(item);
+  }
+
+  let addedAddons = 0;
+  for (const item of secondaryList) {
+    const key = getAddonDedupKey(item);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(item);
+    addedAddons++;
+  }
+
+  base.addons = merged;
+  if (base.auth === undefined) {
+    base.auth = null;
+  }
+  return {
+    profile: base,
+    addedAddons,
+    totalAddons: merged.length,
+  };
+}
 
 /**
  * Pure TypeScript Snappy block uncompressor (used by Chromium LevelDB SSTables).
@@ -343,7 +454,9 @@ function readWalRecords(filePath: string): ParsedLocalStorageRecord[] {
 
 export function getDefaultStremioStorageDirs(): string[] {
   const localAppData = process.env.LOCALAPPDATA ?? '';
+  const appData = process.env.APPDATA ?? '';
   const programFiles = process.env.ProgramFiles ?? 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)';
   const candidates: string[] = [];
 
   if (localAppData) {
@@ -354,6 +467,17 @@ export function getDefaultStremioStorageDirs(): string[] {
         'Programs',
         'Stremio',
         'stremio-shell-ng.exe.WebView2',
+        'EBWebView',
+        'Default',
+        'Local Storage',
+        'leveldb',
+      ),
+    );
+    // Stremio 5 (WebView2, alternate per-user data path)
+    candidates.push(
+      join(
+        localAppData,
+        'stremio-shell-ng',
         'EBWebView',
         'Default',
         'Local Storage',
@@ -387,13 +511,28 @@ export function getDefaultStremioStorageDirs(): string[] {
       'leveldb',
     ),
   );
+  candidates.push(
+    join(
+      programFilesX86,
+      'Stremio',
+      'stremio-shell-ng.exe.WebView2',
+      'EBWebView',
+      'Default',
+      'Local Storage',
+      'leveldb',
+    ),
+  );
 
-  return candidates;
+  if (appData) {
+    candidates.push(join(appData, 'stremio', 'Local Storage', 'leveldb'));
+  }
+
+  return Array.from(new Set(candidates));
 }
 
 export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResult {
   if (!existsSync(dir)) {
-    return { found: false, storageEntries: {} };
+    return { found: false, storageEntries: {}, customAddonCount: 0 };
   }
 
   const latestByKey = new Map<string, ParsedLocalStorageRecord>();
@@ -401,7 +540,7 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
   try {
     files = readdirSync(dir);
   } catch {
-    return { found: false, storageEntries: {} };
+    return { found: false, storageEntries: {}, customAddonCount: 0 };
   }
 
   for (const filename of files) {
@@ -430,16 +569,26 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
   }
 
   const wantedKeys = new Set<string>(STREMIO_SYNC_STORAGE_KEYS);
+  const legacyAddonKeys = new Set<string>(LEGACY_ADDON_STORAGE_KEYS);
   const storageEntries: Record<string, string> = {};
+  const legacyAddons: unknown[] = [];
 
   for (const [keyName, rec] of latestByKey) {
     if (rec.deleted) continue;
-    if (!wantedKeys.has(keyName)) continue;
-    storageEntries[keyName] = decodeChromiumString(rec.value);
-  }
-
-  if (Object.keys(storageEntries).length === 0) {
-    return { found: false, storageEntries: {} };
+    if (wantedKeys.has(keyName)) {
+      storageEntries[keyName] = decodeChromiumString(rec.value);
+    } else if (legacyAddonKeys.has(keyName)) {
+      try {
+        const parsed = JSON.parse(decodeChromiumString(rec.value)) as unknown;
+        if (Array.isArray(parsed)) {
+          legacyAddons.push(...parsed);
+        } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { addons?: unknown }).addons)) {
+          legacyAddons.push(...(parsed as { addons: unknown[] }).addons);
+        }
+      } catch {
+        // Ignore malformed legacy addon storage
+      }
+    }
   }
 
   let profile: LocalStremioProfileRaw | undefined;
@@ -458,6 +607,17 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
     }
   }
 
+  // Stremio 4 guest profiles may store installed addons in a separate `addons` / `addonCollection` key
+  if (legacyAddons.length > 0) {
+    const merged = mergeStremioProfiles(profile, { auth: null, addons: legacyAddons });
+    profile = merged.profile;
+    storageEntries.profile = JSON.stringify(profile);
+  }
+
+  if (Object.keys(storageEntries).length === 0) {
+    return { found: false, storageEntries: {}, customAddonCount: 0 };
+  }
+
   if (storageEntries.library_recent) {
     try {
       libraryRecent = JSON.parse(storageEntries.library_recent);
@@ -466,6 +626,8 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
     }
   }
 
+  const customAddonCount = countCustomStremioAddons(profile?.addons);
+
   return {
     found: true,
     sourcePath: dir,
@@ -473,18 +635,35 @@ export function readStremioLevelDbDirectory(dir: string): LocalStremioImportResu
     authKey,
     profile,
     libraryRecent,
+    customAddonCount,
   };
+}
+
+function scoreLocalImportCandidate(result: LocalStremioImportResult): number {
+  if (!result.found) return -1;
+  let score = 1;
+  if (result.authKey) score += 1000;
+  score += result.customAddonCount * 60;
+  score += (Array.isArray(result.profile?.addons) ? result.profile.addons.length : 0) * 5;
+  if (result.libraryRecent) score += 25;
+  return score;
 }
 
 export function importLocalStremioData(
   customDirs?: string[],
 ): LocalStremioImportResult {
   const dirs = customDirs ?? getDefaultStremioStorageDirs();
+  let best: LocalStremioImportResult = { found: false, storageEntries: {}, customAddonCount: 0 };
+  let bestScore = -1;
+
   for (const dir of dirs) {
     const result = readStremioLevelDbDirectory(dir);
-    if (result.found) {
-      return result;
+    if (!result.found) continue;
+    const score = scoreLocalImportCandidate(result);
+    if (score > bestScore) {
+      best = result;
+      bestScore = score;
     }
   }
-  return { found: false, storageEntries: {} };
+  return best;
 }

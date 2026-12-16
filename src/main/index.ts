@@ -18,6 +18,11 @@ import { formatRoomCode, normalizeRoomCode } from '../shared/watchPartyCrypto';
 import { DownloadService } from './downloadService';
 import { ExtensionManager } from './extensionManager';
 import { LocalStreamProxy } from './localStreamProxy';
+import {
+  countCustomStremioAddons,
+  mergeStremioProfiles,
+  type LocalStremioProfileRaw,
+} from './localStremioImporter';
 import { MpvController } from './mpvController';
 import { NextEpisodePreloader } from './nextEpisodePreloader';
 import { RecommendationService } from './recommendationService';
@@ -220,6 +225,7 @@ interface ActiveWebSessionState {
   authKey?: string;
   user?: unknown;
   addons?: unknown;
+  profile?: LocalStremioProfileRaw | null;
   libraryRecent?: unknown;
 }
 
@@ -237,6 +243,7 @@ async function readActiveWebSessionState(win: BrowserWindow): Promise<ActiveWebS
             authKey: profile && profile.auth && typeof profile.auth.key === 'string' ? profile.auth.key : undefined,
             user: profile && profile.auth ? profile.auth.user : undefined,
             addons: profile ? profile.addons : undefined,
+            profile: profile || null,
             libraryRecent: lib || undefined
           };
         } catch {
@@ -254,9 +261,28 @@ async function readActiveWebSessionState(win: BrowserWindow): Promise<ActiveWebS
 async function writeStorageEntriesToWeb(
   win: BrowserWindow,
   entries: Record<string, string>,
-): Promise<number> {
-  if (win.isDestroyed() || !isStremioPageUrl(win.webContents.getURL())) return 0;
-  const serialized = JSON.stringify(entries);
+  existingProfile?: LocalStremioProfileRaw | null,
+): Promise<{ keysWritten: number; addonsAdded: number }> {
+  if (win.isDestroyed() || !isStremioPageUrl(win.webContents.getURL())) {
+    return { keysWritten: 0, addonsAdded: 0 };
+  }
+
+  const nextEntries: Record<string, string> = { ...entries };
+  let addonsAdded = 0;
+
+  // Smart-merge profile addons so guest accounts inherit all local Stremio addons cleanly
+  if (nextEntries.profile) {
+    try {
+      const importedProfile = JSON.parse(nextEntries.profile) as LocalStremioProfileRaw;
+      const merged = mergeStremioProfiles(existingProfile, importedProfile);
+      nextEntries.profile = JSON.stringify(merged.profile);
+      addonsAdded = merged.addedAddons;
+    } catch {
+      // Keep raw profile entry if parsing fails
+    }
+  }
+
+  const serialized = JSON.stringify(nextEntries);
   try {
     const written = (await win.webContents.executeJavaScript(
       `(function (data) {
@@ -271,10 +297,10 @@ async function writeStorageEntriesToWeb(
       })(${serialized});`,
       true,
     )) as number;
-    return typeof written === 'number' ? written : 0;
+    return { keysWritten: typeof written === 'number' ? written : 0, addonsAdded };
   } catch (err) {
     console.error('[StremioEnhanced] Failed to write hydrated localStorage entries:', err);
-    return 0;
+    return { keysWritten: 0, addonsAdded: 0 };
   }
 }
 
@@ -292,12 +318,28 @@ async function hydrateWebSessionIfEmpty(
   }
 
   const localImport = stremioDataService.refreshLocalImport();
-  if (!localImport.found || !localImport.authKey) {
+  if (!localImport.found) {
     return false;
   }
 
-  const count = await writeStorageEntriesToWeb(win, localImport.storageEntries);
-  if (count > 0) {
+  const existingCustomAddons = countCustomStremioAddons(existingSession.addons);
+  const shouldHydrateSignedIn = Boolean(localImport.authKey);
+  const shouldHydrateGuestAddons = localImport.customAddonCount > 0 && existingCustomAddons === 0;
+  const shouldHydrateGuestLibrary =
+    Boolean(localImport.libraryRecent) &&
+    !existingSession.libraryRecent &&
+    !stremioDataService.getSnapshot().hydratedFromLocal;
+
+  if (!shouldHydrateSignedIn && !shouldHydrateGuestAddons && !shouldHydrateGuestLibrary) {
+    return false;
+  }
+
+  const { keysWritten, addonsAdded } = await writeStorageEntriesToWeb(
+    win,
+    localImport.storageEntries,
+    existingSession.profile,
+  );
+  if (keysWritten > 0 && (shouldHydrateSignedIn || addonsAdded > 0 || !existingSession.profile || shouldHydrateGuestLibrary)) {
     stremioDataService.markHydratedFromLocal();
     win.webContents.reload();
     return true;
@@ -526,14 +568,22 @@ function registerIpcHandlers(
         message: 'No local Stremio Desktop installation data was found.',
       };
     }
-    const keysImported = await writeStorageEntriesToWeb(mainWindow, localImport.storageEntries);
-    if (keysImported > 0) {
+    const existingSession = await readActiveWebSessionState(mainWindow);
+    const { keysWritten, addonsAdded } = await writeStorageEntriesToWeb(
+      mainWindow,
+      localImport.storageEntries,
+      existingSession.profile,
+    );
+    if (keysWritten > 0) {
       stremioDataService.markHydratedFromLocal();
       mainWindow.webContents.reload();
       return {
         imported: true,
-        keysImported,
-        message: `Imported ${keysImported} Stremio data keys and reloaded.`,
+        keysImported: keysWritten,
+        message:
+          addonsAdded > 0
+            ? `Imported ${addonsAdded} addons and ${keysWritten} Stremio keys and reloaded.`
+            : `Imported ${keysWritten} Stremio data keys and reloaded.`,
       };
     }
     return {
@@ -933,15 +983,20 @@ function registerIpcHandlers(
     async (
       event,
       state: {
-        imdbId: string;
-        type: 'movie' | 'series';
+        inPlayer?: boolean;
+        imdbId?: string;
+        type?: 'movie' | 'series';
         videoId?: string;
         season?: number;
         episode?: number;
         title?: string;
-        timeSec: number;
-        paused: boolean;
+        timeSec?: number;
+        paused?: boolean;
         playbackRate?: number;
+        infoHash?: string;
+        fileIdx?: number;
+        filename?: string;
+        bingeGroup?: string;
         force?: boolean;
       },
     ) => {

@@ -464,6 +464,11 @@ export interface WatchPartyPlaybackState {
   sentAt: number;
   senderId: string;
   senderName: string;
+  /** Safe public stream matching hints (never Debrid URLs or API keys) */
+  infoHash?: string;
+  fileIdx?: number;
+  filename?: string;
+  bingeGroup?: string;
 }
 
 export interface WatchPartyState {
@@ -485,9 +490,16 @@ export interface WatchPartyRemoteAction {
   kind: 'sync' | 'navigate' | 'toast';
   timeSec?: number;
   paused?: boolean;
+  playbackRate?: number;
+  sentAt?: number;
   imdbId?: string;
   type?: 'movie' | 'series';
   videoId?: string;
+  title?: string;
+  infoHash?: string;
+  fileIdx?: number;
+  filename?: string;
+  bingeGroup?: string;
   message?: string;
 }
 
@@ -715,15 +727,20 @@ export interface EnhancedBridgeAPI {
   setWatchPartyHostOnly(hostOnly: boolean): Promise<WatchPartyState>;
   sendWatchPartyChat(text: string): Promise<void>;
   publishWatchPartyPlayback(state: {
-    imdbId: string;
-    type: 'movie' | 'series';
+    inPlayer?: boolean;
+    imdbId?: string;
+    type?: 'movie' | 'series';
     videoId?: string;
     season?: number;
     episode?: number;
     title?: string;
-    timeSec: number;
-    paused: boolean;
+    timeSec?: number;
+    paused?: boolean;
     playbackRate?: number;
+    infoHash?: string;
+    fileIdx?: number;
+    filename?: string;
+    bingeGroup?: string;
     force?: boolean;
   }): Promise<void>;
   // Subscriptions

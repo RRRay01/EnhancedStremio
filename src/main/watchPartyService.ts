@@ -253,33 +253,49 @@ export class WatchPartyService {
   }
 
   async publishPlaybackState(input: {
-    imdbId: string;
-    type: 'movie' | 'series';
+    inPlayer?: boolean;
+    imdbId?: string;
+    type?: 'movie' | 'series';
     videoId?: string;
     season?: number;
     episode?: number;
     title?: string;
-    timeSec: number;
-    paused: boolean;
+    timeSec?: number;
+    paused?: boolean;
     playbackRate?: number;
+    infoHash?: string;
+    fileIdx?: number;
+    filename?: string;
+    bingeGroup?: string;
     force?: boolean;
   }): Promise<void> {
     if (!this.roomCode || this.status !== 'connected') return;
 
+    if (input.inPlayer === false || !input.imdbId) {
+      this.lastLocalPlayback = null;
+      return;
+    }
+
     const playback: WatchPartyPlaybackState = {
       imdbId: input.imdbId,
-      type: input.type,
+      type: input.type === 'movie' ? 'movie' : 'series',
       videoId: input.videoId,
       season: input.season,
       episode: input.episode,
       title: input.title,
-      timeSec: Math.max(0, input.timeSec),
-      paused: input.paused,
+      timeSec: Math.max(0, input.timeSec ?? 0),
+      paused: Boolean(input.paused),
       playbackRate: input.playbackRate ?? 1,
       sentAt: Date.now(),
       senderId: this.clientId,
       senderName: this.nickname,
+      infoHash: input.infoHash,
+      fileIdx: input.fileIdx,
+      filename: input.filename,
+      bingeGroup: input.bingeGroup,
     };
+    // Always track what this client is currently playing (even for guests in host-only mode)
+    // so incoming host pause/seek commands emit 'sync' instead of re-navigating!
     this.lastLocalPlayback = playback;
 
     // Enforce Host-Only Control when enabled
@@ -548,9 +564,16 @@ export class WatchPartyService {
             sentAt: now,
           });
           if (this.lastLocalPlayback) {
+            const liveTimeSec = computeExpectedPartyTime(
+              this.lastLocalPlayback.timeSec,
+              this.lastLocalPlayback.paused,
+              this.lastLocalPlayback.sentAt,
+              this.lastLocalPlayback.playbackRate,
+              now,
+            );
             void this.publishWire({
               kind: 'playback',
-              playback: { ...this.lastLocalPlayback, sentAt: now },
+              playback: { ...this.lastLocalPlayback, timeSec: liveTimeSec, sentAt: now },
             });
           }
         }
@@ -631,15 +654,27 @@ export class WatchPartyService {
           imdbId: pb.imdbId,
           type: pb.type,
           videoId: pb.videoId,
+          title: pb.title,
           timeSec: expectedTime,
           paused: pb.paused,
+          playbackRate: pb.playbackRate,
+          sentAt: now,
+          infoHash: pb.infoHash,
+          fileIdx: pb.fileIdx,
+          filename: pb.filename,
+          bingeGroup: pb.bingeGroup,
           message: `${pb.senderName} is watching ${pb.title || pb.imdbId}`,
         });
       } else {
         this.callbacks.onRemoteAction({
           kind: 'sync',
+          imdbId: pb.imdbId,
+          type: pb.type,
+          videoId: pb.videoId,
           timeSec: expectedTime,
           paused: pb.paused,
+          playbackRate: pb.playbackRate,
+          sentAt: now,
           message: `${pb.senderName} ${pb.paused ? 'paused' : 'synced'} at ${formatMmSs(expectedTime)}`,
         });
       }

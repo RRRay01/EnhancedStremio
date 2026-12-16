@@ -76,6 +76,7 @@ export class EnhancedPanel {
   private partyJoinDraftCode = '';
   private partyCopyFeedback = '';
   private partyBusy = false;
+  private onJoinRemotePlayback: (() => void) | null = null;
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -1047,6 +1048,10 @@ export class EnhancedPanel {
     }
   }
 
+  setOnJoinRemotePlayback(cb: () => void): void {
+    this.onJoinRemotePlayback = cb;
+  }
+
   setWatchPartyState(state: WatchPartyState): void {
     this.watchPartyState = state;
     if (this.isOpen && this.activeTab === 'party') {
@@ -1769,6 +1774,10 @@ export class EnhancedPanel {
     const activeContainer = this.bodyEl.querySelector<HTMLElement>('[data-wp-active-view]');
     if (!isActive || !activeContainer) return false;
     if (activeContainer.dataset.wpRoom !== (wp.roomCode || '')) return false;
+    const remoteSig = wp.remotePlayback
+      ? `${wp.remotePlayback.imdbId}:${wp.remotePlayback.videoId || ''}:${wp.remotePlayback.title || ''}`
+      : '';
+    if ((activeContainer.dataset.wpRemote || '') !== remoteSig) return false;
 
     const statusEl = activeContainer.querySelector<HTMLElement>('[data-wp-status-pill]');
     if (statusEl) {
@@ -1942,8 +1951,12 @@ export class EnhancedPanel {
             )
             .join('');
 
+    const remoteSig = wp.remotePlayback
+      ? `${wp.remotePlayback.imdbId}:${wp.remotePlayback.videoId || ''}:${wp.remotePlayback.title || ''}`
+      : '';
+
     this.bodyEl.innerHTML = `
-      <div data-wp-active-view data-wp-room="${escapeHtml(wp.roomCode || '')}" style="display:flex; flex-direction:column; gap:16px;">
+      <div data-wp-active-view data-wp-room="${escapeHtml(wp.roomCode || '')}" data-wp-remote="${escapeHtml(remoteSig)}" style="display:flex; flex-direction:column; gap:16px;">
         <div class="section">
           <div class="section-head">
             <h3 class="section-title">Active Room</h3>
@@ -1971,8 +1984,8 @@ export class EnhancedPanel {
           }
           ${
             wp.remotePlayback
-              ? `<button class="btn" style="width:100%; margin-top:8px;" data-wp-open-remote>
-                  Open Host Episode (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
+              ? `<button class="btn primary" style="width:100%; margin-top:8px;" data-wp-open-remote>
+                  Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})
                 </button>`
               : ''
           }
@@ -2034,12 +2047,16 @@ export class EnhancedPanel {
     this.bodyEl.querySelector('[data-wp-open-remote]')?.addEventListener('click', () => {
       const rp = this.watchPartyState.remotePlayback;
       if (!rp) return;
+      this.close();
+      if (this.onJoinRemotePlayback) {
+        this.onJoinRemotePlayback();
+        return;
+      }
       const hash =
         rp.type === 'series' && rp.videoId && rp.videoId.includes(':')
           ? `#/detail/series/${encodeURIComponent(rp.imdbId)}/${encodeURIComponent(rp.videoId)}`
           : `#/detail/${encodeURIComponent(rp.type)}/${encodeURIComponent(rp.imdbId)}`;
       window.location.hash = hash;
-      this.close();
     });
     this.bodyEl.querySelector('[data-wp-leave]')?.addEventListener('click', async () => {
       if (this.partyBusy) return;
