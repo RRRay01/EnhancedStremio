@@ -625,9 +625,9 @@ export class SubtitleAssist {
   }
 
   private onMediaChanged(media: MediaContext | null, isPlayerRoute: boolean): void {
-    this.clearAutoPickPoll();
     this.currentMedia = media;
     if (!media || !isPlayerRoute) {
+      this.clearAutoPickPoll();
       this.currentMediaKey = '';
       this.closePopover();
       this.closeTapHud();
@@ -639,6 +639,7 @@ export class SubtitleAssist {
     const streamHash = window.location.hash || '';
     const key = `${episodeKey}|${streamHash}`;
     if (key === this.currentMediaKey) return;
+    this.clearAutoPickPoll();
     this.currentMediaKey = key;
     this.autoPickedEmbeddedForMedia = false;
     this.autoPickedExternalForMedia = false;
@@ -756,45 +757,47 @@ export class SubtitleAssist {
     totalCount: number,
     mediaKey: string,
   ): void {
-    const selectNow = () => {
-      if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
+    let reapplyCount = 0;
+    const MAX_GUARD_REAPPLIES = 2;
+
+    const selectNow = (): boolean => {
+      if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return false;
       this.clearRetimedAndResetDelay();
       if (
         this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id) &&
         !this.hasRetimedMpvSub
       ) {
-        return;
+        return true;
       }
-      this.subtitleFixer.disableExternalStremioSubtitle();
       const ok = this.subtitleFixer.selectSubtitleTrack('embedded', best.track.id);
-      if (this.settings.player.useLibmpv) {
+      if (!ok && this.settings.player.useLibmpv) {
         void this.bridge.mpvSelectEmbeddedSub(best.track.id);
-        if (ok) {
-          const confirmTimer = window.setTimeout(() => {
-            if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
-            if (!this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id)) {
-              this.subtitleFixer.disableExternalStremioSubtitle();
-              this.subtitleFixer.selectSubtitleTrack('embedded', best.track.id);
-              void this.bridge.mpvSelectEmbeddedSub(best.track.id);
-            }
-          }, 120);
-          this.embeddedGuardTimers.push(confirmTimer);
-        }
       }
+      return ok;
     };
 
     selectNow();
     this.showToast('Auto Sub', `${best.displayLabel} (1/${totalCount})`, totalCount > 1, false);
 
     // Guard against Stremio Web's own late-arriving external-subtitle addons overwriting
-    // our embedded selection up to ~7.5s after playback begins (stops immediately if user switches manually).
-    for (const guardDelay of [400, 1200, 2600, 4500, 7500]) {
+    // our embedded selection (only re-applies if an external track actually hijacks selection
+    // or if Stremio explicitly clears our embedded track, capped at 2 retries max).
+    for (const guardDelay of [700, 2200, 5000]) {
       const guardTimer = window.setTimeout(() => {
-        if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
         if (
-          !this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id) ||
-          this.hasRetimedMpvSub
+          this.currentMediaKey !== mediaKey ||
+          this.userManuallySelectedSub ||
+          reapplyCount >= MAX_GUARD_REAPPLIES
         ) {
+          return;
+        }
+        const externalHijacked =
+          this.subtitleFixer.hasActiveExternalSubtitle() || this.hasRetimedMpvSub;
+        const clearedToNone =
+          this.subtitleFixer.hasKnownSelectionState() &&
+          this.subtitleFixer.getActiveSelectedSubtitleInfo() === null;
+        if (externalHijacked || clearedToNone) {
+          reapplyCount++;
           selectNow();
         }
       }, guardDelay);

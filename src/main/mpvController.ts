@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { getMpvSlangList, normalizeSubtitleLanguageCode } from '../shared/streamScorer';
+import { parseStrictEmbeddedTrackSid } from '../shared/subtitleDelayPolicy';
 import { getSubtitlePreset } from '../shared/subtitlePresets';
 import type {
   AnimeUpscalePreset,
@@ -1922,24 +1923,45 @@ export class MpvController {
   }
 
   /**
-   * Directly selects an embedded subtitle track in libmpv (accepts numeric sid or Stremio IDs
-   * like `EMBEDDED_3` / `3`) and reflects `sid` back to Stremio Web so UI + video stay synced.
+   * Directly selects an embedded subtitle track in libmpv (accepts strict numeric sid or
+   * Stremio IDs like `EMBEDDED_3` / `3`). Verifies the track actually exists as an embedded
+   * (non-external) subtitle in the active file and skips redundant `sid` emissions when already
+   * selected so Stremio Web never spams "Embedded subtitles loaded" toasts.
    */
   selectEmbeddedSubtitleTrack(trackId: string | number): { ok: boolean; sid?: number } {
     if (!this.ctx || !this.bindings || !this.hasActiveFile) {
       return { ok: false };
     }
-    let sid: number | null = null;
-    if (typeof trackId === 'number' && Number.isFinite(trackId) && trackId > 0) {
-      sid = Math.round(trackId);
-    } else if (typeof trackId === 'string') {
-      const m = /(\d+)$/.exec(trackId.trim());
-      if (m) {
-        const parsed = Number(m[1]);
-        if (Number.isFinite(parsed) && parsed > 0) sid = parsed;
-      }
-    }
+    const sid = parseStrictEmbeddedTrackSid(trackId);
     if (sid === null) return { ok: false };
+
+    // Verify the requested embedded track actually exists in the currently loaded file
+    const rawTracks = this.getPropString('track-list');
+    if (rawTracks) {
+      try {
+        const parsed = JSON.parse(rawTracks) as Array<{
+          type?: string;
+          id?: number;
+          external?: boolean;
+        }>;
+        const exists =
+          Array.isArray(parsed) &&
+          parsed.some((t) => t.type === 'sub' && !t.external && t.id === sid);
+        if (!exists) {
+          return { ok: false };
+        }
+      } catch {
+        return { ok: false };
+      }
+    } else {
+      return { ok: false };
+    }
+
+    // Idempotent: if this exact embedded sid is already active in libmpv, do NOT re-emit
+    const currentSid = this.getPropString('sid');
+    if (currentSid === String(sid) && this.lastSelectedSid === sid) {
+      return { ok: true, sid };
+    }
 
     const rc = this.setPropString('sid', String(sid));
     if (rc < 0) return { ok: false };
