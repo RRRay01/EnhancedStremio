@@ -1,9 +1,12 @@
+import { formatDiagnosticReport } from '../shared/debugFormat';
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
 import { SUBTITLE_PRESET_LIST } from '../shared/subtitlePresets';
 import type {
   AnimeUpscalePreset,
   AppSettings,
+  DebugDiagnosticsSnapshot,
+  DebugLogSource,
   DownloadListResponse,
   EnhancedBridgeAPI,
   ExtensionKind,
@@ -31,7 +34,8 @@ import {
   UI_BASE_CSS,
 } from './uiTheme';
 
-type PanelTab = 'now' | 'downloads' | 'party' | 'library' | 'skip' | 'plugins' | 'themes';
+type PanelTab = 'now' | 'downloads' | 'party' | 'library' | 'skip' | 'plugins' | 'themes' | 'debug';
+type DebugFilter = 'all' | 'error' | DebugLogSource;
 type LibrarySubTab = 'watching' | 'watchlist' | 'watched' | 'addons';
 type SettingsSection = 'all' | 'skip' | 'player' | 'streams' | 'subtitles' | 'home';
 
@@ -45,6 +49,7 @@ const TAB_ITEMS: Array<{ id: PanelTab; label: string }> = [
   { id: 'skip', label: 'Settings' },
   { id: 'plugins', label: 'Plugins' },
   { id: 'themes', label: 'Themes' },
+  { id: 'debug', label: 'Debug' },
 ];
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string }> = [
@@ -77,6 +82,11 @@ export class EnhancedPanel {
   private partyCopyFeedback = '';
   private partyBusy = false;
   private onJoinRemotePlayback: (() => void) | null = null;
+  private debugSnapshot: DebugDiagnosticsSnapshot | null = null;
+  private debugFilter: DebugFilter = 'all';
+  private debugCopyFeedback = '';
+  private debugBusy = false;
+  private debugPollTimer: number | null = null;
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -908,6 +918,129 @@ export class EnhancedPanel {
           background: var(--se-bg-canvas);
           white-space: pre;
         }
+
+        .debug-grid {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 8px;
+        }
+        .debug-stat {
+          background: var(--se-bg-canvas);
+          border: 1px solid var(--se-border);
+          border-radius: var(--se-radius-md);
+          padding: 10px 12px;
+          min-width: 0;
+        }
+        .debug-stat-label {
+          font-size: 11px;
+          color: var(--se-text-muted);
+          text-transform: uppercase;
+          letter-spacing: 0.04em;
+        }
+        .debug-stat-val {
+          margin-top: 4px;
+          font-size: 12.5px;
+          font-weight: 600;
+          color: var(--se-text);
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .debug-stat-sub {
+          margin-top: 2px;
+          font-size: 11px;
+          color: var(--se-text-muted);
+          font-family: var(--se-font-mono);
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .debug-dot {
+          width: 7px;
+          height: 7px;
+          border-radius: 999px;
+          flex-shrink: 0;
+        }
+        .debug-dot.ok { background: #34d399; }
+        .debug-dot.warn { background: #fbbf24; }
+        .debug-dot.err { background: #f87171; }
+        .debug-filters {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
+          margin-bottom: 10px;
+        }
+        .debug-filter-btn {
+          border: 1px solid var(--se-border);
+          background: var(--se-bg-canvas);
+          color: var(--se-text-secondary);
+          border-radius: 6px;
+          padding: 4px 8px;
+          font-size: 11.5px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .debug-filter-btn.active {
+          background: var(--se-accent-soft);
+          border-color: var(--se-accent-border);
+          color: var(--se-accent-hover);
+        }
+        .debug-log-box {
+          max-height: 360px;
+          overflow-y: auto;
+          background: var(--se-bg-canvas);
+          border: 1px solid var(--se-border);
+          border-radius: var(--se-radius-md);
+          font-family: var(--se-font-mono);
+          font-size: 11px;
+          line-height: 1.45;
+        }
+        .debug-row {
+          padding: 7px 10px;
+          border-bottom: 1px solid var(--se-border);
+          word-break: break-word;
+        }
+        .debug-row:last-child { border-bottom: none; }
+        .debug-row.level-error { background: rgba(248, 113, 113, 0.09); }
+        .debug-row.level-warn { background: rgba(251, 191, 36, 0.07); }
+        .debug-row-head {
+          display: flex;
+          align-items: baseline;
+          gap: 6px;
+          flex-wrap: wrap;
+        }
+        .debug-ts {
+          color: var(--se-text-muted);
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
+        }
+        .debug-src {
+          font-size: 10px;
+          font-weight: 700;
+          padding: 1px 5px;
+          border-radius: 4px;
+          text-transform: uppercase;
+          background: rgba(255, 255, 255, 0.08);
+          color: var(--se-text-secondary);
+          flex-shrink: 0;
+        }
+        .debug-src.src-mpv { color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
+        .debug-src.src-shell { color: #c4b5fd; background: rgba(139, 92, 246, 0.16); }
+        .debug-src.src-proxy { color: #6ee7b7; background: rgba(16, 185, 129, 0.16); }
+        .debug-src.src-server { color: #fcd34d; background: rgba(245, 158, 11, 0.16); }
+        .debug-src.src-renderer { color: #fda4af; background: rgba(244, 63, 94, 0.16); }
+        .debug-msg { color: var(--se-text); }
+        .debug-row.level-error .debug-msg { color: #fca5a5; }
+        .debug-row.level-warn .debug-msg { color: #fde68a; }
+        .debug-details {
+          margin-top: 3px;
+          color: var(--se-text-muted);
+          font-size: 10.5px;
+          white-space: pre-wrap;
+        }
       </style>
 
       <button class="fab" type="button" title="Stremio Enhanced (Ctrl+Shift+E)" aria-label="Open Stremio Enhanced Panel">
@@ -1018,6 +1151,10 @@ export class EnhancedPanel {
         this.activeTab = nextTab;
         this.capturingHotkey = false;
         this.updateTabButtons();
+        this.syncDebugPolling();
+        if (nextTab === 'debug') {
+          void this.refreshDebugSnapshot();
+        }
         this.renderTab(true);
       });
       tabBtn.addEventListener('keydown', (e) => {
@@ -1221,6 +1358,18 @@ export class EnhancedPanel {
     }
   }
 
+  openDebugTab(): void {
+    this.activeTab = 'debug';
+    this.updateTabButtons();
+    if (!this.isOpen) {
+      this.open();
+    } else {
+      this.syncDebugPolling();
+      void this.refreshDebugSnapshot();
+      this.renderTab(true);
+    }
+  }
+
   open(): void {
     this.isOpen = true;
     this.backdrop.classList.add('open');
@@ -1228,12 +1377,17 @@ export class EnhancedPanel {
     setOverlaySlotVar('--se-drawer-open', '1');
     void this.refreshExtensions();
     void this.refreshServerStatus();
+    this.syncDebugPolling();
+    if (this.activeTab === 'debug') {
+      void this.refreshDebugSnapshot();
+    }
     this.renderTab();
   }
 
   close(): void {
     this.isOpen = false;
     this.capturingHotkey = false;
+    this.syncDebugPolling();
     this.backdrop.classList.remove('open');
     this.drawer.classList.remove('open');
     this.modalEl.classList.remove('open');
@@ -1281,6 +1435,17 @@ export class EnhancedPanel {
       event.preventDefault();
       event.stopPropagation();
       this.toggle();
+      return;
+    }
+
+    if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'd') {
+      event.preventDefault();
+      event.stopPropagation();
+      if (this.isOpen && this.activeTab === 'debug') {
+        this.close();
+      } else {
+        this.openDebugTab();
+      }
       return;
     }
 
@@ -1360,8 +1525,37 @@ export class EnhancedPanel {
       case 'themes':
         this.renderExtensionsTab('theme');
         break;
+      case 'debug':
+        this.renderDebugTab();
+        break;
     }
     this.bodyEl.scrollTop = prevScroll;
+  }
+
+  private syncDebugPolling(): void {
+    const shouldPoll = this.isOpen && this.activeTab === 'debug';
+    if (shouldPoll && this.debugPollTimer === null) {
+      this.debugPollTimer = window.setInterval(() => {
+        if (this.isOpen && this.activeTab === 'debug' && !this.debugBusy) {
+          void this.refreshDebugSnapshot();
+        }
+      }, 1500);
+    } else if (!shouldPoll && this.debugPollTimer !== null) {
+      window.clearInterval(this.debugPollTimer);
+      this.debugPollTimer = null;
+    }
+  }
+
+  private async refreshDebugSnapshot(): Promise<void> {
+    try {
+      const snap = await this.bridge.getDebugSnapshot();
+      this.debugSnapshot = snap;
+      if (this.isOpen && this.activeTab === 'debug') {
+        this.renderDebugTab(true);
+      }
+    } catch {
+      // Ignore transient IPC errors
+    }
   }
 
   private buildLibraryItemsHtml(): string {
@@ -2953,6 +3147,253 @@ export class EnhancedPanel {
           this.modalCodeEl.textContent = err instanceof Error ? err.message : String(err);
           this.modalEl.classList.add('open');
         }
+      });
+    }
+  }
+
+  private renderDebugTab(preserveLogScroll = false): void {
+    const prevLogScroll = preserveLogScroll
+      ? (this.bodyEl.querySelector<HTMLDivElement>('.debug-log-box')?.scrollTop ?? 0)
+      : 0;
+    const snap = this.debugSnapshot;
+
+    if (!snap) {
+      this.bodyEl.innerHTML = `
+        <div class="section">
+          <div class="section-head"><h3 class="section-title">Playback Diagnostics</h3></div>
+          <div class="empty">Loading live playback diagnostics...</div>
+        </div>
+      `;
+      void this.refreshDebugSnapshot();
+      return;
+    }
+
+    const mpv = snap.mpvStatus;
+    const srv = snap.serverStatus;
+    const mpvDot = mpv.initialized ? 'ok' : mpv.enabled ? 'err' : 'warn';
+    const mpvLabel = mpv.initialized
+      ? `Active v${mpv.mpvVersion ?? '?'}`
+      : mpv.enabled
+        ? 'Init Failed'
+        : 'Disabled';
+    const mpvSub = mpv.initialized
+      ? `hwdec=${snap.mpvProps['hwdec-current'] ?? mpv.hwdec ?? 'n/a'} vo=${snap.mpvProps['vo-configured'] ?? 'n/a'}`
+      : (mpv.error ?? (mpv.available ? 'HTML5 fallback' : 'libmpv DLL not found'));
+
+    const proxyDot = snap.bypassLocalProxy ? 'warn' : snap.proxyPort > 0 ? 'ok' : 'err';
+    const proxyLabel = snap.bypassLocalProxy
+      ? 'Bypassed (Direct)'
+      : snap.proxyPort > 0
+        ? `127.0.0.1:${snap.proxyPort}`
+        : 'Offline';
+    const proxySub = snap.bypassLocalProxy
+      ? 'Raw URLs go straight to libmpv'
+      : `mode=${mpv.streamMode ?? 'idle'}${mpv.lastLoadMs !== undefined ? ` (${mpv.lastLoadMs}ms)` : ''}`;
+
+    const srvDot = srv?.online ? 'ok' : 'err';
+    const srvLabel = srv?.online ? 'Online' : 'Offline';
+    const srvSub = srv?.online
+      ? `${srv.managedByApp ? 'managed' : 'external'} · profile=${srv.transcodeProfile ?? 'default'}`
+      : (srv?.error ?? '127.0.0.1:11470 unreachable');
+
+    const errorCount = snap.entries.filter((e) => e.level === 'error').length;
+    const warnCount = snap.entries.filter((e) => e.level === 'warn').length;
+    const modeLabel = mpv.initialized ? 'Native libmpv' : 'HTML5 Fallback';
+    const modeDot = mpv.initialized ? 'ok' : 'warn';
+    const modeSub = `v${snap.appVersion} · ${errorCount} err / ${warnCount} warn`;
+
+    const filtered = snap.entries
+      .filter((e) => {
+        if (this.debugFilter === 'all') return true;
+        if (this.debugFilter === 'error') return e.level === 'error' || e.level === 'warn';
+        return e.source === this.debugFilter;
+      })
+      .slice()
+      .reverse();
+
+    const formatClock = (ts: number): string => {
+      const d = new Date(ts);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const ss = String(d.getSeconds()).padStart(2, '0');
+      const ms = String(d.getMilliseconds()).padStart(3, '0');
+      return `${hh}:${mm}:${ss}.${ms}`;
+    };
+
+    const filterItems: Array<{ id: DebugFilter; label: string }> = [
+      { id: 'all', label: `All (${snap.entries.length})` },
+      { id: 'error', label: `Issues (${errorCount + warnCount})` },
+      { id: 'mpv', label: 'MPV' },
+      { id: 'shell', label: 'Shell' },
+      { id: 'proxy', label: 'Proxy' },
+      { id: 'server', label: 'Server' },
+      { id: 'renderer', label: 'Web' },
+    ];
+
+    const logRowsHtml =
+      filtered.length === 0
+        ? `<div class="empty">No matching log events yet. Start a movie or show to capture live playback events.</div>`
+        : filtered
+            .map(
+              (entry) => `
+              <div class="debug-row level-${escapeHtml(entry.level)}">
+                <div class="debug-row-head">
+                  <span class="debug-ts">${formatClock(entry.ts)}</span>
+                  <span class="debug-src src-${escapeHtml(entry.source)}">${escapeHtml(entry.source)}</span>
+                  <span class="debug-msg">${escapeHtml(entry.message)}</span>
+                </div>
+                ${entry.details ? `<div class="debug-details">${escapeHtml(entry.details)}</div>` : ''}
+              </div>
+            `,
+            )
+            .join('');
+
+    this.bodyEl.innerHTML = `
+      <div class="notice">
+        Try playing a movie or show, then click <strong>Copy Debug Report</strong> and paste it to diagnose the exact cause. Shortcut: <code>Ctrl+Shift+D</code>. API keys and Debrid tokens are automatically redacted.
+      </div>
+
+      <div class="row-wrap">
+        <button class="btn primary" type="button" data-dbg-copy ${this.debugBusy ? 'disabled' : ''}>
+          ${SE_ICONS.copy} ${this.debugCopyFeedback ? escapeHtml(this.debugCopyFeedback) : 'Copy Debug Report'}
+        </button>
+        <button class="btn" type="button" data-dbg-health ${this.debugBusy ? 'disabled' : ''}>
+          ${this.debugBusy ? 'Checking...' : 'Run Health Check'}
+        </button>
+        <button class="btn compact" type="button" data-dbg-open-file>Open Log File</button>
+        <button class="btn compact" type="button" data-dbg-clear>Clear</button>
+      </div>
+
+      <div class="debug-grid">
+        <div class="debug-stat">
+          <div class="debug-stat-label">libmpv Engine</div>
+          <div class="debug-stat-val"><span class="debug-dot ${mpvDot}"></span>${escapeHtml(mpvLabel)}</div>
+          <div class="debug-stat-sub" title="${escapeHtml(mpvSub)}">${escapeHtml(mpvSub)}</div>
+        </div>
+        <div class="debug-stat">
+          <div class="debug-stat-label">Local Stream Proxy</div>
+          <div class="debug-stat-val"><span class="debug-dot ${proxyDot}"></span>${escapeHtml(proxyLabel)}</div>
+          <div class="debug-stat-sub" title="${escapeHtml(proxySub)}">${escapeHtml(proxySub)}</div>
+        </div>
+        <div class="debug-stat">
+          <div class="debug-stat-label">Streaming Server</div>
+          <div class="debug-stat-val"><span class="debug-dot ${srvDot}"></span>${escapeHtml(srvLabel)}</div>
+          <div class="debug-stat-sub" title="${escapeHtml(srvSub)}">${escapeHtml(srvSub)}</div>
+        </div>
+        <div class="debug-stat">
+          <div class="debug-stat-label">Player Window</div>
+          <div class="debug-stat-val"><span class="debug-dot ${modeDot}"></span>${escapeHtml(modeLabel)}</div>
+          <div class="debug-stat-sub">${escapeHtml(modeSub)}</div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-head"><h3 class="section-title">Diagnostic Switches</h3></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Bypass Local Stream Proxy (Direct Mode)</div>
+            <div class="setting-hint">Sends raw stream URLs directly to libmpv to test whether the local proxy is causing playback errors</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-dbg-bypass ${snap.bypassLocalProxy ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Verbose libmpv &amp; FFmpeg Logs</div>
+            <div class="setting-hint">Captures detailed demuxer, HTTP, and decoder messages from libmpv</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-dbg-verbose ${snap.verboseMpvLogs ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h3 class="section-title">Live Event Log</h3>
+          <span class="section-meta">Auto-updating · newest first</span>
+        </div>
+        <div class="debug-filters">
+          ${filterItems
+            .map(
+              (f) =>
+                `<button class="debug-filter-btn ${this.debugFilter === f.id ? 'active' : ''}" type="button" data-dbg-filter="${f.id}">${escapeHtml(f.label)}</button>`,
+            )
+            .join('')}
+        </div>
+        <div class="debug-log-box">${logRowsHtml}</div>
+      </div>
+    `;
+
+    const logBox = this.bodyEl.querySelector<HTMLDivElement>('.debug-log-box');
+    if (logBox && preserveLogScroll) {
+      logBox.scrollTop = prevLogScroll;
+    }
+
+    this.bodyEl.querySelector('[data-dbg-copy]')?.addEventListener('click', async () => {
+      try {
+        const latest = await this.bridge.getDebugSnapshot();
+        this.debugSnapshot = latest;
+        const report = formatDiagnosticReport(latest);
+        await navigator.clipboard.writeText(report);
+        this.debugCopyFeedback = 'Copied Report ✓';
+        this.renderDebugTab(true);
+        window.setTimeout(() => {
+          this.debugCopyFeedback = '';
+          if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+        }, 2200);
+      } catch {
+        this.debugCopyFeedback = 'Copy Failed';
+        this.renderDebugTab(true);
+      }
+    });
+
+    this.bodyEl.querySelector('[data-dbg-health]')?.addEventListener('click', async () => {
+      if (this.debugBusy) return;
+      this.debugBusy = true;
+      this.renderDebugTab(true);
+      try {
+        this.debugSnapshot = await this.bridge.runDebugHealthCheck();
+      } finally {
+        this.debugBusy = false;
+        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(false);
+      }
+    });
+
+    this.bodyEl.querySelector('[data-dbg-open-file]')?.addEventListener('click', () => {
+      void this.bridge.openDebugLogFile();
+    });
+
+    this.bodyEl.querySelector('[data-dbg-clear]')?.addEventListener('click', async () => {
+      await this.bridge.clearDebugLogs();
+      await this.refreshDebugSnapshot();
+    });
+
+    this.bodyEl
+      .querySelector<HTMLInputElement>('[data-dbg-bypass]')
+      ?.addEventListener('change', async (e) => {
+        const checked = (e.currentTarget as HTMLInputElement).checked;
+        this.debugSnapshot = await this.bridge.setDebugOptions({ bypassLocalProxy: checked });
+        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+      });
+
+    this.bodyEl
+      .querySelector<HTMLInputElement>('[data-dbg-verbose]')
+      ?.addEventListener('change', async (e) => {
+        const checked = (e.currentTarget as HTMLInputElement).checked;
+        this.debugSnapshot = await this.bridge.setDebugOptions({ verboseMpvLogs: checked });
+        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+      });
+
+    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dbg-filter]'))) {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.dbgFilter as DebugFilter | undefined;
+        if (!next) return;
+        this.debugFilter = next;
+        this.renderDebugTab(false);
       });
     }
   }

@@ -104,6 +104,7 @@ const BOOLEAN_PROPS = new Set([
 
 const JSON_PROPS = new Set(['track-list', 'video-params', 'metadata', 'chapter-list']);
 
+const MPV_EVENT_LOG_MESSAGE = 2;
 const MPV_EVENT_START_FILE = 6;
 const MPV_EVENT_END_FILE = 7;
 const MPV_EVENT_FILE_LOADED = 8;
@@ -359,6 +360,12 @@ export interface MpvControllerCallbacks {
   onEmbeddedTracksDiscovered?: (rawUrl: string, tracks: ProbedSubtitleTrack[]) => void;
   resolveCachedUrl?: (rawUrl: string) => string | null;
   wrapStreamUrl?: (rawUrl: string) => { url: string; proxied: boolean };
+  onDiagnosticLog?: (
+    source: 'mpv' | 'shell',
+    level: 'error' | 'warn' | 'info' | 'debug',
+    message: string,
+    details?: string,
+  ) => void;
 }
 
 interface KoffiMpvBindings {
@@ -370,23 +377,27 @@ interface KoffiMpvBindings {
   mpv_get_property_string: (ctx: unknown, name: string) => string | null;
   mpv_command: (ctx: unknown, args: Array<string | null>) => number;
   mpv_command_async: ((ctx: unknown, replyUserdata: number, args: Array<string | null>) => number) | null;
+  mpv_request_log_messages: ((ctx: unknown, minLevel: string) => number) | null;
   mpv_wait_event: (ctx: unknown, timeout: number) => unknown;
   mpv_terminate_destroy: (ctx: unknown) => void;
   eventStruct: unknown;
   startFileStruct: unknown;
   endFileStruct: unknown;
+  logMessageStruct: unknown;
 }
 
 let cachedKoffiStructs: {
   eventStruct: unknown;
   startFileStruct: unknown;
   endFileStruct: unknown;
+  logMessageStruct: unknown;
 } | null = null;
 
 function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
   eventStruct: unknown;
   startFileStruct: unknown;
   endFileStruct: unknown;
+  logMessageStruct: unknown;
 } {
   if (cachedKoffiStructs) return cachedKoffiStructs;
   cachedKoffiStructs = {
@@ -403,6 +414,12 @@ function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
       reason: 'int',
       error: 'int',
       playlist_entry_id: 'int64',
+    }),
+    logMessageStruct: koffi.struct('mpv_event_log_message_se', {
+      prefix: 'const char*',
+      level: 'const char*',
+      text: 'const char*',
+      log_level: 'int',
     }),
   };
   return cachedKoffiStructs;
@@ -453,6 +470,7 @@ export class MpvController {
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
+  private verboseLogging = false;
   private assFontSizePercent = 100;
   private assStylingActive = false;
   private activeStylePreset: SubtitleStylePresetId = 'arabic_cinema';
@@ -523,6 +541,51 @@ export class MpvController {
     return Boolean(this.ctx);
   }
 
+  private diag(
+    source: 'mpv' | 'shell',
+    level: 'error' | 'warn' | 'info' | 'debug',
+    message: string,
+    details?: string,
+  ): void {
+    this.callbacks.onDiagnosticLog?.(source, level, message, details);
+  }
+
+  setVerboseLogging(enabled: boolean): void {
+    this.verboseLogging = Boolean(enabled);
+    if (this.bindings?.mpv_request_log_messages && this.ctx) {
+      try {
+        const rc = this.bindings.mpv_request_log_messages(this.ctx, this.verboseLogging ? 'v' : 'info');
+        this.diag('mpv', 'info', `Log level set to ${this.verboseLogging ? 'v' : 'info'} (rc=${rc})`);
+      } catch {
+        // Ignore
+      }
+    }
+  }
+
+  getDiagnosticProps(): Record<string, string | null> {
+    if (!this.ctx || !this.bindings) return {};
+    const names = [
+      'vo-configured',
+      'hwdec-current',
+      'idle-active',
+      'core-idle',
+      'demuxer-via-network',
+      'file-format',
+      'video-codec',
+      'audio-codec-name',
+      'pause',
+      'eof-reached',
+      'cache-buffering-state',
+      'demuxer-cache-duration',
+      'path',
+    ];
+    const out: Record<string, string | null> = {};
+    for (const name of names) {
+      out[name] = this.getPropString(name);
+    }
+    return out;
+  }
+
   /**
    * Hides Chromium's internal `Chrome_RenderWidgetHostHWND` and `Intermediate D3D Window`
    * child HWNDs inside the Electron host BrowserWindow so they never paint solid `#000000`
@@ -539,7 +602,14 @@ export class MpvController {
   }
 
   attachToWindowHandle(nativeWindowHandle: Buffer): boolean {
-    if (!this.enabledBySetting || !this.dllPath) return false;
+    if (!this.enabledBySetting || !this.dllPath) {
+      this.diag(
+        'mpv',
+        'warn',
+        `Skipping libmpv attach (enabled=${this.enabledBySetting}, dllPath=${this.dllPath ?? 'not found'})`,
+      );
+      return false;
+    }
     if (this.ctx) return true;
 
     try {
@@ -550,13 +620,21 @@ export class MpvController {
 
       const mpv_free = lib.func('void mpv_free(void*)');
       const MpvDisposableStr = koffi.disposable('str', mpv_free);
-      const { eventStruct, startFileStruct, endFileStruct } = getOrCreateKoffiStructs(koffi);
+      const { eventStruct, startFileStruct, endFileStruct, logMessageStruct } =
+        getOrCreateKoffiStructs(koffi);
 
       let mpvCommandAsync: KoffiMpvBindings['mpv_command_async'] = null;
       try {
         mpvCommandAsync = lib.func('int mpv_command_async(void*, uint64, const char**)');
       } catch {
         mpvCommandAsync = null;
+      }
+
+      let mpvRequestLogMessages: KoffiMpvBindings['mpv_request_log_messages'] = null;
+      try {
+        mpvRequestLogMessages = lib.func('int mpv_request_log_messages(void*, const char*)');
+      } catch {
+        mpvRequestLogMessages = null;
       }
 
       const bindings: KoffiMpvBindings = {
@@ -573,16 +651,19 @@ export class MpvController {
         ]),
         mpv_command: lib.func('int mpv_command(void*, const char**)'),
         mpv_command_async: mpvCommandAsync,
+        mpv_request_log_messages: mpvRequestLogMessages,
         mpv_wait_event: lib.func('void* mpv_wait_event(void*, double)'),
         mpv_terminate_destroy: lib.func('void mpv_terminate_destroy(void*)'),
         eventStruct,
         startFileStruct,
         endFileStruct,
+        logMessageStruct,
       };
 
       const ctx = bindings.mpv_create();
       if (!ctx) {
         this.initError = 'mpv_create() returned null.';
+        this.diag('mpv', 'error', this.initError);
         return false;
       }
 
@@ -635,6 +716,7 @@ export class MpvController {
         const optRc = bindings.mpv_set_option_string(ctx, optName, optVal);
         if (optRc < 0) {
           console.warn(`[StremioEnhanced] libmpv option "${optName}=${optVal}" returned ${optRc}`);
+          this.diag('mpv', 'warn', `Startup option "${optName}=${optVal}" returned rc=${optRc}`);
         }
       }
 
@@ -659,19 +741,34 @@ export class MpvController {
       if (rc < 0) {
         bindings.mpv_terminate_destroy(ctx);
         this.initError = `mpv_initialize() failed with error code ${rc}.`;
+        this.diag('mpv', 'error', this.initError);
         return false;
       }
 
       this.bindings = bindings;
       this.ctx = ctx;
+      if (bindings.mpv_request_log_messages) {
+        try {
+          bindings.mpv_request_log_messages(ctx, this.verboseLogging ? 'v' : 'info');
+        } catch {
+          // Non-fatal
+        }
+      }
       const rawMpvVersion = this.getPropString('mpv-version') ?? '0.41.0';
       const semverMatch = /(\d+\.\d+\.\d+)/.exec(rawMpvVersion);
       this.mpvVersion = semverMatch ? semverMatch[1] : rawMpvVersion;
       this.ffmpegVersion = this.getPropString('ffmpeg-version') ?? '';
+      this.diag(
+        'mpv',
+        'info',
+        `libmpv initialized v${this.mpvVersion}`,
+        `ffmpeg=${this.ffmpegVersion || 'n/a'} hwdec=${this.hardwareDecoding ? 'd3d11va' : 'no'} asyncCmd=${Boolean(mpvCommandAsync)} logHook=${Boolean(mpvRequestLogMessages)} dll=${this.dllPath}`,
+      );
       this.startEventLoop();
       return true;
     } catch (err) {
       this.initError = err instanceof Error ? err.message : String(err);
+      this.diag('mpv', 'error', `attachToWindowHandle threw: ${this.initError}`);
       return false;
     }
   }
@@ -879,6 +976,12 @@ export class MpvController {
 
     // Type 3: INIT handshake from Stremio Web
     if (msg.type === 3) {
+      this.diag(
+        'shell',
+        'info',
+        'ShellTransport INIT handshake received from Stremio Web',
+        `id=${msg.id ?? 0} mpv=${this.mpvVersion ?? 'n/a'}`,
+      );
       const properties: Array<[number, string, number, string]> = [
         [0, 'shellVersion', 0, '5.0.0-enhanced'],
         [1, 'streamingServerUrl', 0, 'http://127.0.0.1:11470'],
@@ -970,6 +1073,7 @@ export class MpvController {
         }
 
         // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
+        let setRc = 0;
         if (
           this.activeStylePreset !== 'default' &&
           MpvController.PRESET_GUARDED_PROPS.has(propName)
@@ -977,9 +1081,25 @@ export class MpvController {
           this.applyActiveSubtitlePresetProps();
         } else if (propName === 'sub-scale' && this.assStylingActive && Number(propVal) === 1) {
           // Preserve user's ASS font scaling slider when Stremio resets sub-scale to 1 for ASS
-          this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
+          setRc = this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
         } else {
-          this.setPropString(propName, formatMpvPropertyArg(propVal));
+          setRc = this.setPropString(propName, formatMpvPropertyArg(propVal));
+        }
+
+        if (
+          setRc < 0 ||
+          propName === 'pause' ||
+          propName === 'sid' ||
+          propName === 'aid' ||
+          propName === 'vid' ||
+          propName === 'hwdec' ||
+          (propName === 'time-pos' && !this.videoReadyEmitted)
+        ) {
+          this.diag(
+            'shell',
+            setRc < 0 ? 'warn' : 'debug',
+            `mpv-set-prop ${propName}=${formatMpvPropertyArg(propVal)} (rc=${setRc})`,
+          );
         }
 
         // Immediately reflect back if observed
@@ -1050,6 +1170,13 @@ export class MpvController {
             this.activeMediaUrl = cmdArgs[1];
           }
 
+          this.diag(
+            'shell',
+            'info',
+            `mpv-command loadfile #${this.loadId} (mode=${this.streamMode ?? 'unknown'})`,
+            `raw=${rawUrl ?? 'none'} -> target=${cmdArgs[1] ?? 'none'} extraArgs=${JSON.stringify(cmdArgs.slice(2))}`,
+          );
+
           this.emitShellSignal('mpv-event-video-ready', {
             loadId: this.loadId,
             ready: false,
@@ -1059,6 +1186,7 @@ export class MpvController {
           if (cmdArgs[1] && /^https?:\/\//i.test(cmdArgs[1])) {
             this.activeExternalSubUrl = cmdArgs[1];
           }
+          this.diag('shell', 'debug', `mpv-command sub-add`, cmdArgs[1] ?? '');
         } else if (cmdName === 'seek') {
           // Force fast keyframe-aligned seeking unless caller explicitly asked for exact
           if (cmdArgs.length >= 2) {
@@ -1067,8 +1195,10 @@ export class MpvController {
               cmdArgs[2] = `${flags}+keyframes`;
             }
           }
+          this.diag('shell', 'debug', `mpv-command seek ${cmdArgs.slice(1).join(' ')}`);
           this.startFastSeekPolling();
         } else if (cmdName === 'stop') {
+          this.diag('shell', 'info', 'mpv-command stop');
           this.seekCoalescer.cancel();
           this.stopFastStartupPolling();
           this.stopFastSeekPolling();
@@ -1093,15 +1223,29 @@ export class MpvController {
             duration: 0,
             chapters: [],
           });
+        } else {
+          this.diag('shell', 'debug', `mpv-command ${cmdName}`, cmdArgs.slice(1).join(' '));
         }
 
         // `loadfile` and `stop` are already non-blocking in libmpv's playlist engine and MUST
         // run synchronously so subsequent `mpv-set-prop` calls execute in exact order.
         // Only mid-playback `seek` and `sub-add` use `mpv_command_async`.
         if (cmdName === 'seek' || cmdName === 'sub-add') {
-          this.runCommandAsync(cmdArgs);
+          const rc = this.runCommandAsync(cmdArgs);
+          if (rc < 0) {
+            this.diag('mpv', 'warn', `mpv_command_async(${cmdName}) returned rc=${rc}`);
+          }
         } else {
           const rc = this.runCommand(cmdArgs);
+          if (cmdName === 'loadfile') {
+            this.diag(
+              'mpv',
+              rc < 0 ? 'error' : 'info',
+              `mpv_command(loadfile) returned rc=${rc} (mode=${this.streamMode ?? 'unknown'})`,
+            );
+          } else if (rc < 0) {
+            this.diag('mpv', 'warn', `mpv_command(${cmdName}) returned rc=${rc}`);
+          }
           if (
             cmdName === 'loadfile' &&
             rc < 0 &&
@@ -1119,7 +1263,13 @@ export class MpvController {
             const retryArgs = [...this.activeLoadArgs];
             retryArgs[1] = this.activeRawUrl;
             this.activeMediaUrl = this.activeRawUrl;
-            this.runCommand(retryArgs);
+            const retryRc = this.runCommand(retryArgs);
+            this.diag(
+              'mpv',
+              retryRc < 0 ? 'error' : 'warn',
+              `Direct URL fallback loadfile returned rc=${retryRc}`,
+              this.activeRawUrl,
+            );
           }
         }
         if (cmdName === 'loadfile' || cmdName === 'sub-add') {
@@ -1221,9 +1371,10 @@ export class MpvController {
 
   private drainEvents(): void {
     if (!this.bindings || !this.ctx) return;
-    const { koffi, mpv_wait_event, eventStruct, startFileStruct, endFileStruct } = this.bindings;
+    const { koffi, mpv_wait_event, eventStruct, startFileStruct, endFileStruct, logMessageStruct } =
+      this.bindings;
 
-    for (let guard = 0; guard < 32; guard++) {
+    for (let guard = 0; guard < 128; guard++) {
       const evPtr = mpv_wait_event(this.ctx, 0);
       if (!evPtr) break;
       const ev = koffi.decode(evPtr, eventStruct as never) as {
@@ -1232,6 +1383,41 @@ export class MpvController {
         data: unknown;
       };
       if (!ev || ev.event_id === 0) break;
+
+      if (ev.event_id === MPV_EVENT_LOG_MESSAGE) {
+        if (ev.data) {
+          try {
+            const lm = koffi.decode(ev.data, logMessageStruct as never) as {
+              prefix?: string | null;
+              level?: string | null;
+              text?: string | null;
+            };
+            const rawLevel = String(lm.level ?? '').trim().toLowerCase();
+            const prefix = String(lm.prefix ?? 'mpv').trim();
+            const text = String(lm.text ?? '').replace(/\r?\n$/, '').trim();
+            if (text) {
+              let mapped: 'error' | 'warn' | 'info' | 'debug' | null = null;
+              if (rawLevel === 'fatal' || rawLevel === 'error') mapped = 'error';
+              else if (rawLevel === 'warn') mapped = 'warn';
+              else if (rawLevel === 'info') mapped = 'info';
+              else if (
+                this.verboseLogging &&
+                /^(cplayer|ffmpeg|stream|lavf|vo|hwdec|vd|ad|demux|mkv|http|tls|tcp|cache)$/i.test(
+                  prefix,
+                )
+              ) {
+                mapped = 'debug';
+              }
+              if (mapped) {
+                this.diag('mpv', mapped, `[${prefix}] ${text}`);
+              }
+            }
+          } catch {
+            // Ignore log decode error
+          }
+        }
+        continue;
+      }
 
       if (ev.event_id === MPV_EVENT_START_FILE) {
         this.hasActiveFile = true;
@@ -1248,6 +1434,11 @@ export class MpvController {
             // Ignore decode error
           }
         }
+        this.diag(
+          'mpv',
+          'info',
+          `MPV_EVENT_START_FILE (entryId=${this.activePlaylistEntryId ?? 'n/a'}, mode=${this.streamMode ?? 'unknown'})`,
+        );
       } else if (
         ev.event_id === MPV_EVENT_FILE_LOADED ||
         ev.event_id === MPV_EVENT_VIDEO_RECONFIG ||
@@ -1255,6 +1446,12 @@ export class MpvController {
       ) {
         if (ev.event_id === MPV_EVENT_FILE_LOADED) {
           this.applyActiveSubtitlePresetProps();
+          this.diag(
+            'mpv',
+            'info',
+            'MPV_EVENT_FILE_LOADED',
+            `fmt=${this.getPropString('file-format') ?? 'n/a'} vcodec=${this.getPropString('video-codec') ?? 'n/a'} acodec=${this.getPropString('audio-codec-name') ?? 'n/a'} dur=${this.getPropString('duration') ?? 'n/a'} hwdec=${this.getPropString('hwdec-current') ?? 'n/a'}`,
+          );
         }
         this.checkAndEmitVideoReady();
       } else if (ev.event_id === MPV_EVENT_END_FILE) {
@@ -1292,6 +1489,13 @@ export class MpvController {
           hasRawFallback: Boolean(this.activeRawUrl && this.activeLoadArgs),
         });
 
+        this.diag(
+          'mpv',
+          reason === 'error' ? 'error' : action === 'ignore' ? 'debug' : 'info',
+          `MPV_EVENT_END_FILE reason=${reason} err=${errorCode} action=${action}`,
+          `evEntry=${eventPlaylistEntryId ?? 'n/a'} activeEntry=${this.activePlaylistEntryId ?? 'n/a'} ready=${this.videoReadyEmitted} mode=${this.streamMode ?? 'none'}`,
+        );
+
         if (action === 'ignore') {
           continue;
         }
@@ -1309,7 +1513,13 @@ export class MpvController {
           this.activePlaylistEntryId = null;
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
-          this.runCommand(retryArgs);
+          const retryRc = this.runCommand(retryArgs);
+          this.diag(
+            'mpv',
+            retryRc < 0 ? 'error' : 'warn',
+            `Retrying raw direct URL after proxy early end (rc=${retryRc})`,
+            this.activeRawUrl,
+          );
           this.startFastStartupPolling();
           continue;
         }
@@ -1323,6 +1533,11 @@ export class MpvController {
         this.hasActiveFile = false;
         this.videoReadyEmitted = false;
         this.activePlaylistEntryId = null;
+        this.diag(
+          'shell',
+          reason === 'error' ? 'error' : 'info',
+          `Emit mpv-event-ended (reason=${reason}, error=${errorCode < 0 ? `mpv error ${errorCode}` : 'null'})`,
+        );
         this.emitShellSignal('mpv-event-ended', {
           reason,
           error: errorCode < 0 ? `mpv error ${errorCode}` : null,
@@ -1350,6 +1565,12 @@ export class MpvController {
       if (this.loadStartedAt > 0) {
         this.lastLoadMs = Date.now() - this.loadStartedAt;
       }
+      this.diag(
+        'shell',
+        'info',
+        `Emit mpv-event-video-ready (loadId=${this.loadId}, loadMs=${this.lastLoadMs ?? 0})`,
+        `hwdec=${this.getPropString('hwdec-current') ?? 'n/a'} vo=${this.getPropString('vo-configured') ?? 'n/a'}`,
+      );
       this.emitShellSignal('mpv-event-video-ready', {
         loadId: this.loadId,
         ready: true,

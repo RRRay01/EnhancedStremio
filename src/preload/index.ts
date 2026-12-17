@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer, webFrame, type IpcRendererEvent } from 'ele
 import type {
   AnimeUpscalePreset,
   AppSettings,
+  DebugLogLevel,
+  DebugOptionsPatch,
   DownloadListResponse,
   DownloadStartRequest,
   EnhancedBridgeAPI,
@@ -111,6 +113,16 @@ const bridge: EnhancedBridgeAPI = {
     ipcRenderer.invoke('se:watchParty:setHostOnly', hostOnly),
   sendWatchPartyChat: (text: string) => ipcRenderer.invoke('se:watchParty:sendChat', text),
   publishWatchPartyPlayback: (state) => ipcRenderer.invoke('se:watchParty:publishPlayback', state),
+
+  // Playback Diagnostics & Debugging Tools
+  getDebugSnapshot: () => ipcRenderer.invoke('se:debug:getSnapshot'),
+  setDebugOptions: (patch: DebugOptionsPatch) => ipcRenderer.invoke('se:debug:setOptions', patch),
+  clearDebugLogs: () => ipcRenderer.invoke('se:debug:clear'),
+  runDebugHealthCheck: () => ipcRenderer.invoke('se:debug:runHealthCheck'),
+  openDebugLogFile: () => ipcRenderer.invoke('se:debug:openLogFile'),
+  logRendererDiagnostic: (level: DebugLogLevel, message: string, details?: string) => {
+    ipcRenderer.send('se:debug:logRenderer', level, message, details);
+  },
 
   onExtensionsChanged: (listener: (list: ExtensionListResponse) => void) => {
     const handler = (_event: IpcRendererEvent, list: ExtensionListResponse) => listener(list);

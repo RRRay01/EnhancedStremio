@@ -670,6 +670,42 @@ export interface UpdateStatus {
   error?: string;
 }
 
+export type DebugLogSource = 'mpv' | 'shell' | 'proxy' | 'server' | 'renderer' | 'system';
+export type DebugLogLevel = 'error' | 'warn' | 'info' | 'debug';
+
+export interface DebugLogEntry {
+  id: number;
+  ts: number;
+  source: DebugLogSource;
+  level: DebugLogLevel;
+  message: string;
+  details?: string;
+}
+
+export interface DebugDiagnosticsSnapshot {
+  generatedAt: number;
+  appVersion: string;
+  electronVersion: string;
+  platform: string;
+  arch: string;
+  useLibmpv: boolean;
+  hardwareDecoding: boolean;
+  bypassLocalProxy: boolean;
+  verboseMpvLogs: boolean;
+  proxyPort: number;
+  logFilePath: string | null;
+  mpvStatus: MpvRuntimeStatus;
+  mpvProps: Record<string, string | null>;
+  serverStatus: StreamingServerStatus | null;
+  entries: DebugLogEntry[];
+  formattedReport?: string;
+}
+
+export interface DebugOptionsPatch {
+  bypassLocalProxy?: boolean;
+  verboseMpvLogs?: boolean;
+}
+
 export interface EnhancedBridgeAPI {
   getSettings(): Promise<AppSettings>;
   updateSettings(patch: Partial<AppSettings>): Promise<AppSettings>;
@@ -763,6 +799,13 @@ export interface EnhancedBridgeAPI {
     isHeartbeat?: boolean;
     force?: boolean;
   }): Promise<void>;
+  // Playback Diagnostics & Debug Tools
+  getDebugSnapshot(): Promise<DebugDiagnosticsSnapshot>;
+  setDebugOptions(patch: DebugOptionsPatch): Promise<DebugDiagnosticsSnapshot>;
+  clearDebugLogs(): Promise<DebugDiagnosticsSnapshot>;
+  runDebugHealthCheck(): Promise<DebugDiagnosticsSnapshot>;
+  openDebugLogFile(): Promise<boolean>;
+  logRendererDiagnostic(level: DebugLogLevel, message: string, details?: string): void;
   // Subscriptions
   onExtensionsChanged(listener: (list: ExtensionListResponse) => void): () => void;
   onSettingsChanged(listener: (settings: AppSettings) => void): () => void;

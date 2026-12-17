@@ -203,7 +203,20 @@ export class LocalStreamProxy {
   private readonly seededFinalUrls = new Map<string, { finalUrl: string; seededAt: number }>();
   private activeStreamId: string | null = null;
 
-  constructor(private readonly options?: { allowLocalhostForTest?: boolean }) {}
+  constructor(
+    private readonly options?: {
+      allowLocalhostForTest?: boolean;
+      onDiagnosticLog?: (
+        level: 'error' | 'warn' | 'info' | 'debug',
+        message: string,
+        details?: string,
+      ) => void;
+    },
+  ) {}
+
+  private diag(level: 'error' | 'warn' | 'info' | 'debug', message: string, details?: string): void {
+    this.options?.onDiagnosticLog?.(level, message, details);
+  }
 
   async start(): Promise<number> {
     if (this.server && this.port > 0) return this.port;
@@ -231,6 +244,7 @@ export class LocalStreamProxy {
 
     this.server = srv;
     this.port = addr.port;
+    this.diag('info', `LocalStreamProxy listening on 127.0.0.1:${this.port}`);
     return this.port;
   }
 
@@ -336,6 +350,7 @@ export class LocalStreamProxy {
         this.abortStreamById(this.activeStreamId);
       }
       this.activeStreamId = id;
+      this.diag('info', `registerStream ${id} (active)`, rawUrl);
       // If this stream was already prewarmed, start striped read-ahead immediately before libmpv opens HTTP
       if (state.meta?.acceptRanges) {
         this.triggerReadahead(state, state.meta, 0);
@@ -757,6 +772,11 @@ export class LocalStreamProxy {
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
           res.resume();
+          this.diag(
+            'warn',
+            `ensureMetadata ${state.id} failed HTTP ${status}`,
+            `raw=${state.rawUrl} final=${finalUrl}`,
+          );
           return null;
         }
 
@@ -794,6 +814,11 @@ export class LocalStreamProxy {
           resolvedAt: Date.now(),
         };
         state.meta = meta;
+        this.diag(
+          'info',
+          `ensureMetadata ${state.id} OK HTTP ${status}`,
+          `acceptRanges=${acceptRanges} size=${totalSize ?? 'unknown'} type=${contentType} final=${finalUrl}`,
+        );
 
         if (acceptRanges && totalSize !== null) {
           // Immediately start parallel tail prefetch for MKV Cues
@@ -818,7 +843,11 @@ export class LocalStreamProxy {
         }
 
         return meta;
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!signal.aborted) {
+          this.diag('error', `ensureMetadata ${state.id} threw: ${msg}`, state.rawUrl);
+        }
         return null;
       } finally {
         state.metaPromise = null;
@@ -948,10 +977,14 @@ export class LocalStreamProxy {
       inFlight.chunks = [];
       inFlight.bytesReceived = 0;
 
-      const scheduleRetryOrFail = (statusCode?: number) => {
+      const scheduleRetryOrFail = (statusCode?: number, errMsg?: string) => {
         if (inFlight.done) return;
         const canRetry = !signal.aborted && !blockAbort.signal.aborted && attempt < MAX_BLOCK_RETRIES;
         if (canRetry) {
+          this.diag(
+            'warn',
+            `Block ${blockIdx} retry #${attempt + 1} (${statusCode ? `HTTP ${statusCode}` : errMsg ?? 'stream error'})`,
+          );
           // If CDN link expired (403/404/410), fall back to rawUrl on retry
           if (statusCode === 403 || statusCode === 404 || statusCode === 410) {
             meta.finalUrl = state.rawUrl;
@@ -959,6 +992,12 @@ export class LocalStreamProxy {
           const delayMs = attempt === 0 ? 200 : 550;
           setTimeout(() => runAttempt(attempt + 1), delayMs);
           return;
+        }
+        if (!signal.aborted && !blockAbort.signal.aborted) {
+          this.diag(
+            'error',
+            `Block ${blockIdx} failed permanently (${statusCode ? `HTTP ${statusCode}` : errMsg ?? 'stream error'})`,
+          );
         }
         cleanupStreamAbort();
         inFlight.failed = true;
@@ -1026,16 +1065,16 @@ export class LocalStreamProxy {
               else scheduleRetryOrFail();
             }
           });
-          res.on('error', () => {
+          res.on('error', (err) => {
             cleanupResAbort();
             if (!inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
-              else scheduleRetryOrFail();
+              else scheduleRetryOrFail(undefined, err?.message);
             }
           });
         })
-        .catch(() => {
-          scheduleRetryOrFail();
+        .catch((err) => {
+          scheduleRetryOrFail(undefined, err instanceof Error ? err.message : String(err));
         });
     };
 
@@ -1079,6 +1118,12 @@ export class LocalStreamProxy {
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const reqUrl = req.url ?? '';
+    if (reqUrl === '/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, port: this.port, streams: this.streams.size }));
+      return;
+    }
+
     const match = /^\/s\/([a-f0-9]+)\/(s\d+)$/.exec(reqUrl);
     if (!match || match[1] !== this.sessionToken) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
@@ -1088,6 +1133,7 @@ export class LocalStreamProxy {
 
     const state = this.streams.get(match[2]);
     if (!state) {
+      this.diag('warn', `Proxy 404 for unknown stream ${match[2]}`);
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Stream not found');
       return;
@@ -1103,12 +1149,17 @@ export class LocalStreamProxy {
     const meta = await this.ensureMetadata(state);
     if (!meta) {
       // Transparently redirect libmpv to the raw URL instead of failing with 502!
+      this.diag('warn', `Proxy ${state.id} metadata unavailable -> 302 redirect to raw URL`);
       res.writeHead(302, { Location: state.rawUrl });
       res.end();
       return;
     }
 
     if (!meta.acceptRanges || meta.totalSize === null) {
+      this.diag(
+        'info',
+        `Proxy ${state.id} piping direct (acceptRanges=${meta.acceptRanges}, size=${meta.totalSize ?? 'null'})`,
+      );
       await this.pipeDirect(meta.finalUrl, req, res);
       return;
     }
@@ -1116,6 +1167,7 @@ export class LocalStreamProxy {
     const totalSize = meta.totalSize;
     const parsedRange = parseRangeHeader(req.headers.range, totalSize);
     if (!parsedRange) {
+      this.diag('warn', `Proxy ${state.id} 416 invalid Range=${String(req.headers.range ?? '')}`);
       res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
       res.end();
       return;
@@ -1440,7 +1492,11 @@ export class LocalStreamProxy {
         if (!upRes.destroyed) upRes.destroy();
       });
       upRes.pipe(res);
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!controller.signal.aborted) {
+        this.diag('error', `pipeDirect failed (502): ${msg}`, finalUrl);
+      }
       if (!res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/plain' });
       }

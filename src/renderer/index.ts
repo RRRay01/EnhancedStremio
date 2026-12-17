@@ -1,3 +1,4 @@
+import { DebugCollector } from './debugCollector';
 import { EnhancedPanel } from './enhancedPanel';
 import { HomeBoardRows } from './homeBoardRows';
 import { MoreLikeThisRow } from './moreLikeThisRow';
@@ -26,6 +27,9 @@ async function bootstrap(): Promise<void> {
   }
 
   window.__seRuntimeBootstrapped = true;
+
+  const debugCollector = new DebugCollector(bridge);
+  debugCollector.install();
 
   let initialSettings;
   let initialLibrary;

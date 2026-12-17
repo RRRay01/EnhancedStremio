@@ -168,7 +168,18 @@ export class StreamingServerManager {
   private keyframeSeekFixActive = false;
   private lastError: string | undefined;
 
-  constructor(private readonly userDataDir?: string) {}
+  constructor(
+    private readonly userDataDir?: string,
+    private readonly onDiagnosticLog?: (
+      level: 'error' | 'warn' | 'info' | 'debug',
+      message: string,
+      details?: string,
+    ) => void,
+  ) {}
+
+  private diag(level: 'error' | 'warn' | 'info' | 'debug', message: string, details?: string): void {
+    this.onDiagnosticLog?.(level, message, details);
+  }
 
   /**
    * Reads Stremio Server settings and applies safe high-quality & high-speed defaults
@@ -231,6 +242,11 @@ export class StreamingServerManager {
     if (initial.online) {
       const profile = await this.syncSafeTranscodeProfile();
       const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
+      this.diag(
+        'info',
+        `Streaming server online (${managed ? 'managed' : 'reused external'})`,
+        `profile=${profile ?? 'default'} seekFix=${managed && this.keyframeSeekFixActive}`,
+      );
       return {
         ...initial,
         managedByApp: managed,
@@ -245,6 +261,7 @@ export class StreamingServerManager {
     this.installPaths = install;
     if (!install) {
       this.lastError = 'Local Stremio server.js / stremio-runtime.exe not found.';
+      this.diag('warn', this.lastError);
       return {
         ...initial,
         managedByApp: false,
@@ -278,13 +295,22 @@ export class StreamingServerManager {
         });
 
         this.keyframeSeekFixActive = Boolean(hookPath);
+        this.diag(
+          'info',
+          `Spawned streaming server (hook=${Boolean(hookPath)})`,
+          `dir=${install.installDir} runtime=${install.runtimePath}`,
+        );
 
         proc.stderr?.on('data', (chunk: Buffer) => {
           const text = chunk.toString('utf8').trim();
-          if (text) this.lastError = text.slice(0, 240);
+          if (text) {
+            this.lastError = text.slice(0, 240);
+            this.diag('warn', `Server stderr: ${this.lastError}`);
+          }
         });
 
-        proc.on('exit', () => {
+        proc.on('exit', (code, signal) => {
+          this.diag('warn', `Streaming server exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`);
           if (this.child === proc) {
             this.child = null;
             this.keyframeSeekFixActive = false;
@@ -293,6 +319,7 @@ export class StreamingServerManager {
 
         proc.on('error', (err) => {
           this.lastError = err.message;
+          this.diag('error', `Streaming server process error: ${err.message}`);
           if (this.child === proc) {
             this.child = null;
             this.keyframeSeekFixActive = false;
@@ -304,6 +331,7 @@ export class StreamingServerManager {
       } catch (err) {
         this.keyframeSeekFixActive = false;
         this.lastError = err instanceof Error ? err.message : String(err);
+        this.diag('error', `Failed to spawn streaming server: ${this.lastError}`);
         return false;
       }
     };
@@ -341,6 +369,11 @@ export class StreamingServerManager {
       if (status.online) {
         const profile = await this.syncSafeTranscodeProfile();
         const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
+        this.diag(
+          'info',
+          `Streaming server ready on 127.0.0.1:11470`,
+          `managed=${managed} profile=${profile ?? 'default'} seekFix=${managed && this.keyframeSeekFixActive}`,
+        );
         return {
           ...status,
           managedByApp: managed,
@@ -352,6 +385,7 @@ export class StreamingServerManager {
       await new Promise((r) => setTimeout(r, 250));
     }
 
+    this.diag('error', this.lastError ?? 'Timed out waiting for local streaming server to start.');
     return {
       online: false,
       url: 'http://127.0.0.1:11470',

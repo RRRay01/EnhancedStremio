@@ -5,6 +5,9 @@ import type {
   AnimeUpscalePreset,
   AppSettings,
   BundledFontPayload,
+  DebugDiagnosticsSnapshot,
+  DebugLogLevel,
+  DebugOptionsPatch,
   DownloadStartRequest,
   ExtensionKind,
   SkipLookupRequest,
@@ -25,6 +28,7 @@ import {
 } from './localStremioImporter';
 import { MpvController } from './mpvController';
 import { NextEpisodePreloader } from './nextEpisodePreloader';
+import { PlaybackDiagnostics } from './playbackDiagnostics';
 import { RecommendationService } from './recommendationService';
 import { SettingsStore } from './settingsStore';
 import { SkipSegmentService } from './skipSegmentService';
@@ -145,6 +149,7 @@ let recommendationService: RecommendationService | null = null;
 let subtitleSyncService: SubtitleSyncService | null = null;
 let watchPartyService: WatchPartyService | null = null;
 let downloadService: DownloadService | null = null;
+let playbackDiagnostics: PlaybackDiagnostics | null = null;
 let pendingWatchPartyInviteCode: string | null = null;
 let hasAttemptedInitialHydration = false;
 
@@ -1020,6 +1025,139 @@ function registerIpcHandlers(
       await watchPartyService?.publishPlaybackState(state);
     },
   );
+
+  // Playback Diagnostics & Debugging Tools
+  const buildDebugSnapshot = async (includeServerProbe = false): Promise<DebugDiagnosticsSnapshot> => {
+    const settings = settingsStore.get();
+    const serverStatus = includeServerProbe
+      ? await serverManager.getStatus().catch(() => null)
+      : null;
+    return {
+      generatedAt: Date.now(),
+      appVersion: app.getVersion(),
+      electronVersion: process.versions.electron ?? 'unknown',
+      platform: process.platform,
+      arch: process.arch,
+      useLibmpv: settings.player.useLibmpv,
+      hardwareDecoding: settings.player.hardwareDecoding,
+      bypassLocalProxy: playbackDiagnostics?.isBypassLocalProxy() ?? false,
+      verboseMpvLogs: playbackDiagnostics?.isVerboseMpvLogs() ?? false,
+      proxyPort: localStreamProxy?.getPort() ?? 0,
+      logFilePath: playbackDiagnostics?.getLogFilePath() ?? null,
+      mpvStatus: mpvController?.getStatus() ?? {
+        available: false,
+        enabled: settings.player.useLibmpv,
+        initialized: false,
+      },
+      mpvProps: mpvController?.getDiagnosticProps() ?? {},
+      serverStatus,
+      entries: playbackDiagnostics?.getEntries() ?? [],
+    };
+  };
+
+  ipcMain.handle('se:debug:getSnapshot', async (event) => {
+    assertMainWindowSender(event);
+    return buildDebugSnapshot(true);
+  });
+
+  ipcMain.handle('se:debug:setOptions', async (event, patch: DebugOptionsPatch) => {
+    assertMainWindowSender(event);
+    if (patch && typeof patch.bypassLocalProxy === 'boolean') {
+      playbackDiagnostics?.setBypassLocalProxy(patch.bypassLocalProxy);
+    }
+    if (patch && typeof patch.verboseMpvLogs === 'boolean') {
+      playbackDiagnostics?.setVerboseMpvLogs(patch.verboseMpvLogs);
+      mpvController?.setVerboseLogging(patch.verboseMpvLogs);
+    }
+    return buildDebugSnapshot(false);
+  });
+
+  ipcMain.handle('se:debug:clear', (event) => {
+    assertMainWindowSender(event);
+    playbackDiagnostics?.clear();
+  });
+
+  ipcMain.handle('se:debug:runHealthCheck', async (event) => {
+    assertMainWindowSender(event);
+    playbackDiagnostics?.log('system', 'info', '--- Running Playback Health Check ---');
+
+    // 1. Check libmpv status & live properties
+    const mpvStatus = mpvController?.getStatus();
+    const mpvProps = mpvController?.getDiagnosticProps() ?? {};
+    playbackDiagnostics?.log(
+      'mpv',
+      mpvStatus?.initialized ? 'info' : 'error',
+      `HealthCheck libmpv: available=${Boolean(mpvStatus?.available)} initialized=${Boolean(mpvStatus?.initialized)} version=${mpvStatus?.mpvVersion ?? 'n/a'}`,
+      `vo=${mpvProps['vo-configured'] ?? 'n/a'} hwdec=${mpvProps['hwdec-current'] ?? 'n/a'} idle=${mpvProps['idle-active'] ?? 'n/a'} error=${mpvStatus?.error ?? 'none'}`,
+    );
+
+    // 2. Check LocalStreamProxy loopback reachability
+    const proxyPort = localStreamProxy?.getPort() ?? 0;
+    if (proxyPort > 0) {
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 2000);
+        try {
+          const res = await fetch(`http://127.0.0.1:${proxyPort}/health`, { signal: ctrl.signal });
+          const body = await res.text();
+          playbackDiagnostics?.log(
+            'proxy',
+            res.ok ? 'info' : 'error',
+            `HealthCheck LocalStreamProxy HTTP ${res.status} on 127.0.0.1:${proxyPort}`,
+            body.slice(0, 180),
+          );
+        } finally {
+          clearTimeout(t);
+        }
+      } catch (err) {
+        playbackDiagnostics?.log(
+          'proxy',
+          'error',
+          `HealthCheck LocalStreamProxy failed on 127.0.0.1:${proxyPort}`,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    } else {
+      playbackDiagnostics?.log('proxy', 'warn', 'HealthCheck LocalStreamProxy is offline (port=0)');
+    }
+
+    // 3. Check Stremio Streaming Server (127.0.0.1:11470)
+    const serverStatus = await serverManager.getStatus().catch(() => null);
+    playbackDiagnostics?.log(
+      'server',
+      serverStatus?.online ? 'info' : 'error',
+      `HealthCheck StreamingServer: online=${Boolean(serverStatus?.online)} managed=${Boolean(serverStatus?.managedByApp)}`,
+      `profile=${serverStatus?.transcodeProfile ?? 'default'} seekFix=${Boolean(serverStatus?.keyframeSeekFixActive)} error=${serverStatus?.error ?? 'none'}`,
+    );
+
+    return buildDebugSnapshot(true);
+  });
+
+  ipcMain.handle('se:debug:openLogFile', async (event) => {
+    assertMainWindowSender(event);
+    const logPath = playbackDiagnostics?.getLogFilePath();
+    if (!logPath) return false;
+    const err = await shell.openPath(logPath);
+    return err === '';
+  });
+
+  ipcMain.on(
+    'se:debug:logRenderer',
+    (event, level: DebugLogLevel, message: string, details?: string) => {
+      if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
+      if (typeof message !== 'string' || !message.trim()) return;
+      const safeLevel: DebugLogLevel =
+        level === 'error' || level === 'warn' || level === 'info' || level === 'debug'
+          ? level
+          : 'info';
+      playbackDiagnostics?.log(
+        'renderer',
+        safeLevel,
+        message,
+        typeof details === 'string' ? details : undefined,
+      );
+    },
+  );
 }
 
 let cachedOverlayWin32Bindings: {
@@ -1137,10 +1275,22 @@ async function createMainWindow(
       },
       resolveCachedUrl: (rawUrl) => streamUrlResolver?.getCachedFinalUrl(rawUrl) ?? null,
       wrapStreamUrl: (rawUrl) => {
+        if (playbackDiagnostics?.isBypassLocalProxy()) {
+          playbackDiagnostics.log(
+            'proxy',
+            'warn',
+            'Bypassing LocalStreamProxy (Direct Mode enabled)',
+            rawUrl,
+          );
+          return { url: rawUrl, proxied: false };
+        }
         if (localStreamProxy?.canProxyUrl(rawUrl)) {
           return { url: localStreamProxy.registerStream(rawUrl, true), proxied: true };
         }
         return { url: rawUrl, proxied: false };
+      },
+      onDiagnosticLog: (source, level, message, details) => {
+        playbackDiagnostics?.log(source, level, message, details);
       },
     },
     settings.player.useLibmpv,
@@ -1171,6 +1321,9 @@ async function createMainWindow(
       hostWin.destroy();
       hostWin = null;
     } else {
+      if (playbackDiagnostics?.isVerboseMpvLogs()) {
+        mpvController.setVerboseLogging(true);
+      }
       mpvController.setSubtitleStylePreset(settings.subtitles.stylePreset);
       mpvController.setPreferredSubLang(settings.streamPicker.preferredSubLang);
       if (!settings.player.animeUpscaleAutoForAnime && settings.player.animeUpscalePreset !== 'off') {
@@ -1178,6 +1331,13 @@ async function createMainWindow(
       }
     }
   }
+
+  playbackDiagnostics?.log(
+    'system',
+    mpvReady ? 'info' : 'warn',
+    `MainWindow mode: ${mpvReady && hostWin ? 'two-layer native libmpv' : 'single-window HTML5 fallback'}`,
+    `useLibmpv=${settings.player.useLibmpv} available=${mpvController.getStatus().available} error=${mpvController.getStatus().error ?? 'none'}`,
+  );
 
   shellWindow = hostWin;
 
@@ -1431,16 +1591,36 @@ app.on('second-instance', (_event, commandLine) => {
 if (gotLock) {
 app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData');
+  playbackDiagnostics = new PlaybackDiagnostics(userDataDir);
   const settingsStore = new SettingsStore(userDataDir);
+  const bootSettings = settingsStore.get();
+  playbackDiagnostics.log(
+    'system',
+    'info',
+    `App starting v${app.getVersion()} (Electron ${process.versions.electron ?? 'n/a'}, ${process.platform}/${process.arch})`,
+    `useLibmpv=${bootSettings.player.useLibmpv} hwdec=${bootSettings.player.hardwareDecoding}`,
+  );
   const extensionManager = new ExtensionManager(userDataDir, settingsStore);
   const skipService = new SkipSegmentService();
   const stremioDataService = new StremioDataService(userDataDir, skipService);
-  streamingServerManager = new StreamingServerManager(userDataDir);
-  localStreamProxy = new LocalStreamProxy();
+  streamingServerManager = new StreamingServerManager(userDataDir, (level, message, details) => {
+    playbackDiagnostics?.log('server', level, message, details);
+  });
+  localStreamProxy = new LocalStreamProxy({
+    onDiagnosticLog: (level, message, details) => {
+      playbackDiagnostics?.log('proxy', level, message, details);
+    },
+  });
   try {
     await localStreamProxy.start();
   } catch (err) {
     console.warn('[StremioEnhanced] LocalStreamProxy failed to start, using direct URLs:', err);
+    playbackDiagnostics.log(
+      'proxy',
+      'error',
+      'LocalStreamProxy failed to start',
+      err instanceof Error ? err.message : String(err),
+    );
   }
   streamUrlResolver = new StreamUrlResolver();
   streamPickerService = new StreamPickerService(
