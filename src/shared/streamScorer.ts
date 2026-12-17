@@ -389,9 +389,13 @@ export function parseResolution(text: string): {
 }
 
 export function parseSeeders(text: string): number | null {
-  const m = /(?:(?:👤|👥)\s*|seeders?[:\s]+|\bS:\s*)(\d{1,6})/i.exec(text);
+  const m =
+    /(?:(?:👤|👥|🌱|⬆️)\s*|seeders?[:\s]+|\bS:\s*)(\d{1,3}(?:,\d{3})+|\d{1,6})|(\d{1,3}(?:,\d{3})+|\d{1,6})\s*seeders?\b/i.exec(
+      text,
+    );
   if (!m) return null;
-  const n = Number(m[1]);
+  const raw = (m[1] ?? m[2] ?? '').replace(/,/g, '');
+  const n = Number(raw);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -650,28 +654,46 @@ export function rankStreams(
       reasons.push(hintInfo.reason ?? 'Likely Multi-Sub');
     }
 
-    // 2. Stream health: Cached debrid / instant HTTP > strong-seeder P2P >> dead/low-seeder/uncached
+    // 2. Stream health & swarm popularity: Cached debrid + high seeders > low-seeder / dead / uncached
     if (debrid.isCached) {
       score += options.preferCachedDebrid ? 420 : 180;
       reasons.push(debrid.provider === 'Direct HTTP' ? 'Direct Stream' : `Cached ${debrid.provider}`);
+      // Prioritize high-seeder releases on cached Debrid too: popular releases are faster,
+      // reliably cached, properly muxed, and match external subtitles with zero drift.
+      if (seeders !== null) {
+        if (seeders === 0) {
+          score -= 90;
+          reasons.push('0 Seeders');
+        } else if (seeders === 1) {
+          score -= 55;
+          reasons.push('1 Seeder');
+        } else if (seeders <= 4) {
+          score -= 20;
+        } else {
+          score += Math.min(280, Math.round(Math.log10(seeders + 1) * 90));
+        }
+      }
     } else if (debrid.isUncached) {
       score -= 850;
       reasons.push('Uncached');
+      if (seeders !== null && seeders >= 5) {
+        score += Math.min(120, Math.round(Math.log10(seeders + 1) * 40));
+      }
     } else if (seeders !== null) {
       if (seeders === 0) {
-        score -= 680;
+        score -= 750;
         reasons.push('0 Seeders');
       } else if (seeders === 1) {
-        score -= 460;
+        score -= 520;
         reasons.push('1 Seeder');
       } else if (seeders <= 3) {
-        score -= 300;
+        score -= 340;
         reasons.push('Low Seeders');
       } else if (seeders <= 7) {
-        score -= 130;
+        score -= 150;
         reasons.push('Low Seeders');
       } else {
-        score += Math.min(280, Math.round(Math.log10(seeders + 1) * 115));
+        score += Math.min(440, Math.round(Math.log10(seeders + 1) * 145));
       }
     } else {
       // Uncached torrent without seeder count metadata

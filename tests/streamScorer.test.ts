@@ -11,6 +11,7 @@ import {
   isDebridResolverUrl,
   isTorBoxStream,
   matchesPreferredLanguage,
+  parseSeeders,
   rankStreams,
 } from '../src/shared/streamScorer';
 import type { ProbedSubtitleTrack, StremioStreamRaw } from '../src/shared/types';
@@ -531,5 +532,58 @@ describe('streamScorer', () => {
     expect(ranked.find((r) => r.stream.url === crWebDl.url)?.subHintReason).toBe('Crunchyroll WEB-DL');
     expect(ranked.find((r) => r.stream.url === atvpWebDl.url)?.subHintReason).toBe('Apple TV+ WEB-DL');
   });
+
+  it('parses comma-formatted and emoji seeder tags and prioritizes high-seeder streams on both cached Debrid and P2P', () => {
+    expect(parseSeeders('👤 1,240 💾 3.2 GB')).toBe(1240);
+    expect(parseSeeders('🌱 450 | 2.1 GB')).toBe(450);
+    expect(parseSeeders('320 seeders · 1080p')).toBe(320);
+    expect(parseSeeders('S: 88 | 1080p')).toBe(88);
+
+    // Cached TorBox: 500-seeder 1080p MUST beat 1-seeder 4K NF WEB-DL!
+    const lowSeed4kTb: StremioStreamRaw = {
+      name: '[TB+] Torrentio 4K',
+      title: 'Movie.2025.2160p.NF.WEB-DL.HDR10.mkv\n👤 1 💾 14.0 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h1/0/low-4k.mkv',
+    };
+    const highSeed1080Tb: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.H.264.mkv\n👤 500 💾 2.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h2/0/high-1080.mkv',
+    };
+    const zeroSeed4kTb: StremioStreamRaw = {
+      name: '[TB+] Torrentio 4K',
+      title: 'Movie.2025.2160p.WEB-DL.Arabic.mkv\n👤 0 💾 12.0 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h3/0/zero-4k.mkv',
+    };
+
+    const rankedTb = rankStreams([lowSeed4kTb, zeroSeed4kTb, highSeed1080Tb], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+    expect(rankedTb[0].stream.url).toBe(highSeed1080Tb.url);
+    expect(rankedTb[0].seeders).toBe(500);
+
+    // P2P: 600-seeder 1080p beats 10-seeder 4K
+    const lowSeed4kP2p: StremioStreamRaw = {
+      name: 'Torrentio 4K',
+      title: 'Movie.2025.2160p.WEB-DL.HDR.mkv\n👤 10 💾 11.0 GB',
+      infoHash: '1111111111111111111111111111111111111112',
+      fileIdx: 0,
+    };
+    const highSeed1080P2p: StremioStreamRaw = {
+      name: 'Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.mkv\n👤 600 💾 2.4 GB',
+      infoHash: '2222222222222222222222222222222222222223',
+      fileIdx: 0,
+    };
+    const rankedP2p = rankStreams([lowSeed4kP2p, highSeed1080P2p], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+    expect(rankedP2p[0].stream.infoHash).toBe(highSeed1080P2p.infoHash);
+  });
 });
+
 

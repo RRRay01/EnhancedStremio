@@ -464,7 +464,8 @@ export class StreamPickerUI {
       parts.push(`<span class="meta-accent">${escapeHtml(item.debridProvider ?? 'Cached')}</span>`);
     } else if (item.isUncachedDebrid) {
       parts.push(`<span class="meta-warn">Uncached</span>`);
-    } else if (item.seeders !== null) {
+    }
+    if (item.seeders !== null) {
       const cls = item.seeders <= 3 ? ' class="meta-warn"' : '';
       parts.push(`<span${cls}>${item.seeders} ${item.seeders === 1 ? 'seeder' : 'seeders'}</span>`);
     }
