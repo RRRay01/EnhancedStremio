@@ -1470,9 +1470,12 @@ app.whenReady().then(async () => {
     },
   );
   recommendationService = new RecommendationService(userDataDir);
-  subtitleSyncService = new SubtitleSyncService(() => {
-    return mpvController?.getActiveMediaInfo() ?? { mediaUrl: null, hasEmbeddedSubs: false };
-  });
+  subtitleSyncService = new SubtitleSyncService(
+    () => {
+      return mpvController?.getActiveMediaInfo() ?? { mediaUrl: null, hasEmbeddedSubs: false };
+    },
+    (type) => stremioDataService.getSubtitleAddonEndpoints(type),
+  );
   watchPartyService = new WatchPartyService({
     onStateChanged: (state) => {
       if (mainWindow && !mainWindow.isDestroyed()) {

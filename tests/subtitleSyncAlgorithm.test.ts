@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { findLocalFfmpegPath, SubtitleSyncService } from '../src/main/subtitleSyncService';
 import {
+  computeMultiWindowSync,
   computeTwoWindowSync,
+  extractSpeechActivityEnvelope,
+  findBestEnvelopeSyncOffset,
   findBestSyncOffset,
   parseFfmpegSilenceDetect,
   parseSubtitleIntervals,
@@ -229,5 +232,95 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
     const extremeRes = computeTwoWindowSync(win1, win2, extremePiece, { maxOffsetSec: 30 });
     expect(extremeRes.syncMode).toBe('piecewise');
     expect(extremeRes.transform.mode).toBe('piecewise');
+  });
+
+  it('extractSpeechActivityEnvelope and computeMultiWindowSync recover +42.5s shifts and 25->23.976 fps drift from noisy 8kHz PCM', () => {
+    const sampleRate = 8000;
+    const winLenSec = 70;
+
+    // Synthesize 8kHz mono PCM with continuous background music (-26 dB) + speech bursts (-6 dB)
+    const synthPcmWindow = (windowStartSec: number, dialogueIntervals: TimeInterval[]): Int16Array => {
+      const totalSamples = Math.round(winLenSec * sampleRate);
+      const pcm = new Int16Array(totalSamples);
+      for (let i = 0; i < totalSamples; i++) {
+        const tLocal = i / sampleRate;
+        const tGlobal = windowStartSec + tLocal;
+        // Steady background music / ambience (260 Hz + 520 Hz at ~-26 dB)
+        let amp = 0.05 * Math.sin(2 * Math.PI * 260 * tLocal) + 0.03 * Math.sin(2 * Math.PI * 520 * tLocal);
+        // Check if inside a dialogue burst
+        for (const iv of dialogueIntervals) {
+          if (tGlobal >= iv.startSec && tGlobal <= iv.endSec) {
+            // Syllabic vocal envelope + formant harmonics at ~-6 dB
+            const syllabic = 0.65 + 0.35 * Math.sin(2 * Math.PI * 4.5 * (tGlobal - iv.startSec));
+            amp +=
+              0.42 *
+              syllabic *
+              (0.6 * Math.sin(2 * Math.PI * 420 * tLocal) + 0.4 * Math.sin(2 * Math.PI * 1150 * tLocal));
+            break;
+          }
+        }
+        pcm[i] = Math.max(-32767, Math.min(32767, Math.round(amp * 32767)));
+      }
+      return pcm;
+    };
+
+    const baseOffsets = [4.0, 9.2, 16.5, 22.8, 31.1, 39.4, 48.0, 56.2, 62.5];
+    const makeWinIntervals = (start: number): TimeInterval[] =>
+      baseOffsets.map((o, idx) => ({
+        startSec: start + o,
+        endSec: start + o + 1.8 + (idx % 3) * 0.5,
+      }));
+
+    const w1Ref = makeWinIntervals(180);
+    const w2Ref = makeWinIntervals(540);
+    const w3Ref = makeWinIntervals(960);
+    const allRef = [...w1Ref, ...w2Ref, ...w3Ref];
+
+    const env1 = extractSpeechActivityEnvelope(synthPcmWindow(180, w1Ref), sampleRate, 0.05);
+    const env2 = extractSpeechActivityEnvelope(synthPcmWindow(540, w2Ref), sampleRate, 0.05);
+    const env3 = extractSpeechActivityEnvelope(synthPcmWindow(960, w3Ref), sampleRate, 0.05);
+    expect(env1.length).toBeGreaterThan(1000);
+
+    // 1) Large +42.5s offset (subtitles 42.5s too early — far beyond old ±20s range!)
+    const early42 = allRef.map((iv) => ({
+      startSec: Math.max(0.1, iv.startSec - 42.5),
+      endSec: Math.max(0.5, iv.endSec - 42.5),
+    }));
+
+    const singleRes = findBestEnvelopeSyncOffset(env1, 180, 0.05, early42, { maxOffsetSec: 60 });
+    expect(Math.abs(singleRes.offsetSec - 42.5)).toBeLessThanOrEqual(0.2);
+    expect(singleRes.confidence).toBeGreaterThan(0.5);
+
+    const multiConstRes = computeMultiWindowSync(
+      [
+        { windowStartSec: 180, windowEndSec: 250, centerSec: 215, envelope: env1, frameStepSec: 0.05 },
+        { windowStartSec: 540, windowEndSec: 610, centerSec: 575, envelope: env2, frameStepSec: 0.05 },
+        { windowStartSec: 960, windowEndSec: 1030, centerSec: 995, envelope: env3, frameStepSec: 0.05 },
+      ],
+      early42,
+      { maxOffsetSec: 60 },
+    );
+    expect(multiConstRes.syncMode).toBe('shifted');
+    expect(Math.abs(multiConstRes.offsetSec - 42.5)).toBeLessThanOrEqual(0.2);
+    expect(multiConstRes.confidence).toBeGreaterThan(0.7);
+
+    // 2) Standard PAL/NTSC 25 -> 23.976 fps drift across 3 windows
+    const palToNtsc = 23.976 / 25;
+    const fpsDrifted = allRef.map((iv) => ({
+      startSec: iv.startSec / palToNtsc,
+      endSec: iv.endSec / palToNtsc,
+    }));
+    const multiFpsRes = computeMultiWindowSync(
+      [
+        { windowStartSec: 180, windowEndSec: 250, centerSec: 215, envelope: env1, frameStepSec: 0.05 },
+        { windowStartSec: 540, windowEndSec: 610, centerSec: 575, envelope: env2, frameStepSec: 0.05 },
+        { windowStartSec: 960, windowEndSec: 1030, centerSec: 995, envelope: env3, frameStepSec: 0.05 },
+      ],
+      fpsDrifted,
+      { maxOffsetSec: 60 },
+    );
+    expect(multiFpsRes.syncMode).toBe('fps-fixed');
+    expect(multiFpsRes.fpsLabel).toBe('25 → 23.976 fps');
+    expect(multiFpsRes.scale).toBeCloseTo(palToNtsc, 4);
   });
 });

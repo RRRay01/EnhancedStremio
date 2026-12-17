@@ -8,6 +8,7 @@ import type {
   EnhancedBridgeAPI,
   MediaContext,
   SubtitleBatchVerifyResponse,
+  SubtitleCueItem,
   VerifiedSubtitleCandidate,
 } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
@@ -48,7 +49,18 @@ function formatSyncBadge(c: VerifiedSubtitleCandidate): { text: string; kind: 'o
     const sign = c.offsetSec >= 0 ? '+' : '';
     return { text: `${sign}${c.offsetSec.toFixed(1)}s · ${pct}%`, kind: 'shift' };
   }
-  return { text: 'Unverified', kind: 'shift' };
+  return { text: 'Preview Ready', kind: 'fps' };
+}
+
+function formatClockSec(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const h = Math.floor(safe / 3600);
+  const m = Math.floor((safe % 3600) / 60);
+  const s = safe % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
 function isEditableTarget(e: KeyboardEvent): boolean {
@@ -98,6 +110,12 @@ export class SubtitleAssist {
 
   private quickSyncOpen = false;
   private currentDelaySec = 0;
+  private linePickerCues: SubtitleCueItem[] = [];
+  private linePickerLoading = false;
+  private linePickerSourceKey = '';
+  private linePickerWindowOffset = 0;
+  private visibleLinePickerCues: SubtitleCueItem[] = [];
+  private lastSyncedCueStartSec: number | null = null;
   private cachedReleaseHash = '';
   private cachedReleaseText = '';
 
@@ -299,40 +317,66 @@ export class SubtitleAssist {
           font-variant-numeric: tabular-nums;
           overflow-wrap: break-word;
         }
-        .v-preview {
-          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
-          font-size: 13.5px;
-          font-weight: 600;
-          color: var(--se-text-secondary);
+        .v-preview-row {
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          gap: 8px;
           background: var(--se-bg-canvas);
           border: 1px solid var(--se-border);
           padding: 7px 10px;
           border-radius: var(--se-radius-sm);
+        }
+        .v-preview-text {
+          flex: 1;
+          min-width: 0;
+          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
+          font-size: 13.5px;
+          font-weight: 600;
+          color: var(--se-text-secondary);
           line-height: 1.5;
           unicode-bidi: plaintext;
           text-align: start;
           overflow-wrap: break-word;
           word-break: break-word;
         }
+        .v-preview-ts {
+          font-family: var(--se-font-mono);
+          font-size: 10.5px;
+          color: var(--se-text-subtle);
+          white-space: nowrap;
+          flex-shrink: 0;
+          padding-top: 3px;
+          font-variant-numeric: tabular-nums;
+        }
+        .pop-foot {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          padding: 10px 16px;
+          border-top: 1px solid var(--se-border);
+          background: rgba(12, 15, 22, 0.72);
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+        }
 
         .tap-hud {
           position: fixed;
           left: 50%;
-          bottom: 104px;
+          bottom: 92px;
           transform: translateX(-50%) translateY(8px);
           display: flex;
-          align-items: center;
-          flex-wrap: wrap;
-          justify-content: center;
-          gap: 6px;
-          padding: 9px 12px;
+          flex-direction: column;
+          gap: 8px;
+          padding: 10px 12px;
           border-radius: var(--se-radius-md);
           background: rgba(18, 22, 31, 0.97);
           border: 1px solid var(--se-accent-border);
           box-shadow: var(--se-shadow-lg);
-          backdrop-filter: blur(12px);
+          backdrop-filter: blur(14px);
           pointer-events: none;
-          max-width: min(680px, calc(100vw - 32px));
+          width: min(650px, calc(100vw - 32px));
           color: var(--se-text);
           opacity: 0;
           visibility: hidden;
@@ -343,6 +387,13 @@ export class SubtitleAssist {
           opacity: 1;
           transform: translateX(-50%) translateY(0);
           pointer-events: auto;
+        }
+        .sync-bar {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          justify-content: center;
+          gap: 6px;
         }
         .sync-label {
           font-size: 11.5px;
@@ -374,6 +425,97 @@ export class SubtitleAssist {
           height: 18px;
           background: var(--se-border-strong);
           margin: 0 2px;
+        }
+        .line-picker {
+          border-top: 1px solid var(--se-border);
+          padding-top: 8px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .line-picker-head {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+        }
+        .line-picker-actions {
+          display: flex;
+          align-items: center;
+          gap: 5px;
+          flex-shrink: 0;
+        }
+        .line-list {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          max-height: 210px;
+          overflow-y: auto;
+        }
+        .line-item {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          gap: 9px;
+          padding: 7px 10px;
+          border-radius: var(--se-radius-sm);
+          border: 1px solid var(--se-border);
+          background: var(--se-bg-canvas);
+          color: var(--se-text);
+          cursor: pointer;
+          text-align: start;
+          transition: background 130ms var(--se-ease), border-color 130ms var(--se-ease);
+        }
+        .line-item:hover {
+          background: rgba(245, 158, 11, 0.12);
+          border-color: var(--se-accent-border);
+        }
+        .line-item.synced {
+          background: rgba(34, 197, 94, 0.12);
+          border-color: rgba(134, 239, 172, 0.45);
+        }
+        .line-key {
+          font-family: var(--se-font-mono);
+          font-size: 11px;
+          font-weight: 700;
+          color: var(--se-accent-hover);
+          width: 18px;
+          height: 18px;
+          border-radius: 4px;
+          background: rgba(245, 158, 11, 0.14);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
+        }
+        .line-ts {
+          font-family: var(--se-font-mono);
+          font-size: 11px;
+          color: var(--se-text-subtle);
+          white-space: nowrap;
+          flex-shrink: 0;
+          font-variant-numeric: tabular-nums;
+        }
+        .line-text {
+          flex: 1;
+          min-width: 0;
+          font-family: "SE Cairo", "Cairo", var(--se-font-sans);
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--se-text);
+          line-height: 1.4;
+          unicode-bidi: plaintext;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .line-empty {
+          font-size: 12px;
+          color: var(--se-text-muted);
+          padding: 8px 4px;
+          text-align: center;
         }
       </style>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -482,6 +624,11 @@ export class SubtitleAssist {
     this.cachedBatchResult = null;
     this.activeVerifiedTrackId = '';
     this.currentDelaySec = 0;
+    this.linePickerCues = [];
+    this.linePickerSourceKey = '';
+    this.linePickerWindowOffset = 0;
+    this.visibleLinePickerCues = [];
+    this.lastSyncedCueStartSec = null;
     this.closePopover();
     this.closeTapHud();
     void this.bridge.mpvClearRetimedSub();
@@ -638,6 +785,17 @@ export class SubtitleAssist {
     }
   }
 
+  private getMediaAddonQueryContext(): { mediaType?: 'movie' | 'series'; videoId?: string } {
+    const m = this.currentMedia;
+    if (!m || !m.imdbId) return {};
+    const mediaType = m.type === 'series' ? 'series' : 'movie';
+    const videoId =
+      mediaType === 'series' && typeof m.season === 'number' && typeof m.episode === 'number'
+        ? `${m.imdbId}:${m.season}:${m.episode}`
+        : m.imdbId;
+    return { mediaType, videoId };
+  }
+
   private async runBatchVerification(forceRefresh: boolean): Promise<SubtitleBatchVerifyResponse | null> {
     if (!forceRefresh && this.cachedBatchMediaKey === this.currentMediaKey && this.cachedBatchResult) {
       return this.cachedBatchResult;
@@ -647,16 +805,18 @@ export class SubtitleAssist {
     const ranked = this.getRankedPreferredTracks();
     const candidates = ranked
       .filter((r) => r.track.kind === 'external' && r.track.url && /^https?:\/\//i.test(r.track.url))
-      .slice(0, 10)
+      .slice(0, 12)
       .map((r) => ({
         id: r.track.id,
         url: r.track.url!,
         lang: r.track.lang,
         origin: r.track.origin,
         label: r.track.label,
+        releaseTags: r.tags.slice(0, 3),
       }));
 
-    if (candidates.length === 0) return null;
+    const mediaQuery = this.getMediaAddonQueryContext();
+    if (candidates.length === 0 && !mediaQuery.videoId) return null;
 
     const targetKey = this.currentMediaKey;
     this.batchVerifying = true;
@@ -668,6 +828,8 @@ export class SubtitleAssist {
         currentTimeSec: snap.currentTime,
         durationSec: snap.duration > 0 ? snap.duration : undefined,
         preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
+        mediaType: mediaQuery.mediaType,
+        videoId: mediaQuery.videoId,
       });
       if (this.currentMediaKey === targetKey) {
         this.cachedBatchMediaKey = targetKey;
@@ -684,15 +846,31 @@ export class SubtitleAssist {
 
   async applyVerifiedCandidate(candidate: VerifiedSubtitleCandidate): Promise<void> {
     this.activeVerifiedTrackId = candidate.trackId;
-    if (candidate.needsRetimedVtt && candidate.retimedVttUrl && this.settings.player.useLibmpv) {
+    this.linePickerSourceKey = '';
+
+    const knownTracks = this.subtitleFixer.getAvailableSubtitleTracks();
+    const existsInStremio = knownTracks.some(
+      (t) => t.kind === 'external' && t.id === candidate.trackId,
+    );
+    const loadDirectlyInMpv =
+      this.settings.player.useLibmpv &&
+      ((candidate.needsRetimedVtt && Boolean(candidate.retimedVttUrl)) || !existsInStremio);
+
+    if (loadDirectlyInMpv) {
+      const subTargetUrl = candidate.retimedVttUrl || candidate.url;
       const res = await this.bridge.mpvLoadRetimedSub(
-        candidate.retimedVttUrl,
+        subTargetUrl,
         `${candidate.origin} (Enhanced)`,
       );
       if (res.ok) {
         this.subtitleFixer.disableExternalStremioSubtitle();
       }
-      this.currentDelaySec = 0;
+      if (!candidate.retimedVttUrl && candidate.offsetSec !== 0) {
+        void this.bridge.mpvSetSubDelay(candidate.offsetSec);
+        this.currentDelaySec = candidate.offsetSec;
+      } else {
+        this.currentDelaySec = 0;
+      }
     } else {
       await this.bridge.mpvClearRetimedSub();
       this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
@@ -720,6 +898,9 @@ export class SubtitleAssist {
       true,
     );
     if (this.popoverOpen) this.renderPopover();
+    if (this.quickSyncOpen) {
+      void this.loadLinePickerCues(true, candidate.url);
+    }
   }
 
   toggleVerifiedPicker(): void {
@@ -730,7 +911,11 @@ export class SubtitleAssist {
     }
     this.popoverEl.classList.add('open');
     this.renderPopover();
-    if (this.cachedBatchMediaKey !== this.currentMediaKey || !this.cachedBatchResult) {
+    if (
+      this.cachedBatchMediaKey !== this.currentMediaKey ||
+      !this.cachedBatchResult ||
+      this.cachedBatchResult.verified.length === 0
+    ) {
       void this.runBatchVerification(true);
     }
   }
@@ -745,15 +930,17 @@ export class SubtitleAssist {
     const res = this.cachedBatchResult;
     const summaryParts: string[] = [];
     if (res) {
+      if (res.method === 'embedded-reference') summaryParts.push('Matched to embedded track');
+      else if (res.method === 'audio-voice') summaryParts.push('Matched to speech audio');
       if (res.duplicatesCollapsed > 0) summaryParts.push(`${res.duplicatesCollapsed} duplicates hidden`);
       if (res.filteredOut > 0) summaryParts.push(`${res.filteredOut} invalid filtered`);
     }
 
     let bodyHtml = '';
-    if (this.batchVerifying && !res) {
-      bodyHtml = `<div style="padding:20px 8px; text-align:center; color:var(--se-text-muted); font-size:12.5px;">Verifying top 10 external subtitles in parallel...</div>`;
+    if (this.batchVerifying && (!res || res.verified.length === 0)) {
+      bodyHtml = `<div style="padding:20px 8px; text-align:center; color:var(--se-text-muted); font-size:12.5px;">Checking external subtitles, previews & speech timing...</div>`;
     } else if (!res || res.verified.length === 0) {
-      bodyHtml = `<div style="padding:14px 4px; color:var(--se-text-muted); font-size:12.5px;">${escapeHtml(res?.message || 'No verified external subtitles found for this video. Use Sync ± (Shift+S) or [ / ] to nudge timing.')}</div>`;
+      bodyHtml = `<div style="padding:14px 4px; color:var(--se-text-muted); font-size:12.5px;">${escapeHtml(res?.message || 'No external subtitles available for this title yet. Wait a second for subtitle addons to load, then click Refresh.')}</div>`;
     } else {
       bodyHtml = res.verified
         .map((c, idx) => {
@@ -761,21 +948,26 @@ export class SubtitleAssist {
           const statusCls =
             badge.kind === 'ok' ? 'ok' : badge.kind === 'fps' ? 'info' : 'warn';
           const active = c.trackId === this.activeVerifiedTrackId;
+          const tagBadges = (c.releaseTags ?? [])
+            .filter((t) => t !== 'Embedded')
+            .slice(0, 2)
+            .map((t) => `<span style="color:var(--se-text-subtle);">${escapeHtml(t)}</span>`)
+            .join(' · ');
           return `
             <div class="v-row">
               <div class="v-top">
                 <div style="min-width:0; flex:1;">
                   <div class="v-name"><span class="se-mono" style="color:var(--se-text-muted);">#${idx + 1}</span> ${escapeHtml(c.origin)}</div>
                   <div class="v-meta">
-                    <span class="se-status ${statusCls}">${escapeHtml(badge.text)}</span>${c.encodingRepaired ? ' · <span class="se-status info">CP1256 Repaired</span>' : ''}
+                    <span class="se-status ${statusCls}">${escapeHtml(badge.text)}</span>${tagBadges ? ` · ${tagBadges}` : ''}${c.encodingRepaired ? ' · <span class="se-status info">CP1256 Repaired</span>' : ''}
                   </div>
                 </div>
                 <button class="btn ${active ? 'primary' : ''}" data-use-verified="${idx}">${active ? 'Active' : 'Use'}</button>
               </div>
               ${
                 c.previewLine
-                  ? `<div class="v-preview" dir="auto">${escapeHtml(c.previewLine)}</div>`
-                  : `<div style="font-size:11.5px; color:var(--se-text-subtle);">${c.cueCount} cues</div>`
+                  ? `<div class="v-preview-row"><div class="v-preview-text" dir="auto">${escapeHtml(c.previewLine)}</div>${typeof c.previewTimestampSec === 'number' ? `<span class="v-preview-ts">${escapeHtml(formatClockSec(c.previewTimestampSec))}</span>` : ''}</div>`
+                  : `<div style="font-size:11.5px; color:var(--se-text-subtle);">${c.cueCount} dialogue cues</div>`
               }
             </div>
           `;
@@ -783,11 +975,12 @@ export class SubtitleAssist {
         .join('');
     }
 
+    const showLineSyncFooter = Boolean(res && res.verified.length > 0);
     this.popoverEl.innerHTML = `
       <div class="pop-head">
         <div>
-          <div class="pop-title">Verified Subtitles · Top ${res?.verified.length ?? 5}</div>
-          <div class="pop-sub">${escapeHtml(summaryParts.join(' · ') || 'Ranked by timing alignment and release match')}</div>
+          <div class="pop-title">Top ${res?.verified.length || 5} External Subtitles</div>
+          <div class="pop-sub">${escapeHtml(summaryParts.join(' · ') || 'Live dialogue previews & timing alignment')}</div>
         </div>
         <div style="display:flex; gap:6px;">
           <button class="btn" id="pop-refresh" ${this.batchVerifying ? 'disabled' : ''}>${this.batchVerifying ? 'Checking...' : 'Refresh'}</button>
@@ -795,11 +988,25 @@ export class SubtitleAssist {
         </div>
       </div>
       <div class="pop-body">${bodyHtml}</div>
+      ${
+        showLineSyncFooter
+          ? `<div class="pop-foot">
+              <span>Off by a second? Click the spoken line to lock timing.</span>
+              <button class="btn" id="pop-line-sync">Line Sync (Shift+S)</button>
+            </div>`
+          : ''
+      }
     `;
 
     this.popoverEl.querySelector('#pop-close')?.addEventListener('click', () => this.closePopover());
     this.popoverEl.querySelector('#pop-refresh')?.addEventListener('click', () => {
       void this.runBatchVerification(true);
+    });
+    this.popoverEl.querySelector('#pop-line-sync')?.addEventListener('click', () => {
+      this.closePopover();
+      if (!this.quickSyncOpen) {
+        void this.triggerTapToSync();
+      }
     });
     for (const btn of Array.from(this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-use-verified]'))) {
       btn.addEventListener('click', () => {
@@ -814,6 +1021,81 @@ export class SubtitleAssist {
     }
   }
 
+  private async loadLinePickerCues(force = false, overrideUrl?: string): Promise<void> {
+    const activeVerified = this.cachedBatchResult?.verified.find(
+      (v) => v.trackId === this.activeVerifiedTrackId,
+    );
+    const subUrl =
+      overrideUrl ||
+      this.subtitleFixer.getActiveExternalSubtitleUrl() ||
+      activeVerified?.url ||
+      undefined;
+    const subText = this.subtitleFixer.getCapturedSubtitleText() || undefined;
+    const sourceKey = `${this.currentMediaKey}|${subUrl ?? ''}|${subText ? subText.length : 0}`;
+
+    if (!force && this.linePickerSourceKey === sourceKey && this.linePickerCues.length > 0) {
+      if (this.quickSyncOpen) this.renderQuickSyncHud();
+      return;
+    }
+
+    this.linePickerLoading = true;
+    if (this.quickSyncOpen) this.renderQuickSyncHud();
+
+    try {
+      const cues = await this.bridge.getSubtitleCueList({
+        subtitleUrl: subUrl,
+        subtitleText: subText,
+      });
+      this.linePickerSourceKey = sourceKey;
+      this.linePickerCues = cues.filter((c) => c.text.trim().length > 0);
+      this.linePickerWindowOffset = 0;
+    } catch {
+      this.linePickerCues = [];
+    } finally {
+      this.linePickerLoading = false;
+      if (this.quickSyncOpen) this.renderQuickSyncHud();
+    }
+  }
+
+  private getNearbyPickerCues(): SubtitleCueItem[] {
+    if (this.linePickerCues.length === 0) return [];
+    const nowVideoSec = this.tracker.getSnapshot().currentTime;
+    // Search around the unshifted subtitle timestamp that corresponds to the current playback time
+    const targetSubSec = Math.max(0, nowVideoSec - this.currentDelaySec);
+
+    let nearestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.linePickerCues.length; i++) {
+      const d = Math.abs(this.linePickerCues[i].startSec - targetSubSec);
+      if (d < bestDist) {
+        bestDist = d;
+        nearestIdx = i;
+      }
+    }
+
+    const windowSize = 5;
+    const shiftedCenter = nearestIdx + this.linePickerWindowOffset * 4;
+    const maxStart = Math.max(0, this.linePickerCues.length - windowSize);
+    const startIdx = Math.max(0, Math.min(maxStart, shiftedCenter - 2));
+    return this.linePickerCues.slice(startIdx, startIdx + windowSize);
+  }
+
+  private syncToCue(cue: SubtitleCueItem): void {
+    const nowVideoSec = this.tracker.getSnapshot().currentTime;
+    const exactDelay = nowVideoSec - cue.startSec;
+    this.lastSyncedCueStartSec = cue.startSec;
+    this.linePickerWindowOffset = 0;
+    this.applyLiveDelaySec(exactDelay, false);
+    const sign = this.currentDelaySec >= 0 ? '+' : '';
+    this.showToast(
+      'Synced to Line',
+      `${sign}${this.currentDelaySec.toFixed(2)}s · ${cue.text.slice(0, 44)}`,
+      false,
+      false,
+      false,
+    );
+  }
+
   async triggerTapToSync(): Promise<void> {
     if (!this.tracker.getSnapshot().isPlayerRoute) return;
     if (this.quickSyncOpen) {
@@ -821,12 +1103,14 @@ export class SubtitleAssist {
       return;
     }
     this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+    this.linePickerWindowOffset = 0;
     this.quickSyncOpen = true;
     this.renderQuickSyncHud();
+    void this.loadLinePickerCues(false);
   }
 
   private applyLiveDelaySec(nextDelaySec: number, showToastFeedback = false): void {
-    const clean = Math.max(-60, Math.min(60, Math.round(nextDelaySec * 100) / 100));
+    const clean = Math.max(-120, Math.min(120, Math.round(nextDelaySec * 100) / 100));
     this.currentDelaySec = Object.is(clean, -0) ? 0 : clean;
     void this.bridge.mpvClearRetimedSub();
     const applied = this.subtitleFixer.setExternalSubtitleDelaySec(this.currentDelaySec);
@@ -844,6 +1128,7 @@ export class SubtitleAssist {
 
   private closeTapHud(): void {
     this.quickSyncOpen = false;
+    this.visibleLinePickerCues = [];
     this.tapHudEl.classList.remove('open');
   }
 
@@ -854,20 +1139,59 @@ export class SubtitleAssist {
     }
     const sign = this.currentDelaySec > 0 ? '+' : '';
     const formatted = `${sign}${this.currentDelaySec.toFixed(2)}s`;
+    const nearby = this.getNearbyPickerCues();
+    this.visibleLinePickerCues = nearby;
+
+    let linesHtml = '';
+    if (this.linePickerLoading && nearby.length === 0) {
+      linesHtml = `<div class="line-empty">Loading nearby dialogue lines...</div>`;
+    } else if (nearby.length === 0) {
+      linesHtml = `<div class="line-empty">Select an external subtitle (or open Top 5) to use 1-click line sync.</div>`;
+    } else {
+      linesHtml = `<div class="line-list">${nearby
+        .map((cue, idx) => {
+          const isSynced =
+            this.lastSyncedCueStartSec !== null &&
+            Math.abs(cue.startSec - this.lastSyncedCueStartSec) < 0.01;
+          return `
+            <button type="button" class="line-item ${isSynced ? 'synced' : ''}" data-sync-line="${idx}" title="Click right as this line is spoken (or press ${idx + 1})">
+              <span class="line-key">${idx + 1}</span>
+              <span class="line-ts">${escapeHtml(formatClockSec(cue.startSec))}</span>
+              <span class="line-text" dir="auto">${escapeHtml(cue.text.replace(/\s+/g, ' ').trim())}</span>
+            </button>
+          `;
+        })
+        .join('')}</div>`;
+    }
+
     this.tapHudEl.classList.add('open');
     this.tapHudEl.innerHTML = `
-      <span class="sync-label">Sub Sync</span>
-      <button class="btn" data-nudge="-1" title="Earlier by 1.0s">-1s</button>
-      <button class="btn" data-nudge="-0.25" title="Earlier by 0.25s ([)">-0.25s</button>
-      <button class="btn" data-nudge="-0.1" title="Earlier by 0.1s">-0.1s</button>
-      <button class="sync-val" id="sync-reset" title="Click to reset delay to 0.00s">${escapeHtml(formatted)}</button>
-      <button class="btn" data-nudge="0.1" title="Later by 0.1s">+0.1s</button>
-      <button class="btn" data-nudge="0.25" title="Later by 0.25s (])">+0.25s</button>
-      <button class="btn" data-nudge="1" title="Later by 1.0s">+1s</button>
-      <span class="sync-sep" aria-hidden="true"></span>
-      <button class="btn primary" id="sync-auto" title="Auto-align subtitles to audio">Auto</button>
-      <button class="btn" id="tap-close" aria-label="Close">${SE_ICONS.close}</button>
+      <div class="sync-bar">
+        <span class="sync-label">Sub Sync</span>
+        <button class="btn" data-nudge="-1" title="Earlier by 1.0s">-1s</button>
+        <button class="btn" data-nudge="-0.25" title="Earlier by 0.25s ([)">-0.25s</button>
+        <button class="btn" data-nudge="-0.1" title="Earlier by 0.1s">-0.1s</button>
+        <button class="sync-val" id="sync-reset" title="Click to reset delay to 0.00s">${escapeHtml(formatted)}</button>
+        <button class="btn" data-nudge="0.1" title="Later by 0.1s">+0.1s</button>
+        <button class="btn" data-nudge="0.25" title="Later by 0.25s (])">+0.25s</button>
+        <button class="btn" data-nudge="1" title="Later by 1.0s">+1s</button>
+        <span class="sync-sep" aria-hidden="true"></span>
+        <button class="btn primary" id="sync-auto" title="Auto-align subtitles to speech audio">Auto-Sync</button>
+        <button class="btn" id="tap-close" aria-label="Close">${SE_ICONS.close}</button>
+      </div>
+      <div class="line-picker">
+        <div class="line-picker-head">
+          <span>1-Click Line Sync · Click the line you just heard (keys 1–5)</span>
+          <div class="line-picker-actions">
+            <button class="btn" id="line-earlier" title="Show earlier lines">Earlier</button>
+            <button class="btn" id="line-later" title="Show later lines">Later</button>
+            <button class="btn" id="line-reload" title="Refresh lines around current time">Now</button>
+          </div>
+        </div>
+        ${linesHtml}
+      </div>
     `;
+
     for (const btn of Array.from(this.tapHudEl.querySelectorAll<HTMLButtonElement>('[data-nudge]'))) {
       btn.addEventListener('click', () => {
         const delta = Number(btn.dataset.nudge);
@@ -877,6 +1201,7 @@ export class SubtitleAssist {
       });
     }
     this.tapHudEl.querySelector('#sync-reset')?.addEventListener('click', () => {
+      this.lastSyncedCueStartSec = null;
       this.applyLiveDelaySec(0);
     });
     this.tapHudEl.querySelector('#sync-auto')?.addEventListener('click', () => {
@@ -887,6 +1212,27 @@ export class SubtitleAssist {
         });
       }
     });
+    this.tapHudEl.querySelector('#line-earlier')?.addEventListener('click', () => {
+      this.linePickerWindowOffset -= 1;
+      this.renderQuickSyncHud();
+    });
+    this.tapHudEl.querySelector('#line-later')?.addEventListener('click', () => {
+      this.linePickerWindowOffset += 1;
+      this.renderQuickSyncHud();
+    });
+    this.tapHudEl.querySelector('#line-reload')?.addEventListener('click', () => {
+      this.linePickerWindowOffset = 0;
+      void this.loadLinePickerCues(true);
+    });
+    for (const btn of Array.from(this.tapHudEl.querySelectorAll<HTMLButtonElement>('[data-sync-line]'))) {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.dataset.syncLine);
+        const cue = this.visibleLinePickerCues[idx];
+        if (cue) {
+          this.syncToCue(cue);
+        }
+      });
+    }
     this.tapHudEl.querySelector('#tap-close')?.addEventListener('click', () => this.closeTapHud());
   }
 
@@ -1161,6 +1507,24 @@ export class SubtitleAssist {
       const delta = e.key === '[' ? -0.25 : 0.25;
       this.applyLiveDelaySec(this.currentDelaySec + delta, !this.quickSyncOpen);
       return;
+    }
+
+    if (
+      this.quickSyncOpen &&
+      !e.ctrlKey &&
+      !e.shiftKey &&
+      !e.altKey &&
+      !e.metaKey &&
+      e.key >= '1' &&
+      e.key <= '5'
+    ) {
+      const idx = Number(e.key) - 1;
+      const cue = this.visibleLinePickerCues[idx];
+      if (cue) {
+        e.preventDefault();
+        this.syncToCue(cue);
+        return;
+      }
     }
 
     if (!e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'v') {

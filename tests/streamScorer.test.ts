@@ -286,5 +286,69 @@ describe('streamScorer', () => {
 
     expect(ranked[0].stream.infoHash).toBe(p2pVerifiedAr.infoHash);
     expect(ranked[0].hasVerifiedPreferredSub).toBe(true);
+    expect(ranked[0].isHealthy).toBe(true);
+  });
+
+  it('never recommends an unprobed 1-seeder SD Multi/Arabic torrent over a probed cached 1080p stream without Arabic sub', () => {
+    const cached1080NoSub: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.DDP5.1.H264-FLUX.mkv\n💾 4.1 GB',
+      url: 'https://cdn.example/cached-1080.mkv',
+    };
+    const junkOneSeedSd: StremioStreamRaw = {
+      name: 'Torrentio 480p',
+      title: 'Movie.2025.480p.WEBRip.Multi.Arabic.Subs.mkv\n👤 1 💾 0.45 GB',
+      infoHash: 'dddddddddddddddddddddddddddddddddddddddd',
+      fileIdx: 0,
+    };
+
+    const probed = new Map<string, ProbedSubtitleTrack[]>([
+      [getStreamUniqueId(cached1080NoSub, 0), [{ language: 'eng', codec: 'subrip', isAss: false }]],
+    ]);
+
+    const ranked = rankStreams([junkOneSeedSd, cached1080NoSub], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+      probedSubtitlesById: probed,
+    });
+
+    expect(ranked[0].stream.url).toBe(cached1080NoSub.url);
+    expect(ranked[0].isHealthy).toBe(true);
+    expect(ranked[1].stream.infoHash).toBe(junkOneSeedSd.infoHash);
+    expect(ranked[1].isHealthy).toBe(false);
+    expect(ranked[0].score - ranked[1].score).toBeGreaterThan(500);
+  });
+
+  it('ranks a high-seeder 1080p torrent above a 1-seeder 720p torrent even if the 1-seeder has verified Arabic subs', () => {
+    const healthy1080: StremioStreamRaw = {
+      name: 'Torrentio 1080p',
+      title: 'Show.S01E03.1080p.WEB-DL.H264-NTb.mkv\n👤 120 💾 1.8 GB',
+      infoHash: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+      fileIdx: 0,
+    };
+    const dyingOneSeedWithSub: StremioStreamRaw = {
+      name: 'Torrentio 720p',
+      title: 'Show.S01E03.720p.WEBRip.Multi-Sub.mkv\n👤 1 💾 0.6 GB',
+      infoHash: 'ffffffffffffffffffffffffffffffffffffffff',
+      fileIdx: 0,
+    };
+
+    const probed = new Map<string, ProbedSubtitleTrack[]>([
+      [getStreamUniqueId(healthy1080, 0), [{ language: 'eng', codec: 'subrip', isAss: false }]],
+      [getStreamUniqueId(dyingOneSeedWithSub, 1), [{ language: 'ara', codec: 'subrip', isAss: false }]],
+    ]);
+
+    const ranked = rankStreams([healthy1080, dyingOneSeedWithSub], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+      probedSubtitlesById: probed,
+    });
+
+    expect(ranked[0].stream.infoHash).toBe(healthy1080.infoHash);
+    expect(ranked[0].isHealthy).toBe(true);
+    expect(ranked[1].stream.infoHash).toBe(dyingOneSeedWithSub.infoHash);
+    expect(ranked[1].isHealthy).toBe(false);
   });
 });

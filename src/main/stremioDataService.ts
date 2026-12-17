@@ -34,11 +34,11 @@ export interface StreamAddonEndpoint {
   types: string[];
 }
 
-function addonSupportsStream(resources: unknown): boolean {
+function addonSupportsResource(resources: unknown, target: string): boolean {
   if (!Array.isArray(resources)) return false;
   for (const r of resources) {
-    if (r === 'stream') return true;
-    if (r && typeof r === 'object' && (r as { name?: unknown }).name === 'stream') return true;
+    if (r === target) return true;
+    if (r && typeof r === 'object' && (r as { name?: unknown }).name === target) return true;
   }
   return false;
 }
@@ -70,7 +70,36 @@ function extractStreamAddonEndpoints(rawAddons: unknown): StreamAddonEndpoint[] 
     ) {
       continue;
     }
-    if (!addonSupportsStream(manifest.resources)) continue;
+    if (!addonSupportsResource(manifest.resources, 'stream')) continue;
+    const types = Array.isArray(manifest.types)
+      ? manifest.types.filter((t): t is string => typeof t === 'string')
+      : [];
+    results.push({ id, name, transportUrl, types });
+  }
+  return results;
+}
+
+function extractSubtitleAddonEndpoints(rawAddons: unknown): StreamAddonEndpoint[] {
+  if (!Array.isArray(rawAddons)) return [];
+  const results: StreamAddonEndpoint[] = [];
+  for (const entry of rawAddons as Array<{
+    transportUrl?: unknown;
+    manifest?: {
+      id?: unknown;
+      name?: unknown;
+      types?: unknown;
+      resources?: unknown;
+    };
+  }>) {
+    const transportUrl = typeof entry?.transportUrl === 'string' ? entry.transportUrl.trim() : '';
+    const manifest = entry?.manifest;
+    if (!transportUrl || !/^https?:\/\//i.test(transportUrl) || !manifest || typeof manifest !== 'object') {
+      continue;
+    }
+    const id = typeof manifest.id === 'string' ? manifest.id.trim() : '';
+    const name = typeof manifest.name === 'string' ? manifest.name.trim() : '';
+    if (!id || !name) continue;
+    if (!addonSupportsResource(manifest.resources, 'subtitles')) continue;
     const types = Array.isArray(manifest.types)
       ? manifest.types.filter((t): t is string => typeof t === 'string')
       : [];
@@ -109,6 +138,7 @@ export class StremioDataService {
   private snapshot: StremioLibrarySnapshot;
   private localImport: LocalStremioImportResult = { found: false, storageEntries: {}, customAddonCount: 0 };
   private streamAddonEndpoints: StreamAddonEndpoint[] = [];
+  private subtitleAddonEndpoints: StreamAddonEndpoint[] = [];
   private hydratedFromLocal = false;
   private syncSeq = 0;
 
@@ -239,6 +269,10 @@ export class StremioDataService {
     if (localEndpoints.length > 0 && this.streamAddonEndpoints.length === 0) {
       this.streamAddonEndpoints = localEndpoints;
     }
+    const localSubEndpoints = extractSubtitleAddonEndpoints(this.localImport.profile?.addons);
+    if (localSubEndpoints.length > 0 && this.subtitleAddonEndpoints.length === 0) {
+      this.subtitleAddonEndpoints = localSubEndpoints;
+    }
     return this.localImport;
   }
 
@@ -253,6 +287,21 @@ export class StremioDataService {
       }
     }
     return this.streamAddonEndpoints.filter(
+      (addon) => addon.types.length === 0 || addon.types.includes(type),
+    );
+  }
+
+  /**
+   * Main-Process-only accessor for subtitle-capable addon endpoints (used as fallback for Top 5 Subtitles).
+   */
+  getSubtitleAddonEndpoints(type: 'movie' | 'series'): StreamAddonEndpoint[] {
+    if (this.subtitleAddonEndpoints.length === 0) {
+      const localSubEndpoints = extractSubtitleAddonEndpoints(this.localImport.profile?.addons);
+      if (localSubEndpoints.length > 0) {
+        this.subtitleAddonEndpoints = localSubEndpoints;
+      }
+    }
+    return this.subtitleAddonEndpoints.filter(
       (addon) => addon.types.length === 0 || addon.types.includes(type),
     );
   }
@@ -286,12 +335,19 @@ export class StremioDataService {
     const localAddons = normalizeAddons(this.localImport.profile?.addons);
     const webEndpoints = extractStreamAddonEndpoints(options?.activeSessionAddons);
     const localEndpoints = extractStreamAddonEndpoints(this.localImport.profile?.addons);
+    const webSubEndpoints = extractSubtitleAddonEndpoints(options?.activeSessionAddons);
+    const localSubEndpoints = extractSubtitleAddonEndpoints(this.localImport.profile?.addons);
 
     const useLocalFallback = localEndpoints.length > webEndpoints.length || (webAddons.length === 0 && localAddons.length > 0);
     const fallbackAddons: StremioAddonSummary[] = useLocalFallback ? localAddons : webAddons;
     const fallbackStreamEndpoints = useLocalFallback ? localEndpoints : webEndpoints;
+    const fallbackSubEndpoints =
+      localSubEndpoints.length > webSubEndpoints.length ? localSubEndpoints : webSubEndpoints;
     if (fallbackStreamEndpoints.length > 0) {
       this.streamAddonEndpoints = fallbackStreamEndpoints;
+    }
+    if (fallbackSubEndpoints.length > 0) {
+      this.subtitleAddonEndpoints = fallbackSubEndpoints;
     }
 
     if (authKey) {
@@ -333,6 +389,10 @@ export class StremioDataService {
         const cloudStreamEndpoints = extractStreamAddonEndpoints(cloudAddonsRaw);
         if (cloudStreamEndpoints.length > 0) {
           this.streamAddonEndpoints = cloudStreamEndpoints;
+        }
+        const cloudSubEndpoints = extractSubtitleAddonEndpoints(cloudAddonsRaw);
+        if (cloudSubEndpoints.length > 0) {
+          this.subtitleAddonEndpoints = cloudSubEndpoints;
         }
         const user = normalizeUserSummary(cloudUserResp) ?? baseUser;
 

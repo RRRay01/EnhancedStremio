@@ -185,6 +185,7 @@ export class StreamPickerUI {
         }
         .meta-ok { color: var(--se-ok-text); }
         .meta-accent { color: var(--se-accent-hover); }
+        .meta-warn { color: #fca5a5; }
 
         .btn-row {
           display: flex;
@@ -451,12 +452,16 @@ export class StreamPickerUI {
 
     if (item.isCachedDebrid) {
       parts.push(`<span class="meta-accent">${escapeHtml(item.debridProvider ?? 'Cached')}</span>`);
+    } else if (item.isUncachedDebrid) {
+      parts.push(`<span class="meta-warn">Uncached</span>`);
     } else if (item.seeders !== null) {
-      parts.push(`<span>${item.seeders} seeders</span>`);
+      const cls = item.seeders <= 3 ? ' class="meta-warn"' : '';
+      parts.push(`<span${cls}>${item.seeders} ${item.seeders === 1 ? 'seeder' : 'seeders'}</span>`);
     }
 
     if (item.resolution !== 'Unknown') {
-      parts.push(`<span>${escapeHtml(item.resolution)}${item.codec ? ` ${escapeHtml(item.codec)}` : ''}</span>`);
+      const resCls = item.resolution === 'SD' ? ' class="meta-warn"' : '';
+      parts.push(`<span${resCls}>${escapeHtml(item.resolution)}${item.codec ? ` ${escapeHtml(item.codec)}` : ''}</span>`);
     }
     if (item.sizeLabel) {
       parts.push(`<span>${escapeHtml(item.sizeLabel)}</span>`);

@@ -13,12 +13,14 @@ import {
   parseSubtitleCues,
 } from '../shared/subtitleRetimer';
 import {
-  computeTwoWindowSync,
-  parseFfmpegSilenceDetect,
+  computeMultiWindowSync,
+  extractSpeechActivityEnvelope,
   parseSubtitleIntervals,
-  type SyncWindowRef,
+  type MultiWindowRef,
 } from '../shared/subtitleSyncAlgorithm';
+import { getLanguageSpec, normalizeSubtitleLanguageCode } from '../shared/streamScorer';
 import type {
+  SubtitleBatchCandidateInput,
   SubtitleBatchVerifyRequest,
   SubtitleBatchVerifyResponse,
   SubtitleCueItem,
@@ -26,6 +28,7 @@ import type {
   SubtitleSyncResult,
   VerifiedSubtitleCandidate,
 } from '../shared/types';
+import type { StreamAddonEndpoint } from './stremioDataService';
 
 export function findLocalFfmpegPath(): string | null {
   const localAppData = process.env.LOCALAPPDATA ?? '';
@@ -46,8 +49,9 @@ export function findLocalFfmpegPath(): string | null {
 const ipv4HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
 const ipv4HttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
 
-const VOICE_BAND_FILTER =
-  'highpass=f=280,lowpass=f=3200,dynaudnorm=f=150:g=15,silencedetect=n=-26dB:d=0.30';
+const PCM_SAMPLE_RATE = 8000;
+const PCM_FRAME_STEP_SEC = 0.05;
+const VOCAL_BAND_PCM_FILTER = 'highpass=f=220,lowpass=f=3400';
 
 interface DecodedSubtitleFetch {
   text: string;
@@ -184,12 +188,12 @@ async function fetchAndParseCuesWithFallback(
 
 const MAX_FFMPEG_BUFFER_BYTES = 4 * 1024 * 1024;
 
-function runFfmpegCapture(
+function runFfmpegCaptureRaw(
   ffmpegPath: string,
   args: string[],
   timeoutMs: number,
   onChild?: (child: ChildProcess | null) => void,
-): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+): Promise<{ stdout: Buffer; stderr: string; exitCode: number | null }> {
   return new Promise((resolve) => {
     const child = spawn(ffmpegPath, args, {
       windowsHide: true,
@@ -209,7 +213,7 @@ function runFfmpegCapture(
       clearTimeout(timer);
       onChild?.(null);
       resolve({
-        stdout: Buffer.concat(outChunks, outBytes).toString('utf8'),
+        stdout: Buffer.concat(outChunks, outBytes),
         stderr: Buffer.concat(errChunks, errBytes).toString('utf8'),
         exitCode: code,
       });
@@ -243,6 +247,89 @@ function runFfmpegCapture(
   });
 }
 
+async function runFfmpegCapture(
+  ffmpegPath: string,
+  args: string[],
+  timeoutMs: number,
+  onChild?: (child: ChildProcess | null) => void,
+): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+  const res = await runFfmpegCaptureRaw(ffmpegPath, args, timeoutMs, onChild);
+  return { stdout: res.stdout.toString('utf8'), stderr: res.stderr, exitCode: res.exitCode };
+}
+
+function fetchSubtitleAddonJson(rawUrl: string, timeoutMs = 2800): Promise<unknown | null> {
+  return new Promise((resolve) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl);
+    } catch {
+      resolve(null);
+      return;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      resolve(null);
+      return;
+    }
+    const isHttps = parsed.protocol === 'https:';
+    const lib = isHttps ? https : http;
+    let settled = false;
+    const done = (val: unknown | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const req = lib.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
+        headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip, deflate', 'User-Agent': 'Stremio/5.0' },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status < 200 || status >= 300) {
+          res.resume();
+          done(null);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        const MAX_JSON = 2 * 1024 * 1024;
+        res.on('data', (c: Buffer) => {
+          total += c.length;
+          if (total <= MAX_JSON) chunks.push(c);
+          else {
+            req.destroy();
+            done(null);
+          }
+        });
+        res.on('end', () => {
+          try {
+            let buf: Buffer = Buffer.concat(chunks, total);
+            const enc = String(res.headers['content-encoding'] ?? '').toLowerCase();
+            if (enc.includes('gzip') || (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b)) {
+              buf = gunzipSync(buf, { maxOutputLength: MAX_JSON * 4 });
+            } else if (enc.includes('deflate')) {
+              buf = inflateSync(buf, { maxOutputLength: MAX_JSON * 4 });
+            }
+            done(JSON.parse(buf.toString('utf8')));
+          } catch {
+            done(null);
+          }
+        });
+        res.on('error', () => done(null));
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      done(null);
+    });
+    req.on('error', () => done(null));
+    req.end();
+  });
+}
+
 export interface ActiveSyncMediaSource {
   mediaUrl: string | null;
   hasEmbeddedSubs: boolean;
@@ -256,14 +343,14 @@ export interface ActiveSyncMediaSource {
 interface CachedVideoReference {
   mediaUrl: string;
   method: 'embedded-reference' | 'audio-voice';
-  win1: SyncWindowRef;
-  win2: SyncWindowRef | null;
+  windows: MultiWindowRef[];
   extractedAt: number;
 }
 
 const MAX_REF_CACHE_ENTRIES = 8;
 const REF_CACHE_TTL_MS = 15 * 60 * 1000;
 const MAX_SERVED_VTT_ENTRIES = 24;
+const MAX_CUE_CACHE_ENTRIES = 32;
 
 export class SubtitleSyncService {
   private readonly ffmpegPath: string | null;
@@ -271,6 +358,7 @@ export class SubtitleSyncService {
   private runSeq = 0;
 
   private readonly refCache = new Map<string, CachedVideoReference>();
+  private readonly cueListCache = new Map<string, SubtitleCueItem[]>();
   private readonly sessionToken = randomBytes(16).toString('hex');
   private readonly servedVtts = new Map<string, string>();
   private vttServer: http.Server | null = null;
@@ -278,7 +366,10 @@ export class SubtitleSyncService {
   private vttServerStartPromise: Promise<number> | null = null;
   private nextVttSeq = 1;
 
-  constructor(private readonly getActiveMediaSource: () => ActiveSyncMediaSource) {
+  constructor(
+    private readonly getActiveMediaSource: () => ActiveSyncMediaSource,
+    private readonly getSubtitleAddonEndpoints?: (type: 'movie' | 'series') => StreamAddonEndpoint[],
+  ) {
     this.ffmpegPath = findLocalFfmpegPath();
   }
 
@@ -370,6 +461,7 @@ export class SubtitleSyncService {
     this.killActiveChild();
     this.servedVtts.clear();
     this.refCache.clear();
+    this.cueListCache.clear();
     if (this.vttServer) {
       try {
         this.vttServer.close();
@@ -383,6 +475,16 @@ export class SubtitleSyncService {
     ipv4HttpsAgent.destroy();
   }
 
+  private cacheCueList(url: string, cues: SubtitleCueItem[]): void {
+    this.cueListCache.delete(url);
+    this.cueListCache.set(url, cues);
+    while (this.cueListCache.size > MAX_CUE_CACHE_ENTRIES) {
+      const oldest = this.cueListCache.keys().next().value;
+      if (oldest !== undefined) this.cueListCache.delete(oldest);
+      else break;
+    }
+  }
+
   private async extractSingleWindowRef(
     mediaUrl: string,
     startSec: number,
@@ -390,7 +492,7 @@ export class SubtitleSyncService {
     useEmbeddedSub: boolean,
     embeddedSubIdx: number,
     mySeq: number,
-  ): Promise<SyncWindowRef | null> {
+  ): Promise<MultiWindowRef | null> {
     if (!this.ffmpegPath || mySeq !== this.runSeq) return null;
 
     if (useEmbeddedSub) {
@@ -432,11 +534,13 @@ export class SubtitleSyncService {
       return null;
     }
 
-    // Voice-band isolated audio speech detection
-    const audioRun = await runFfmpegCapture(
+    // Adaptive speech-energy PCM extraction: 8 kHz mono 16-bit PCM with vocal bandpass (no dynaudnorm!)
+    const pcmRun = await runFfmpegCaptureRaw(
       this.ffmpegPath,
       [
         '-nostdin',
+        '-loglevel',
+        'error',
         '-ss',
         String(startSec),
         '-i',
@@ -446,26 +550,64 @@ export class SubtitleSyncService {
         '-vn',
         '-sn',
         '-af',
-        VOICE_BAND_FILTER,
+        VOCAL_BAND_PCM_FILTER,
+        '-ac',
+        '1',
+        '-ar',
+        String(PCM_SAMPLE_RATE),
         '-f',
-        'null',
-        '-',
+        's16le',
+        'pipe:1',
       ],
-      15_000,
+      16_000,
       (child) => {
         this.trackChild(child, mySeq);
       },
     );
-    const speechIntervals = parseFfmpegSilenceDetect(audioRun.stderr, startSec, windowDurationSec);
-    if (speechIntervals.length >= 4) {
-      return {
-        intervals: speechIntervals,
-        windowStartSec: startSec,
-        windowEndSec: startSec + windowDurationSec,
-        centerSec: startSec + windowDurationSec / 2,
-      };
+
+    const sampleCount = Math.floor(pcmRun.stdout.byteLength / 2);
+    if (sampleCount < PCM_SAMPLE_RATE * 10) return null;
+
+    const pcm16 = new Int16Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      pcm16[i] = pcmRun.stdout.readInt16LE(i * 2);
     }
-    return null;
+
+    const envelope = extractSpeechActivityEnvelope(pcm16, PCM_SAMPLE_RATE, PCM_FRAME_STEP_SEC);
+    if (envelope.length < 40) return null;
+
+    const actualDuration = envelope.length * PCM_FRAME_STEP_SEC;
+    return {
+      envelope,
+      frameStepSec: PCM_FRAME_STEP_SEC,
+      windowStartSec: startSec,
+      windowEndSec: startSec + actualDuration,
+      centerSec: startSec + actualDuration / 2,
+    };
+  }
+
+  private computeWindowStarts(currentTimeSec: number, durationSec: number, windowDuration: number): number[] {
+    let w1 = Math.max(0, Math.floor(currentTimeSec - 15));
+    if (currentTimeSec < 35 && durationSec >= 300) {
+      w1 = Math.max(45, Math.floor(durationSec * 0.18));
+    }
+
+    const starts: number[] = [w1];
+    if (durationSec >= 420) {
+      const mid = Math.min(Math.floor(durationSec * 0.48), Math.floor(durationSec - windowDuration - 20));
+      const late = Math.min(Math.floor(durationSec * 0.76), Math.floor(durationSec - windowDuration - 15));
+      for (const candidate of [mid, late]) {
+        if (candidate > 0 && starts.every((s) => Math.abs(s - candidate) >= 140)) {
+          starts.push(candidate);
+        }
+      }
+    } else if (durationSec >= 300) {
+      const late = Math.min(Math.floor(durationSec * 0.7), Math.floor(durationSec - windowDuration - 10));
+      if (late > w1 + 120) {
+        starts.push(late);
+      }
+    }
+    return starts.sort((a, b) => a - b);
   }
 
   private async extractVideoReference(
@@ -481,38 +623,24 @@ export class SubtitleSyncService {
       return cached;
     }
 
-    const windowDuration = 50;
-    let w1Start = Math.max(0, Math.floor(currentTimeSec - 10));
-    if (currentTimeSec < 30 && durationSec >= 300) {
-      w1Start = Math.max(45, Math.floor(durationSec * 0.2));
-    }
-
-    const w2Start =
-      durationSec >= 360
-        ? Math.min(Math.max(w1Start + 180, Math.floor(durationSec * 0.7)), Math.floor(durationSec - 70))
-        : -1;
-    const hasW2 = w2Start > w1Start + 150;
-
-    // 1. Try embedded text subtitle reference first (run Window 1 & Window 2 in parallel!)
+    // 1. Try ANY embedded text subtitle track as an ultra-accurate timing reference first
     if (source.hasEmbeddedSubs) {
+      const subWinDur = 60;
+      const starts = this.computeWindowStarts(currentTimeSec, durationSec, subWinDur);
       const subIdx = source.embeddedSubStreamIndex ?? 0;
-      const [firstWin1, firstWin2] = await Promise.all([
-        this.extractSingleWindowRef(source.mediaUrl, w1Start, windowDuration, true, subIdx, mySeq),
-        hasW2
-          ? this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, true, subIdx, mySeq)
-          : Promise.resolve(null),
-      ]);
-      let win1 = firstWin1;
-      if (!win1 && w1Start < 180 && mySeq === this.runSeq) {
-        win1 = await this.extractSingleWindowRef(source.mediaUrl, 180, windowDuration, true, subIdx, mySeq);
+      const rawWins = await Promise.all(
+        starts.map((s) => this.extractSingleWindowRef(source.mediaUrl!, s, subWinDur, true, subIdx, mySeq)),
+      );
+      let validWins = rawWins.filter((w): w is MultiWindowRef => Boolean(w));
+      if (validWins.length === 0 && starts[0] < 180 && mySeq === this.runSeq) {
+        const retry = await this.extractSingleWindowRef(source.mediaUrl, 180, subWinDur, true, subIdx, mySeq);
+        if (retry) validWins = [retry];
       }
-      if (win1) {
-        const win2 = firstWin2 && firstWin2.windowStartSec > win1.windowStartSec + 120 ? firstWin2 : null;
+      if (validWins.length > 0) {
         const entry: CachedVideoReference = {
           mediaUrl: source.mediaUrl,
           method: 'embedded-reference',
-          win1,
-          win2,
+          windows: validWins,
           extractedAt: Date.now(),
         };
         this.putRefCache(entry);
@@ -520,26 +648,20 @@ export class SubtitleSyncService {
       }
     }
 
-    // 2. Fall back to voice-band audio isolation (run Window 1 & Window 2 in parallel!)
+    // 2. Fall back to 3-window adaptive PCM speech-energy VAD
     if (mySeq !== this.runSeq) return null;
-    const [audioWin1, audioWin2Raw] = await Promise.all([
-      this.extractSingleWindowRef(source.mediaUrl, w1Start, windowDuration, false, 0, mySeq),
-      hasW2
-        ? this.extractSingleWindowRef(source.mediaUrl, w2Start, windowDuration, false, 0, mySeq)
-        : Promise.resolve(null),
-    ]);
-    if (!audioWin1) return null;
-
-    const audioWin2 =
-      audioWin2Raw && audioWin2Raw.windowStartSec > audioWin1.windowStartSec + 120
-        ? audioWin2Raw
-        : null;
+    const audioWinDur = 75;
+    const starts = this.computeWindowStarts(currentTimeSec, durationSec, audioWinDur);
+    const rawAudioWins = await Promise.all(
+      starts.map((s) => this.extractSingleWindowRef(source.mediaUrl!, s, audioWinDur, false, 0, mySeq)),
+    );
+    const validAudioWins = rawAudioWins.filter((w): w is MultiWindowRef => Boolean(w));
+    if (validAudioWins.length === 0) return null;
 
     const entry: CachedVideoReference = {
       mediaUrl: source.mediaUrl,
       method: 'audio-voice',
-      win1: audioWin1,
-      win2: audioWin2,
+      windows: validAudioWins,
       extractedAt: Date.now(),
     };
     this.putRefCache(entry);
@@ -556,13 +678,68 @@ export class SubtitleSyncService {
     }
   }
 
+  private async fetchFallbackAddonSubtitles(
+    mediaType: 'movie' | 'series',
+    videoId: string,
+    preferredLang: string,
+  ): Promise<SubtitleBatchCandidateInput[]> {
+    if (!this.getSubtitleAddonEndpoints) return [];
+    const addons = this.getSubtitleAddonEndpoints(mediaType);
+    if (addons.length === 0) return [];
+
+    const prefSpec = getLanguageSpec(preferredLang || 'ara');
+    const results = await Promise.all(
+      addons.slice(0, 6).map(async (addon): Promise<SubtitleBatchCandidateInput[]> => {
+        const base = addon.transportUrl.replace(/\/manifest\.json(?:\?.*)?$/i, '').replace(/\/+$/, '');
+        const url = `${base}/subtitles/${encodeURIComponent(mediaType)}/${encodeURIComponent(videoId)}.json`;
+        const data = (await fetchSubtitleAddonJson(url)) as {
+          subtitles?: Array<{ id?: string; url?: string; lang?: string; label?: string }>;
+        } | null;
+        if (!data || !Array.isArray(data.subtitles)) return [];
+
+        const out: SubtitleBatchCandidateInput[] = [];
+        for (let i = 0; i < data.subtitles.length; i++) {
+          const item = data.subtitles[i];
+          if (!item || typeof item.url !== 'string' || !/^https?:\/\//i.test(item.url)) continue;
+          const normLang = normalizeSubtitleLanguageCode(item.lang, item.label);
+          if (normLang !== prefSpec.code) continue;
+          out.push({
+            id: typeof item.id === 'string' && item.id ? item.id : `addon:${addon.id}:${i}`,
+            url: item.url,
+            lang: normLang,
+            origin: addon.name,
+            label: typeof item.label === 'string' ? item.label : undefined,
+          });
+        }
+        return out;
+      }),
+    );
+
+    return results.flat();
+  }
+
   async getCueList(request: { subtitleUrl?: string; subtitleText?: string }): Promise<SubtitleCueItem[]> {
     if (typeof request.subtitleUrl === 'string' && /^https?:\/\//i.test(request.subtitleUrl)) {
+      const cached = this.cueListCache.get(request.subtitleUrl);
+      if (cached && cached.length > 0) return cached;
       const fetched = await fetchAndParseCuesWithFallback(request.subtitleUrl, 1);
-      if (fetched && fetched.cues.length > 0) return fetched.cues;
+      if (fetched && fetched.cues.length > 0) {
+        this.cacheCueList(request.subtitleUrl, fetched.cues);
+        return fetched.cues;
+      }
     }
     if (typeof request.subtitleText === 'string' && request.subtitleText.trim().length > 20) {
       return parseSubtitleCues(request.subtitleText);
+    }
+    const activeExt = this.getActiveMediaSource().externalSubUrl;
+    if (activeExt && /^https?:\/\//i.test(activeExt) && activeExt !== request.subtitleUrl) {
+      const cached = this.cueListCache.get(activeExt);
+      if (cached && cached.length > 0) return cached;
+      const fetched = await fetchAndParseCuesWithFallback(activeExt, 1);
+      if (fetched && fetched.cues.length > 0) {
+        this.cacheCueList(activeExt, fetched.cues);
+        return fetched.cues;
+      }
     }
     return [];
   }
@@ -575,22 +752,32 @@ export class SubtitleSyncService {
     this.killActiveChild();
     const source = overrideSource ?? this.getActiveMediaSource();
 
-    if (!source.mediaUrl || !this.ffmpegPath) {
-      return {
-        ok: false,
-        method: 'none',
-        verified: [],
-        duplicatesCollapsed: 0,
-        filteredOut: 0,
-        totalChecked: 0,
-        message: !source.mediaUrl ? 'No active video playing.' : 'ffmpeg.exe not found.',
-      };
+    const mergedCandidates: SubtitleBatchCandidateInput[] = [];
+    const seenUrls = new Set<string>();
+    const pushCandidate = (c: SubtitleBatchCandidateInput) => {
+      if (!c || typeof c.url !== 'string' || !/^https?:\/\//i.test(c.url)) return;
+      if (seenUrls.has(c.url)) return;
+      seenUrls.add(c.url);
+      mergedCandidates.push(c);
+    };
+
+    for (const c of request.candidates ?? []) {
+      pushCandidate(c);
     }
 
-    const candidates = (request.candidates ?? [])
-      .filter((c) => c && typeof c.url === 'string' && /^https?:\/\//i.test(c.url))
-      .slice(0, 10);
+    // If renderer found fewer than 5 external subtitle URLs, supplement directly from installed subtitle addons!
+    if (mergedCandidates.length < 5 && request.mediaType && request.videoId) {
+      const addonSubs = await this.fetchFallbackAddonSubtitles(
+        request.mediaType,
+        request.videoId,
+        request.preferredLang || 'ara',
+      );
+      for (const c of addonSubs) {
+        pushCandidate(c);
+      }
+    }
 
+    const candidates = mergedCandidates.slice(0, 12);
     if (candidates.length === 0) {
       return {
         ok: false,
@@ -599,7 +786,7 @@ export class SubtitleSyncService {
         duplicatesCollapsed: 0,
         filteredOut: 0,
         totalChecked: 0,
-        message: 'No external subtitle URLs to verify.',
+        message: 'No external subtitles were returned by your installed subtitle addons for this title.',
       };
     }
 
@@ -611,11 +798,14 @@ export class SubtitleSyncService {
         ? (request.durationSec as number)
         : (source.durationSec ?? 0);
 
-    // Run video reference extraction IN PARALLEL with fetching up to 10 external subtitles!
-    const refPromise = this.extractVideoReference(source, current, durationSec, mySeq);
+    // Run video reference extraction IN PARALLEL with fetching up to 12 external subtitles!
+    const refPromise =
+      source.mediaUrl && this.ffmpegPath
+        ? this.extractVideoReference(source, current, durationSec, mySeq)
+        : Promise.resolve(null);
 
     interface FetchedCandidate {
-      cand: (typeof candidates)[number];
+      cand: SubtitleBatchCandidateInput;
       cues: SubtitleCueItem[];
       encodingRepaired: boolean;
       hash: string;
@@ -637,6 +827,7 @@ export class SubtitleSyncService {
             continue;
           }
         }
+        this.cacheCueList(cand.url, parsed.cues);
         fetchedList[idx] = {
           cand,
           cues: parsed.cues,
@@ -682,7 +873,7 @@ export class SubtitleSyncService {
       uniqueCandidates.push(item);
     }
 
-    if (!videoRef || uniqueCandidates.length === 0) {
+    if (uniqueCandidates.length === 0) {
       return {
         ok: false,
         method: videoRef?.method ?? 'none',
@@ -690,43 +881,51 @@ export class SubtitleSyncService {
         duplicatesCollapsed,
         filteredOut,
         totalChecked: candidates.length,
-        message:
-          uniqueCandidates.length === 0
-            ? 'All candidate subtitles were empty or mismatched.'
-            : 'Could not extract video reference.',
+        message: 'All fetched external subtitles were empty, unreadable, or mismatched duration.',
       };
-    }
-
-    const stepSec = videoRef.method === 'embedded-reference' ? 0.05 : 0.1;
-    const maxOffsetSec = videoRef.method === 'embedded-reference' ? 30 : 20;
-
-    interface ScoredItem {
-      item: FetchedCandidate;
-      sync: ReturnType<typeof computeTwoWindowSync>;
-      rankScore: number;
     }
 
     const preferArabic = /^(?:ar|ara|arb)/i.test(request.preferredLang || '');
 
-    const scored: ScoredItem[] = uniqueCandidates.map((item) => {
-      const sync = computeTwoWindowSync(videoRef.win1, videoRef.win2, item.cues, {
-        stepSec,
-        maxOffsetSec,
-      });
+    interface ScoredItem {
+      item: FetchedCandidate;
+      sync: ReturnType<typeof computeMultiWindowSync>;
+      rankScore: number;
+    }
+
+    const scored: ScoredItem[] = uniqueCandidates.map((item, origIdx) => {
+      const sync = videoRef
+        ? computeMultiWindowSync(videoRef.windows, item.cues, {
+            stepSec: 0.05,
+            maxOffsetSec: 60,
+          })
+        : {
+            transform: { mode: 'shifted' as const, offsetSec: 0 },
+            syncMode: 'unverified' as const,
+            confidence: 0,
+            matchedCues: 0,
+            offsetSec: 0,
+          };
+
       const modeBonus =
         sync.syncMode === 'in-sync'
-          ? 0.08
+          ? 0.09
           : sync.syncMode === 'shifted'
-            ? 0.05
+            ? 0.06
             : sync.syncMode === 'fps-fixed'
-              ? 0.02
+              ? 0.03
               : 0;
       const originLower = (item.cand.origin ?? '').toLowerCase();
       const originBonus = originLower.includes('subsource')
-        ? 0.03
+        ? 0.04
         : originLower.includes('subdl')
-          ? 0.02
-          : 0;
+          ? 0.03
+          : originLower.includes('opensubtitles')
+            ? 0.015
+            : 0;
+
+      // Preserve release-rank ordering as a gentle tie-breaker when audio timing is unavailable
+      const releaseOrderBonus = Math.max(0, (candidates.length - origIdx) * 0.004);
 
       // Verify script purity for Arabic subtitles so mis-tagged Latin/mojibake files sink to the bottom
       let scriptAdjustment = 0;
@@ -740,17 +939,17 @@ export class SubtitleSyncService {
         if (letters >= 20) {
           const ratio = arabicLetters / letters;
           if (ratio < 0.15) scriptAdjustment = -0.55;
-          else if (ratio >= 0.75) scriptAdjustment = 0.03;
+          else if (ratio >= 0.75) scriptAdjustment = 0.04;
         }
       }
 
-      // Slight cue density bonus (full episode subs vs truncated partial files)
-      const densityBonus = item.cues.length >= 120 ? 0.02 : item.cues.length < 30 ? -0.15 : 0;
+      const densityBonus = item.cues.length >= 120 ? 0.025 : item.cues.length < 30 ? -0.15 : 0;
 
       return {
         item,
         sync,
-        rankScore: sync.confidence + modeBonus + originBonus + scriptAdjustment + densityBonus,
+        rankScore:
+          sync.confidence + modeBonus + originBonus + releaseOrderBonus + scriptAdjustment + densityBonus,
       };
     });
 
@@ -769,7 +968,10 @@ export class SubtitleSyncService {
         const vttText = buildRetimedVtt(item.cues, sync.transform);
         retimedVttUrl = await this.publishRetimedVtt(vttText);
       }
-      const preview = getPreviewCueAtTime(item.cues, current, sync.transform);
+      const preview =
+        getPreviewCueAtTime(item.cues, current, sync.transform) ??
+        item.cues.find((c) => c.text.trim().length > 2) ??
+        null;
       verified.push({
         trackId: item.cand.id,
         url: item.cand.url,
@@ -783,6 +985,12 @@ export class SubtitleSyncService {
         encodingRepaired: item.encodingRepaired,
         cueCount: item.cues.length,
         previewLine: preview?.text,
+        previewTimestampSec: preview
+          ? 'displayStartSec' in preview
+            ? preview.displayStartSec
+            : preview.startSec
+          : undefined,
+        releaseTags: item.cand.releaseTags,
         retimedVttUrl,
         needsRetimedVtt,
         transform: sync.transform,
@@ -791,11 +999,14 @@ export class SubtitleSyncService {
 
     return {
       ok: verified.length > 0,
-      method: videoRef.method,
+      method: videoRef?.method ?? 'none',
       verified,
       duplicatesCollapsed,
       filteredOut,
       totalChecked: candidates.length,
+      message: !videoRef
+        ? 'Showing verified previews (audio timing unavailable — use Sync ± for 1-click line sync).'
+        : undefined,
     };
   }
 
@@ -827,6 +1038,7 @@ export class SubtitleSyncService {
       if (fetched) {
         targetCues = fetched.cues;
         encodingRepaired = fetched.encodingRepaired;
+        this.cacheCueList(request.subtitleUrl, fetched.cues);
       }
     }
 
@@ -852,6 +1064,7 @@ export class SubtitleSyncService {
       if (fetched && fetched.cues.length > targetCues.length) {
         targetCues = fetched.cues;
         encodingRepaired = fetched.encodingRepaired;
+        this.cacheCueList(source.externalSubUrl, fetched.cues);
       }
     }
 
@@ -919,15 +1132,13 @@ export class SubtitleSyncService {
         confidence: 0,
         method: 'none',
         matchedCues: 0,
-        message: 'Could not find a high-confidence alignment. Use Quick Sync (Shift+S) or [ / ] to nudge timing.',
+        message: 'Could not extract speech reference. Press Shift+S to pick the spoken line in 1 click.',
       };
     }
 
-    const stepSec = videoRef.method === 'embedded-reference' ? 0.05 : 0.1;
-    const maxOffsetSec = videoRef.method === 'embedded-reference' ? 30 : 20;
-    const sync = computeTwoWindowSync(videoRef.win1, videoRef.win2, targetCues, {
-      stepSec,
-      maxOffsetSec,
+    const sync = computeMultiWindowSync(videoRef.windows, targetCues, {
+      stepSec: 0.05,
+      maxOffsetSec: 60,
     });
 
     if (sync.confidence < 0.22) {
@@ -937,7 +1148,7 @@ export class SubtitleSyncService {
         confidence: sync.confidence,
         method: 'none',
         matchedCues: 0,
-        message: 'Low confidence alignment. Use Quick Sync (Shift+S) or [ / ] to nudge timing.',
+        message: 'Low confidence alignment. Press Shift+S and click the spoken line to sync instantly.',
       };
     }
 
@@ -952,7 +1163,9 @@ export class SubtitleSyncService {
     }
 
     const viaLabel =
-      videoRef.method === 'embedded-reference' ? 'embedded track' : 'voice audio';
+      videoRef.method === 'embedded-reference'
+        ? 'embedded track'
+        : `speech VAD (${videoRef.windows.length}w)`;
     const pct = Math.round(sync.confidence * 100);
     let message: string;
     if (sync.syncMode === 'fps-fixed') {

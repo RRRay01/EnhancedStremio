@@ -293,6 +293,7 @@ export interface RankedStream {
   probedSubtitles?: ProbedSubtitleTrack[];
   hasVerifiedPreferredSub: boolean;
   hasVerifiedPreferredAss: boolean;
+  isHealthy?: boolean;
   reasons: string[];
   playerHashUrl?: string;
 }
@@ -385,6 +386,7 @@ export interface SubtitleBatchCandidateInput {
   lang: string;
   origin?: string;
   label?: string;
+  releaseTags?: string[];
 }
 
 export interface SubtitleBatchVerifyRequest {
@@ -392,6 +394,8 @@ export interface SubtitleBatchVerifyRequest {
   currentTimeSec: number;
   durationSec?: number;
   preferredLang: string;
+  mediaType?: 'movie' | 'series';
+  videoId?: string;
 }
 
 export interface VerifiedSubtitleCandidate {
@@ -407,6 +411,8 @@ export interface VerifiedSubtitleCandidate {
   encodingRepaired: boolean;
   cueCount: number;
   previewLine?: string;
+  previewTimestampSec?: number;
+  releaseTags?: string[];
   retimedVttUrl?: string;
   needsRetimedVtt: boolean;
   transform: SubtitleTransform;

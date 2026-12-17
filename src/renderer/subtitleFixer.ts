@@ -52,6 +52,9 @@ export class SubtitleFixer {
   // External subtitle capture & live sync delay state (for Auto-Sync Subtitles)
   private readonly originalCueTimes = new WeakMap<VTTCue, { start: number; end: number }>();
   private lastCapturedExternalSubText: string | null = null;
+  private lastCapturedExternalSubUrl: string | null = null;
+  private readonly capturedAddonSubtitles = new Map<string, SubtitleTrackCandidate>();
+  private readonly capturedSubUrlById = new Map<string, string>();
   private externalSubDelaySec = 0;
   private onExternalSubtitleCaptured?: (text: string) => void;
   private onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
@@ -870,6 +873,9 @@ export class SubtitleFixer {
 
   resetForNewMedia(): void {
     this.lastCapturedExternalSubText = null;
+    this.lastCapturedExternalSubUrl = null;
+    this.capturedAddonSubtitles.clear();
+    this.capturedSubUrlById.clear();
     this.externalSubDelaySec = 0;
     this.activeAssWorker = null;
     this.lastRawAssContent = null;
@@ -886,7 +892,6 @@ export class SubtitleFixer {
   getAvailableSubtitleTracks(): SubtitleTrackCandidate[] {
     const ctrl = this.findStremioVideoController();
     const state = ctrl.state;
-    if (!state) return [];
 
     const pickText = (...vals: unknown[]): string | undefined => {
       for (const v of vals) {
@@ -895,8 +900,18 @@ export class SubtitleFixer {
       return undefined;
     };
 
+    const pickHttpUrl = (...vals: unknown[]): string | undefined => {
+      for (const v of vals) {
+        if (typeof v === 'string' && /^https?:\/\//i.test(v.trim())) return v.trim();
+      }
+      return undefined;
+    };
+
     const result: SubtitleTrackCandidate[] = [];
-    const embedded = state.subtitlesTracks;
+    const seenExternalIds = new Set<string>();
+    const seenExternalUrls = new Set<string>();
+
+    const embedded = state?.subtitlesTracks;
     if (Array.isArray(embedded)) {
       for (const raw of embedded) {
         if (!raw || typeof raw !== 'object') continue;
@@ -922,17 +937,27 @@ export class SubtitleFixer {
       }
     }
 
-    const extra = state.extraSubtitlesTracks;
+    const extra = Array.isArray(state?.extraSubtitlesTracks) && state.extraSubtitlesTracks.length > 0
+      ? state.extraSubtitlesTracks
+      : ctrl.extraSubtitlesTracks;
     if (Array.isArray(extra)) {
       for (const raw of extra) {
         if (!raw || typeof raw !== 'object') continue;
         const r = raw as Record<string, unknown>;
         const id = typeof r.id === 'string' || typeof r.id === 'number' ? String(r.id) : '';
         if (!id) continue;
-        const url = typeof r.url === 'string' ? r.url : undefined;
+        const url = pickHttpUrl(
+          r.url,
+          r.fallbackUrl,
+          r.src,
+          this.capturedSubUrlById.get(id),
+          id,
+        );
         const label = pickText(r.label, r.title, r.name);
         const rawLang = typeof r.lang === 'string' ? r.lang : undefined;
         const lang = normalizeSubtitleLanguageCode(rawLang, label);
+        seenExternalIds.add(id);
+        if (url) seenExternalUrls.add(url);
         result.push({
           id,
           kind: 'external',
@@ -943,6 +968,15 @@ export class SubtitleFixer {
           isAss: Boolean(url && /\.(?:ass|ssa)(?:$|[?#])/i.test(url)),
         });
       }
+    }
+
+    // Merge live-captured /subtitles/*.json addon entries if fiber tracks were empty or omitted URLs
+    for (const captured of this.capturedAddonSubtitles.values()) {
+      if (seenExternalIds.has(captured.id)) continue;
+      if (captured.url && seenExternalUrls.has(captured.url)) continue;
+      seenExternalIds.add(captured.id);
+      if (captured.url) seenExternalUrls.add(captured.url);
+      result.push(captured);
     }
 
     return result;
@@ -1183,15 +1217,21 @@ export class SubtitleFixer {
   getActiveExternalSubtitleUrl(): string | null {
     const ctrl = this.findStremioVideoController();
     const state = ctrl.state;
-    if (!state) return null;
-    const selectedId = state.selectedExtraSubtitlesTrackId;
-    if (typeof selectedId !== 'string' || !selectedId) return null;
-    const tracks = Array.isArray(state.extraSubtitlesTracks)
-      ? (state.extraSubtitlesTracks as Array<{ id?: string; url?: string; fallbackUrl?: string }>)
-      : [];
-    const active = tracks.find((t) => t && t.id === selectedId);
-    const url = active?.url || active?.fallbackUrl;
-    return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+    const selectedId = state?.selectedExtraSubtitlesTrackId;
+    if (typeof selectedId === 'string' && selectedId) {
+      const tracks = (
+        Array.isArray(state?.extraSubtitlesTracks) && state.extraSubtitlesTracks.length > 0
+          ? state.extraSubtitlesTracks
+          : ctrl.extraSubtitlesTracks ?? []
+      ) as Array<{ id?: string; url?: string; fallbackUrl?: string; src?: string }>;
+      const active = tracks.find((t) => t && String(t.id) === selectedId);
+      const url = active?.url || active?.fallbackUrl || active?.src || this.capturedSubUrlById.get(selectedId);
+      if (typeof url === 'string' && /^https?:\/\//i.test(url)) return url;
+    }
+    if (this.lastCapturedExternalSubUrl && /^https?:\/\//i.test(this.lastCapturedExternalSubUrl)) {
+      return this.lastCapturedExternalSubUrl;
+    }
+    return null;
   }
 
   /**
@@ -1242,6 +1282,7 @@ export class SubtitleFixer {
     setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
     dispatch?: (action: Record<string, unknown>) => void;
     state?: Record<string, unknown>;
+    extraSubtitlesTracks?: unknown[];
   } {
     const result: {
       onExtraSubtitlesDelayChanged?: (ms: number) => void;
@@ -1252,6 +1293,7 @@ export class SubtitleFixer {
       setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
       dispatch?: (action: Record<string, unknown>) => void;
       state?: Record<string, unknown>;
+      extraSubtitlesTracks?: unknown[];
     } = {};
 
     const playerRoot =
@@ -1310,6 +1352,13 @@ export class SubtitleFixer {
             id: string | null,
           ) => void;
         }
+        if (
+          (!result.extraSubtitlesTracks || result.extraSubtitlesTracks.length === 0) &&
+          Array.isArray(props.extraSubtitlesTracks) &&
+          props.extraSubtitlesTracks.length > 0
+        ) {
+          result.extraSubtitlesTracks = props.extraSubtitlesTracks;
+        }
       }
 
       let hook = fiber.memoizedState as Record<string, unknown> | null | undefined;
@@ -1327,8 +1376,10 @@ export class SubtitleFixer {
             candidate.state &&
             typeof candidate.state === 'object' &&
             ('extraSubtitlesDelay' in (candidate.state as Record<string, unknown>) ||
-              'subtitlesTracks' in (candidate.state as Record<string, unknown>))
+              'subtitlesTracks' in (candidate.state as Record<string, unknown>) ||
+              'extraSubtitlesTracks' in (candidate.state as Record<string, unknown>))
           ) {
+            const st = candidate.state as Record<string, unknown>;
             if (typeof candidate.setSubtitlesDelay === 'function') {
               result.setSubtitlesDelay = candidate.setSubtitlesDelay as (ms: number) => void;
             }
@@ -1351,7 +1402,14 @@ export class SubtitleFixer {
               result.setSelectedExtraSubtitlesTrack = setExtraFn as (id: string | null) => void;
             }
             if (!result.state) {
-              result.state = candidate.state as Record<string, unknown>;
+              result.state = st;
+            }
+            if (
+              (!result.extraSubtitlesTracks || result.extraSubtitlesTracks.length === 0) &&
+              Array.isArray(st.extraSubtitlesTracks) &&
+              st.extraSubtitlesTracks.length > 0
+            ) {
+              result.extraSubtitlesTracks = st.extraSubtitlesTracks;
             }
           }
 
@@ -1370,6 +1428,8 @@ export class SubtitleFixer {
       if (
         result.state &&
         result.dispatch &&
+        result.extraSubtitlesTracks &&
+        result.extraSubtitlesTracks.length > 0 &&
         (result.onSubtitlesTrackSelected || result.setSelectedSubtitlesTrack || result.setSubtitlesDelay)
       ) {
         return result;
@@ -1459,6 +1519,23 @@ export class SubtitleFixer {
     }
   }
 
+  private inferOriginFromAddonUrl(rawUrl: string): string {
+    try {
+      const host = new URL(rawUrl).hostname.toLowerCase();
+      if (host.includes('subsource')) return 'SubSource';
+      if (host.includes('subdl')) return 'SubDL';
+      if (host.includes('opensubtitles')) return 'OpenSubtitles';
+      if (host.includes('subhero')) return 'SubHero';
+      if (host.includes('wyzie')) return 'Wyzie';
+      if (host.includes('yify')) return 'YIFY Subtitles';
+      if (host.includes('gestdown') || host.includes('addic7ed')) return 'Addic7ed';
+      const cleaned = host.replace(/^www\./, '').split('.')[0] ?? '';
+      return cleaned ? cleaned.charAt(0).toUpperCase() + cleaned.slice(1) : 'External';
+    } catch {
+      return 'External';
+    }
+  }
+
   private installExternalSubtitleCaptureHook(): void {
     if (typeof window.fetch !== 'function') return;
     const origFetch = window.fetch.bind(window);
@@ -1474,6 +1551,63 @@ export class SubtitleFixer {
               ? input.href
               : input.url;
         const ct = (res.headers.get('content-type') || '').toLowerCase();
+
+        // 1. Capture Stremio subtitle addon JSON catalogs (/subtitles/<type>/<id>*.json)
+        const looksLikeSubCatalog =
+          res.ok &&
+          /\/subtitles\/[^/]+\/[^/]+/i.test(url) &&
+          !url.includes('/subtitles.vtt') &&
+          (ct.includes('json') || /\.json(?:$|[?#])/i.test(url));
+        if (looksLikeSubCatalog) {
+          void res
+            .clone()
+            .json()
+            .then((data: unknown) => {
+              if (!data || typeof data !== 'object' || !Array.isArray((data as { subtitles?: unknown }).subtitles)) {
+                return;
+              }
+              const list = (data as { subtitles: Array<Record<string, unknown>> }).subtitles;
+              const origin = fixer.inferOriginFromAddonUrl(url);
+              for (let i = 0; i < list.length; i++) {
+                const item = list[i];
+                if (!item || typeof item !== 'object') continue;
+                const subUrl =
+                  typeof item.url === 'string' && /^https?:\/\//i.test(item.url.trim())
+                    ? item.url.trim()
+                    : '';
+                if (!subUrl) continue;
+                const id =
+                  typeof item.id === 'string' && item.id.trim()
+                    ? item.id.trim()
+                    : typeof item.id === 'number'
+                      ? String(item.id)
+                      : subUrl;
+                const label =
+                  typeof item.label === 'string' && item.label.trim()
+                    ? item.label.trim()
+                    : typeof item.title === 'string' && item.title.trim()
+                      ? item.title.trim()
+                      : undefined;
+                const rawLang = typeof item.lang === 'string' ? item.lang : undefined;
+                const lang = normalizeSubtitleLanguageCode(rawLang, label);
+                fixer.capturedSubUrlById.set(id, subUrl);
+                if (!fixer.capturedAddonSubtitles.has(subUrl)) {
+                  fixer.capturedAddonSubtitles.set(subUrl, {
+                    id,
+                    kind: 'external',
+                    lang,
+                    label,
+                    origin,
+                    url: subUrl,
+                    isAss: /\.(?:ass|ssa)(?:$|[?#])/i.test(subUrl),
+                  });
+                }
+              }
+            })
+            .catch(() => {});
+        }
+
+        // 2. Capture active external subtitle file text (.srt / .vtt / .ass)
         const looksLikeSub =
           /\/subtitles\.vtt\b/i.test(url) ||
           /\.(?:vtt|srt|ass|ssa)(?:$|[?#])/i.test(url) ||
@@ -1489,6 +1623,17 @@ export class SubtitleFixer {
               const cueHits = text ? (text.match(/-->|^\s*Dialogue\s*:/gim)?.length ?? 0) : 0;
               if (text && cueHits >= 5) {
                 fixer.lastCapturedExternalSubText = text;
+                if (/^https?:\/\//i.test(url)) {
+                  // Unwrap local Stremio subtitles.vtt?from=... proxy URL when present
+                  try {
+                    const parsed = new URL(url);
+                    const origFrom = parsed.searchParams.get('from');
+                    fixer.lastCapturedExternalSubUrl =
+                      origFrom && /^https?:\/\//i.test(origFrom) ? origFrom : url;
+                  } catch {
+                    fixer.lastCapturedExternalSubUrl = url;
+                  }
+                }
                 fixer.externalSubDelaySec = 0;
                 fixer.onExternalSubtitleCaptured?.(text);
               }

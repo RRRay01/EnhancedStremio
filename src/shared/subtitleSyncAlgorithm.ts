@@ -474,3 +474,454 @@ export function computeTwoWindowSync(
     offsetSec: r1.offsetSec,
   };
 }
+
+export interface MultiWindowRef {
+  windowStartSec: number;
+  windowEndSec: number;
+  centerSec: number;
+  intervals?: readonly TimeInterval[];
+  envelope?: Float32Array;
+  frameStepSec?: number;
+}
+
+function percentileSorted(sorted: readonly number[], p: number): number {
+  if (sorted.length === 0) return -90;
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor(sorted.length * p)));
+  return sorted[idx];
+}
+
+/**
+ * Extracts an adaptive speech-activity envelope from raw 16-bit mono PCM audio (e.g. 8 kHz
+ * center-weighted 220–3400 Hz vocal-bandpass PCM from FFmpeg without dynaudnorm).
+ * Uses a sliding local noise floor so loud action tracks and quiet dramas both yield crisp
+ * dialogue peaks, plus onset weighting on speech entry edges for accurate alignment.
+ */
+export function extractSpeechActivityEnvelope(
+  pcm16: Int16Array,
+  sampleRate = 8000,
+  frameStepSec = 0.05,
+): Float32Array {
+  const frameSamples = Math.max(1, Math.round(sampleRate * frameStepSec));
+  const numFrames = Math.floor(pcm16.length / frameSamples);
+  if (numFrames < 20) return new Float32Array(0);
+
+  const db = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const start = f * frameSamples;
+    let sumSq = 0;
+    for (let i = 0; i < frameSamples; i++) {
+      const s = pcm16[start + i] / 32768;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / frameSamples);
+    db[f] = rms > 1e-6 ? 20 * Math.log10(rms) : -120;
+  }
+
+  // Global energy statistics (ignore near-digital-zero frames if enough signal exists)
+  const validDb: number[] = [];
+  for (let f = 0; f < numFrames; f++) {
+    if (db[f] > -95) validDb.push(db[f]);
+  }
+  if (validDb.length < 15) return new Float32Array(0);
+  validDb.sort((a, b) => a - b);
+  const globalFloor = percentileSorted(validDb, 0.2);
+  const globalPeak = percentileSorted(validDb, 0.9);
+  const globalSpan = Math.max(6, globalPeak - globalFloor);
+
+  // Sliding local noise floor (12s window sampled every 1s = 20 frames) defeats steady background music
+  const stride = Math.max(1, Math.round(1 / frameStepSec));
+  const halfWin = Math.round(6 / frameStepSec);
+  const anchorCount = Math.ceil(numFrames / stride) + 1;
+  const localFloors = new Float32Array(anchorCount);
+
+  for (let a = 0; a < anchorCount; a++) {
+    const center = Math.min(numFrames - 1, a * stride);
+    const lo = Math.max(0, center - halfWin);
+    const hi = Math.min(numFrames, center + halfWin);
+    const slice: number[] = [];
+    for (let i = lo; i < hi; i++) {
+      slice.push(db[i]);
+    }
+    slice.sort((x, y) => x - y);
+    const localP25 = percentileSorted(slice, 0.25);
+    // Blend local floor with global floor so long silent pauses don't amplify mic hiss
+    localFloors[a] = Math.max(globalFloor - 3, localP25 * 0.72 + globalFloor * 0.28);
+  }
+
+  const rawAct = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const pos = f / stride;
+    const a0 = Math.floor(pos);
+    const a1 = Math.min(anchorCount - 1, a0 + 1);
+    const frac = pos - a0;
+    const floor = localFloors[a0] * (1 - frac) + localFloors[a1] * frac;
+    const norm = (db[f] - floor - 2.2) / Math.max(6, globalSpan * 0.65);
+    rawAct[f] = norm <= 0 ? 0 : norm >= 1 ? 1 : norm;
+  }
+
+  // 3-frame median filter removes transient clicks while preserving dialogue syllabic cadence
+  const smooth = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const a = rawAct[Math.max(0, f - 1)];
+    const b = rawAct[f];
+    const c = rawAct[Math.min(numFrames - 1, f + 1)];
+    smooth[f] = a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+  }
+
+  // Add slight hangover + onset edge boost so sentence starts correlate sharply with subtitle cues
+  const out = new Float32Array(numFrames);
+  for (let f = 0; f < numFrames; f++) {
+    const prev2 = f >= 2 ? smooth[f - 2] : 0;
+    const onset = Math.max(0, smooth[f] - prev2);
+    const hangover = f >= 1 ? smooth[f - 1] * 0.25 : 0;
+    out[f] = Math.min(1.5, Math.max(smooth[f], hangover) + onset * 0.45);
+  }
+
+  return out;
+}
+
+/**
+ * Two-stage coarse + fine cross-correlation between a continuous PCM speech-activity envelope
+ * and target subtitle cues across a wide offset range (default ±60s).
+ */
+export function findBestEnvelopeSyncOffset(
+  refEnvelope: Float32Array,
+  windowStartSec: number,
+  frameStepSec: number,
+  targetIntervals: readonly TimeInterval[],
+  options?: { maxOffsetSec?: number },
+): SyncCorrelationOutput {
+  const n = refEnvelope.length;
+  const maxOffsetSec = options?.maxOffsetSec ?? 60;
+  if (n < 40 || targetIntervals.length < 3) {
+    return { offsetSec: 0, confidence: 0, matchedCues: 0 };
+  }
+
+  // Zero-mean normalize reference envelope so steady background noise contributes zero bias
+  let refMean = 0;
+  let activeFrames = 0;
+  for (let i = 0; i < n; i++) {
+    refMean += refEnvelope[i];
+    if (refEnvelope[i] > 0.2) activeFrames++;
+  }
+  refMean /= n;
+  if (activeFrames < 12) {
+    return { offsetSec: 0, confidence: 0, matchedCues: 0 };
+  }
+
+  const refZ = new Float32Array(n);
+  let refEnergy = 0;
+  for (let i = 0; i < n; i++) {
+    const v = refEnvelope[i] - refMean;
+    refZ[i] = v;
+    refEnergy += v * v;
+  }
+  if (refEnergy < 1e-4) {
+    return { offsetSec: 0, confidence: 0, matchedCues: 0 };
+  }
+  const refNorm = Math.sqrt(refEnergy);
+
+  const windowEndSec = windowStartSec + n * frameStepSec;
+  const maxLag = Math.round(maxOffsetSec / frameStepSec);
+  const tgtLen = n + 2 * maxLag;
+  const tgt = new Float32Array(tgtLen);
+  let relevantCues = 0;
+
+  for (const iv of targetIntervals) {
+    if (iv.endSec < windowStartSec - maxOffsetSec || iv.startSec > windowEndSec + maxOffsetSec) {
+      continue;
+    }
+    relevantCues++;
+    const b0 = Math.max(0, Math.floor((iv.startSec - windowStartSec) / frameStepSec) + maxLag);
+    const b1 = Math.min(tgtLen - 1, Math.ceil((iv.endSec - windowStartSec) / frameStepSec) + maxLag);
+    for (let b = b0; b <= b1; b++) {
+      // Onset impulse at the first 200ms (4 frames) of each cue matches speech-entry boost
+      const onsetBoost = b - b0 <= 3 ? 1.35 : 1.0;
+      if (onsetBoost > tgt[b]) tgt[b] = onsetBoost;
+    }
+  }
+
+  if (relevantCues < 3) {
+    return { offsetSec: 0, confidence: 0, matchedCues: 0 };
+  }
+
+  // Prefix sums of tgt and tgt^2 allow O(1) variance computation at every lag!
+  const prefSum = new Float64Array(tgtLen + 1);
+  const prefSq = new Float64Array(tgtLen + 1);
+  for (let i = 0; i < tgtLen; i++) {
+    const v = tgt[i];
+    prefSum[i + 1] = prefSum[i] + v;
+    prefSq[i + 1] = prefSq[i] + v * v;
+  }
+
+  const scoreAtLag = (lag: number): number => {
+    const tgtStart = maxLag - lag;
+    const sumT = prefSum[tgtStart + n] - prefSum[tgtStart];
+    const sumTSq = prefSq[tgtStart + n] - prefSq[tgtStart];
+    const varT = sumTSq - (sumT * sumT) / n;
+    if (varT < 1e-4) return 0;
+
+    let dot = 0;
+    for (let i = 0; i < n; i++) {
+      dot += refZ[i] * tgt[tgtStart + i];
+    }
+    return dot / (refNorm * Math.sqrt(varT));
+  };
+
+  // Stage 1: Coarse scan every 3 frames (0.15s) across [-maxOffsetSec, +maxOffsetSec]
+  const coarseStep = Math.max(1, Math.round(0.15 / frameStepSec));
+  const coarseScores: Array<{ lag: number; score: number }> = [];
+  let sumScores = 0;
+  let sumSq = 0;
+
+  for (let lag = -maxLag; lag <= maxLag; lag += coarseStep) {
+    const s = scoreAtLag(lag);
+    coarseScores.push({ lag, score: s });
+    sumScores += s;
+    sumSq += s * s;
+  }
+
+  const count = coarseScores.length;
+  if (count === 0) return { offsetSec: 0, confidence: 0, matchedCues: 0 };
+
+  const mean = sumScores / count;
+  const variance = Math.max(1e-9, sumSq / count - mean * mean);
+  const std = Math.sqrt(variance);
+
+  // Pick top 4 well-separated coarse peaks for fine single-frame refinement
+  const sortedPeaks = [...coarseScores].sort((a, b) => b.score - a.score);
+  const topSeeds: number[] = [];
+  const minSep = Math.round(1.5 / frameStepSec);
+  for (const p of sortedPeaks) {
+    if (topSeeds.every((s) => Math.abs(s - p.lag) >= minSep)) {
+      topSeeds.push(p.lag);
+      if (topSeeds.length >= 4) break;
+    }
+  }
+
+  // Stage 2: Fine 1-frame (0.05s) scan around each seed peak
+  let bestLag = topSeeds[0] ?? 0;
+  let bestScore = -Infinity;
+  const fineRadius = coarseStep * 3;
+  for (const seed of topSeeds) {
+    const lo = Math.max(-maxLag, seed - fineRadius);
+    const hi = Math.min(maxLag, seed + fineRadius);
+    for (let lag = lo; lag <= hi; lag++) {
+      const s = scoreAtLag(lag);
+      if (s > bestScore) {
+        bestScore = s;
+        bestLag = lag;
+      }
+    }
+  }
+
+  // Parabolic sub-frame interpolation around bestLag for ~0.02s precision
+  let refinedLag = bestLag;
+  if (bestLag > -maxLag && bestLag < maxLag) {
+    const sL = scoreAtLag(bestLag - 1);
+    const sR = scoreAtLag(bestLag + 1);
+    const denom = sL - 2 * bestScore + sR;
+    if (denom < -1e-6) {
+      const delta = Math.max(-0.5, Math.min(0.5, (0.5 * (sL - sR)) / denom));
+      refinedLag = bestLag + delta;
+    }
+  }
+
+  const zScore = (bestScore - mean) / std;
+  const prominenceConf = Math.max(0, Math.min(1, (zScore - 2.0) / 5.5));
+  const corrConf = Math.max(0, Math.min(1, bestScore / 0.42));
+  const confidence =
+    bestScore <= 0.04
+      ? 0
+      : Math.round(Math.min(1, prominenceConf * 0.65 + corrConf * 0.35) * 100) / 100;
+
+  const offsetSec = Math.round(refinedLag * frameStepSec * 100) / 100;
+  return {
+    offsetSec: Object.is(offsetSec, -0) ? 0 : offsetSec,
+    confidence,
+    matchedCues: relevantCues,
+  };
+}
+
+/**
+ * Evaluates up to 3 windows (embedded subtitle intervals OR adaptive PCM speech envelopes)
+ * and uses multi-window consensus to reject music/action false positives and accurately
+ * detect constant offset, linear FPS drift, or discontinuous cut jumps.
+ */
+export function computeMultiWindowSync(
+  windows: readonly MultiWindowRef[],
+  targetIntervals: readonly TimeInterval[],
+  options?: { stepSec?: number; maxOffsetSec?: number },
+): TwoWindowSyncOutput {
+  const stepSec = options?.stepSec ?? 0.05;
+  const maxOffsetSec = options?.maxOffsetSec ?? 60;
+
+  const evaluated: Array<{ win: MultiWindowRef; out: SyncCorrelationOutput }> = [];
+  for (const win of windows) {
+    let out: SyncCorrelationOutput;
+    if (win.envelope && win.envelope.length >= 40) {
+      out = findBestEnvelopeSyncOffset(
+        win.envelope,
+        win.windowStartSec,
+        win.frameStepSec ?? 0.05,
+        targetIntervals,
+        { maxOffsetSec },
+      );
+    } else if (win.intervals && win.intervals.length >= 3) {
+      out = findBestSyncOffset(win.intervals, targetIntervals, {
+        stepSec,
+        maxOffsetSec,
+        windowStartSec: win.windowStartSec,
+        windowEndSec: win.windowEndSec,
+      });
+    } else {
+      continue;
+    }
+    evaluated.push({ win, out });
+  }
+
+  if (evaluated.length === 0) {
+    return {
+      transform: { mode: 'shifted', offsetSec: 0 },
+      syncMode: 'unverified',
+      confidence: 0,
+      matchedCues: 0,
+      offsetSec: 0,
+    };
+  }
+
+  const confident = evaluated.filter((e) => e.out.confidence >= 0.22);
+
+  // Check if at least 2 windows (even mildly confident >= 0.16) agree tightly on the same offset!
+  const agreementPool = confident.length >= 2 ? confident : evaluated.filter((e) => e.out.confidence >= 0.16);
+  if (agreementPool.length >= 2) {
+    let bestCluster: typeof agreementPool = [];
+    for (const anchor of agreementPool) {
+      const cluster = agreementPool.filter(
+        (e) => Math.abs(e.out.offsetSec - anchor.out.offsetSec) <= 0.45,
+      );
+      if (
+        cluster.length > bestCluster.length ||
+        (cluster.length === bestCluster.length &&
+          cluster.reduce((s, c) => s + c.out.confidence, 0) >
+            bestCluster.reduce((s, c) => s + c.out.confidence, 0))
+      ) {
+        bestCluster = cluster;
+      }
+    }
+
+    if (bestCluster.length >= 2) {
+      const totalWeight = bestCluster.reduce((s, c) => s + Math.max(0.05, c.out.confidence), 0);
+      const weightedOffset =
+        Math.round(
+          (bestCluster.reduce((s, c) => s + c.out.offsetSec * Math.max(0.05, c.out.confidence), 0) /
+            totalWeight) *
+            100,
+        ) / 100;
+      const cleanOffset = Object.is(weightedOffset, -0) ? 0 : weightedOffset;
+      const meanConf = bestCluster.reduce((s, c) => s + c.out.confidence, 0) / bestCluster.length;
+      // Multi-window consensus strongly boosts reliability
+      const consensusBoost = bestCluster.length >= 3 ? 0.18 : 0.1;
+      const boostedConf = Math.round(Math.min(0.99, meanConf + consensusBoost) * 100) / 100;
+      const isZero = Math.abs(cleanOffset) < 0.15;
+      return {
+        transform: { mode: isZero ? 'in-sync' : 'shifted', offsetSec: isZero ? 0 : cleanOffset },
+        syncMode: isZero ? 'in-sync' : 'shifted',
+        confidence: boostedConf,
+        matchedCues: bestCluster.reduce((s, c) => s + c.out.matchedCues, 0),
+        offsetSec: isZero ? 0 : cleanOffset,
+      };
+    }
+  }
+
+  // If 0 or 1 confident windows, pick single strongest
+  if (confident.length <= 1) {
+    const primary = [...evaluated].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+    const isZero = Math.abs(primary.out.offsetSec) < 0.15;
+    const syncMode: SubtitleSyncMode =
+      primary.out.confidence < 0.22 ? 'unverified' : isZero ? 'in-sync' : 'shifted';
+    const offset = isZero ? 0 : primary.out.offsetSec;
+    return {
+      transform: { mode: syncMode === 'in-sync' ? 'in-sync' : 'shifted', offsetSec: offset },
+      syncMode,
+      confidence: primary.out.confidence,
+      matchedCues: primary.out.matchedCues,
+      offsetSec: offset,
+    };
+  }
+
+  // >= 2 confident windows with different offsets -> fit FPS drift or piecewise cut using earliest & latest
+  const ordered = [...confident].sort((a, b) => a.win.centerSec - b.win.centerSec);
+  const first = ordered[0];
+  const last = ordered[ordered.length - 1];
+  const avgConfidence = Math.round(((first.out.confidence + last.out.confidence) / 2) * 100) / 100;
+  const totalMatched = ordered.reduce((s, c) => s + c.out.matchedCues, 0);
+
+  const t1Ref = first.win.centerSec;
+  const t2Ref = last.win.centerSec;
+  const t1Sub = t1Ref - first.out.offsetSec;
+  const t2Sub = t2Ref - last.out.offsetSec;
+  const rawScale = t2Sub > t1Sub + 10 ? (t2Ref - t1Ref) / (t2Sub - t1Sub) : 1;
+
+  let snapped: { ratio: number; label: string } | null = null;
+  let bestSnapDiff = 0.003;
+  for (const cand of STANDARD_FPS_RATIOS) {
+    const diff = Math.abs(rawScale - cand.ratio);
+    if (diff < bestSnapDiff) {
+      bestSnapDiff = diff;
+      snapped = cand;
+    }
+  }
+
+  if (snapped) {
+    const offsetSec = Math.round((t1Ref - t1Sub * snapped.ratio) * 100) / 100;
+    return {
+      transform: {
+        mode: 'fps-fixed',
+        scale: snapped.ratio,
+        offsetSec,
+        fpsLabel: snapped.label,
+      },
+      syncMode: 'fps-fixed',
+      confidence: avgConfidence,
+      matchedCues: totalMatched,
+      offsetSec,
+      scale: snapped.ratio,
+      fpsLabel: snapped.label,
+    };
+  }
+
+  if (rawScale >= 0.94 && rawScale <= 1.06) {
+    const cleanScale = Math.round(rawScale * 100000) / 100000;
+    const offsetSec = Math.round((t1Ref - t1Sub * cleanScale) * 100) / 100;
+    return {
+      transform: {
+        mode: 'fps-fixed',
+        scale: cleanScale,
+        offsetSec,
+        fpsLabel: 'Linear drift fixed',
+      },
+      syncMode: 'fps-fixed',
+      confidence: avgConfidence,
+      matchedCues: totalMatched,
+      offsetSec,
+      scale: cleanScale,
+      fpsLabel: 'Linear drift fixed',
+    };
+  }
+
+  const splitSec = Math.round(((first.win.centerSec + last.win.centerSec) / 2) * 10) / 10;
+  return {
+    transform: {
+      mode: 'piecewise',
+      splitSec,
+      offsetBefore: first.out.offsetSec,
+      offsetAfter: last.out.offsetSec,
+    },
+    syncMode: 'piecewise',
+    confidence: avgConfidence,
+    matchedCues: totalMatched,
+    offsetSec: first.out.offsetSec,
+  };
+}
+

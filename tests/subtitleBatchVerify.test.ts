@@ -134,4 +134,133 @@ describe('SubtitleSyncService.verifyBatch', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 25_000);
+
+  it('returns preview-ready Top 5 candidates with live dialogue even when no video reference is available', async () => {
+    const starts = Array.from({ length: 24 }, (_, i) => 5 + i * 6.5);
+    const makeSub = (prefix: string) =>
+      buildSrt(
+        starts.map((s, i) => ({
+          start: s,
+          end: s + 2.2,
+          text: `${prefix} رقم ${i + 1}`,
+        })),
+      );
+
+    const subA = makeSub('ترجمة ممتازة');
+    const subB = makeSub('ترجمة ثانية');
+    const subJunk = buildSrt([{ start: 1, end: 3, text: 'Too short' }]);
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      if (req.url === '/a.srt' || req.url === '/a-dup.srt') res.end(subA);
+      else if (req.url === '/b.srt') res.end(subB);
+      else res.end(subJunk);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    // No mediaUrl at all (simulates missing FFmpeg / unprobed player)
+    const service = new SubtitleSyncService(() => ({
+      mediaUrl: null,
+      hasEmbeddedSubs: false,
+      currentTimeSec: 30,
+      durationSec: 180,
+    }));
+
+    try {
+      const res = await service.verifyBatch({
+        preferredLang: 'ara',
+        currentTimeSec: 30,
+        durationSec: 180,
+        candidates: [
+          { id: 'c-a', url: `${base}/a.srt`, lang: 'ara', origin: 'OpenSubtitles', releaseTags: ['1080p', 'WEB-DL'] },
+          { id: 'c-dup', url: `${base}/a-dup.srt`, lang: 'ara', origin: 'OpenSubtitles' },
+          { id: 'c-b', url: `${base}/b.srt`, lang: 'ara', origin: 'SubDL' },
+          { id: 'c-junk', url: `${base}/junk.srt`, lang: 'ara', origin: 'SubDL' },
+        ],
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.verified.length).toBe(2);
+      expect(res.duplicatesCollapsed).toBe(1);
+      expect(res.filteredOut).toBe(1);
+      expect(res.verified[0].syncMode).toBe('unverified');
+      expect(res.verified[0].previewLine).toContain('ترجمة');
+      expect(res.verified[0].previewTimestampSec).toBeGreaterThan(0);
+      const itemA = res.verified.find((v) => v.trackId === 'c-a');
+      expect(itemA?.releaseTags).toContain('1080p');
+    } finally {
+      service.dispose();
+      server.close();
+    }
+  });
+
+  it('falls back to configured subtitle addon endpoints when renderer sends 0 candidates', async () => {
+    const starts = Array.from({ length: 22 }, (_, i) => 4 + i * 5.2);
+    const subBody = buildSrt(
+      starts.map((s, i) => ({
+        start: s,
+        end: s + 2.0,
+        text: `حوار مترجم من الإضافة ${i + 1}`,
+      })),
+    );
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/subtitles/movie/tt1234567.json') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            subtitles: [
+              { id: 'addon-ar-1', lang: 'ara', url: `${base}/addon-ar-1.srt` },
+              { id: 'addon-fr-1', lang: 'fre', url: `${base}/addon-ar-1.srt` },
+            ],
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(subBody);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
+    const addr = server.address() as { port: number };
+    const base = `http://127.0.0.1:${addr.port}`;
+
+    const service = new SubtitleSyncService(
+      () => ({
+        mediaUrl: null,
+        hasEmbeddedSubs: false,
+        currentTimeSec: 20,
+        durationSec: 150,
+      }),
+      () => [
+        {
+          id: 'mock.sub.addon',
+          name: 'MockSubAddon',
+          transportUrl: `${base}/manifest.json`,
+          types: ['movie', 'series'],
+        },
+      ],
+    );
+
+    try {
+      const res = await service.verifyBatch({
+        preferredLang: 'ara',
+        mediaType: 'movie',
+        videoId: 'tt1234567',
+        currentTimeSec: 20,
+        durationSec: 150,
+        candidates: [],
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.verified.length).toBe(1);
+      expect(res.verified[0].trackId).toBe('addon-ar-1');
+      expect(res.verified[0].origin).toBe('MockSubAddon');
+      expect(res.verified[0].previewLine).toContain('حوار مترجم من الإضافة');
+    } finally {
+      service.dispose();
+      server.close();
+    }
+  });
 });

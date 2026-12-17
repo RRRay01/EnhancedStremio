@@ -63,7 +63,7 @@ export const SUPPORTED_SUB_LANGUAGES: LanguageSpec[] = [
 ];
 
 const MULTI_SUB_PATTERNS = [
-  /\bmulti[\s.-]?sub/i,
+  /\bmulti[\s.-]?subs?\b/i,
   /\bsubsplease\b/i,
   /\berai[\s.-]?raws\b/i,
   /\bjudas\b/i,
@@ -74,8 +74,6 @@ const MULTI_SUB_PATTERNS = [
   /\bmtbb\b/i,
   /\bkaleido\b/i,
   /\bcrunchyroll\b/i,
-  /\bdual[\s.-]?audio\b/i,
-  /\bmulti\b/i,
   /🇬🇧.*🇸🇦|🇸🇦.*🇬🇧/,
 ];
 
@@ -373,57 +371,81 @@ export function rankStreams(
     const hasVerifiedPreferredSub = matchingProbed.length > 0;
     const hasVerifiedPreferredAss = matchingProbed.some((t) => t.isAss);
 
+    const isCamJunk = /\b(?:cam|hdcam|hdts|telesync|telecine|tsrip|screener|workprint)\b/i.test(
+      combinedText,
+    );
+    const isHealthy =
+      !isCamJunk &&
+      !debrid.isUncached &&
+      (debrid.isCached || (seeders !== null && seeders >= 5));
+
     let score = 0;
     const reasons: string[] = [];
 
-    // 1. Embedded preferred-language subtitles FIRST (top priority per user request!)
+    // 1. Embedded preferred-language subtitles FIRST — but ONLY override quality/health when
+    //    the stream itself is actually playable & healthy (never let a 1-seeder or CAM rip win #1!).
     if (hasVerifiedPreferredSub) {
-      score += 1600;
+      score += isHealthy ? 1600 : 180;
       if (hasVerifiedPreferredAss) {
-        score += 150;
+        score += isHealthy ? 150 : 25;
         reasons.push(`Embedded ${langSpec.label.split(' ')[0]} (ASS)`);
       } else {
         reasons.push(`Embedded ${langSpec.label.split(' ')[0]}`);
       }
     } else if (probedSubtitles !== undefined) {
       // Confirmed by EBML/MP4 header probe NOT to contain preferred embedded subtitles:
-      // strip misleading filename/title hints so unverified hints never outrank real hits.
-      score -= 140;
-    } else if (hasPreferredSubHint) {
-      score += 420;
+      // simply strip any unverified hint bonus without penalizing healthy streams below unprobed torrents.
+    } else if (isHealthy && hasPreferredSubHint) {
+      score += 75;
       reasons.push(`${langSpec.label.split(' ')[0]} Hint`);
-    } else if (hasMultiSubHint) {
-      score += 190;
+    } else if (isHealthy && hasMultiSubHint) {
+      score += 45;
       reasons.push('Multi-Sub Release');
     }
 
-    // 2. Cached debrid / instant HTTP stream (strongly penalize uncached debrid links!)
+    // 2. Stream health: Cached debrid / instant HTTP > strong-seeder P2P >> dead/low-seeder/uncached
     if (debrid.isCached) {
-      score += options.preferCachedDebrid ? 340 : 120;
+      score += options.preferCachedDebrid ? 420 : 180;
       reasons.push(debrid.provider === 'Direct HTTP' ? 'Direct Stream' : `Cached ${debrid.provider}`);
     } else if (debrid.isUncached) {
-      score -= 600;
+      score -= 850;
       reasons.push('Uncached');
     } else if (seeders !== null) {
       if (seeders === 0) {
-        score -= 260;
+        score -= 680;
+        reasons.push('0 Seeders');
+      } else if (seeders === 1) {
+        score -= 460;
+        reasons.push('1 Seeder');
+      } else if (seeders <= 3) {
+        score -= 300;
+        reasons.push('Low Seeders');
+      } else if (seeders <= 7) {
+        score -= 130;
+        reasons.push('Low Seeders');
       } else {
-        score += Math.min(220, Math.round(Math.log10(seeders + 1) * 95));
+        score += Math.min(280, Math.round(Math.log10(seeders + 1) * 115));
       }
+    } else {
+      // Uncached torrent without seeder count metadata
+      score -= 90;
     }
 
-    // 3. Resolution & quality
+    // 3. Resolution & video quality (strong preference for 4K / 1080p, penalize SD / Unknown)
     if (res.px >= 2160) {
-      score += 155;
+      score += 260;
       reasons.push('4K');
     } else if (res.px >= 1080) {
-      score += 145;
+      score += 240;
       reasons.push('1080p');
     } else if (res.px >= 720) {
-      score += 75;
+      score += 110;
       reasons.push('720p');
     } else if (res.px > 0) {
-      score += 15;
+      score -= 220;
+      reasons.push('SD');
+    } else {
+      score -= 80;
     }
 
     if (codec) {
@@ -438,22 +460,25 @@ export function rankStreams(
 
     // Small quality boost for clean WEB-DL / anime release groups with reliable timing & subs
     if (TRUSTED_WEB_GROUPS.test(combinedText)) {
-      score += 20;
+      score += 25;
     }
 
     // Smart streaming size sanity: penalize massive 65+ GB remuxes (slow start/buffering) and tiny low-bitrate encodes
     if (size.bytes !== null) {
       const gb = size.bytes / (1024 ** 3);
       if (gb >= 65) {
-        score -= 45;
-      } else if (res.px >= 1080 && gb < 0.16) {
-        score -= 65;
+        score -= 55;
+      } else if (res.px >= 1080 && gb < 0.2) {
+        score -= 120;
+      } else if (res.px >= 720 && gb < 0.08) {
+        score -= 90;
       }
     }
 
-    // Penalize cam/ts/screener junk
-    if (/\b(?:cam|hdcam|hdts|telesync|telecine|tsrip|screener)\b/i.test(combinedText)) {
-      score -= 500;
+    // Strongly penalize cam/ts/screener junk
+    if (isCamJunk) {
+      score -= 800;
+      reasons.push('CAM/TS');
     }
 
     // When NOT using libmpv, slight preference for web-friendly AAC/Opus audio over AC3/DTS
@@ -463,13 +488,14 @@ export function rankStreams(
 
     // Bonus for continuity with the current episode's bingeGroup / addon (for Next-Episode Preloader)
     if (
+      isHealthy &&
       options.preferredBingeGroup &&
       stream.behaviorHints?.bingeGroup &&
       stream.behaviorHints.bingeGroup === options.preferredBingeGroup
     ) {
       score += 260;
     }
-    if (options.preferredAddonId && stream.addonId === options.preferredAddonId) {
+    if (isHealthy && options.preferredAddonId && stream.addonId === options.preferredAddonId) {
       score += 40;
     }
 
@@ -495,6 +521,7 @@ export function rankStreams(
       probedSubtitles,
       hasVerifiedPreferredSub,
       hasVerifiedPreferredAss,
+      isHealthy,
       reasons,
     });
   }
