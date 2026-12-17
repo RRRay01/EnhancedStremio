@@ -179,6 +179,43 @@ export function extractEmbeddedSubtitleTracksFromMpvTrackList(parsed: unknown): 
   return { ready: hasMediaTrack, tracks };
 }
 
+/**
+ * Selects the best embedded text subtitle stream index (0-based among embedded sub streams)
+ * to use as an auto-sync timing reference, skipping bitmap codecs and deprioritizing
+ * Forced / Signs & Songs / Commentary tracks so auto-sync aligns against full dialogue.
+ */
+export function pickBestReferenceEmbeddedSubIndex(
+  embeddedSubs: ReadonlyArray<{
+    codec?: string;
+    title?: string;
+    lang?: string;
+    forced?: boolean;
+  }>,
+): number {
+  const bitmapRe = /pgs|dvd_subtitle|dvb_subtitle|xsub|vobsub|bitmap/i;
+  const nonDialogueRe = /\b(?:forced|signs?|songs?|commentary|lyrics?)\b/i;
+
+  let bestIdx = -1;
+  let bestScore = -Infinity;
+  for (let i = 0; i < embeddedSubs.length; i++) {
+    const t = embeddedSubs[i];
+    if (bitmapRe.test(t.codec ?? '')) continue;
+    let score = 100;
+    if (t.forced || nonDialogueRe.test(t.title ?? '')) {
+      score -= 80;
+    }
+    const lang = (t.lang ?? '').toLowerCase();
+    if (lang === 'eng' || lang === 'en' || lang === 'ara' || lang === 'ar') {
+      score += 10;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
 export function parseMpvPropertyValue(name: string, raw: string | null): unknown {
   if (raw === null) return null;
   if (BOOLEAN_PROPS.has(name)) {
@@ -1005,12 +1042,14 @@ export class MpvController {
           external?: boolean;
           selected?: boolean;
           codec?: string;
+          title?: string;
+          lang?: string;
+          forced?: boolean;
           'external-filename'?: string;
         }>;
         if (Array.isArray(parsed)) {
           const embeddedSubs = parsed.filter((t) => t.type === 'sub' && !t.external);
-          const bitmapRe = /pgs|dvd_subtitle|dvb_subtitle|xsub|vobsub|bitmap/i;
-          const textIdx = embeddedSubs.findIndex((t) => !bitmapRe.test(t.codec ?? ''));
+          const textIdx = pickBestReferenceEmbeddedSubIndex(embeddedSubs);
           if (textIdx >= 0) {
             hasEmbeddedSubs = true;
             embeddedSubStreamIndex = textIdx;

@@ -634,8 +634,11 @@ export class SubtitleAssist {
       return;
     }
 
-    const key = buildMediaEpisodeKey(media);
-    if (!key || key === this.currentMediaKey) return;
+    const episodeKey = buildMediaEpisodeKey(media);
+    if (!episodeKey) return;
+    const streamHash = window.location.hash || '';
+    const key = `${episodeKey}|${streamHash}`;
+    if (key === this.currentMediaKey) return;
     this.currentMediaKey = key;
     this.autoPickedEmbeddedForMedia = false;
     this.autoPickedExternalForMedia = false;
@@ -660,7 +663,7 @@ export class SubtitleAssist {
       const runPollTick = () => {
         attempts++;
         if (
-          attempts > 38 ||
+          attempts > 54 ||
           this.autoPickedEmbeddedForMedia ||
           this.userManuallySelectedSub ||
           this.currentMediaKey !== key
@@ -689,10 +692,10 @@ export class SubtitleAssist {
 
         const embeddedLoaded = this.subtitleFixer.getEmbeddedTrackCount() > 0;
 
-        // 2. If only external subtitles have arrived so far, wait briefly (~1.1s) for libmpv's
-        //    embedded track-list before falling back to external, so embedded subs aren't raced out.
-        if (ranked.length === 0 || (!embeddedLoaded && !this.autoPickedExternalForMedia && attempts < 7)) {
-          const delayMs = attempts <= 10 ? 160 : 420;
+        // 2. If libmpv's embedded track-list hasn't arrived yet, wait up to ~2.4s before falling
+        //    back to external subtitles so slower Debrid/TorBox MKV headers aren't raced out.
+        if (ranked.length === 0 || (!embeddedLoaded && !this.autoPickedExternalForMedia && attempts < 14)) {
+          const delayMs = attempts <= 16 ? 170 : 420;
           this.autoPickPollTimer = window.setTimeout(runPollTick, delayMs);
           return;
         }
@@ -723,7 +726,7 @@ export class SubtitleAssist {
                 return;
               }
               const winner = res?.verified[0];
-              if (winner && winner.confidence >= 0.25) {
+              if (winner && winner.confidence >= 0.3) {
                 void this.applyVerifiedCandidate(winner, false);
               } else if (this.settings.subtitles.smartAutoPick) {
                 const fallback = ranked[0];
@@ -736,9 +739,9 @@ export class SubtitleAssist {
           }
         }
 
-        // Keep watching gently until embedded tracks load (up to ~12s) so slow-starting streams
+        // Keep watching gently until embedded tracks load (up to ~20s) so slow-starting streams
         // still auto-upgrade to embedded preferred subtitles the moment track-list arrives.
-        if (!embeddedLoaded && attempts < 32) {
+        if (!embeddedLoaded && attempts < 52) {
           this.autoPickPollTimer = window.setTimeout(runPollTick, 420);
         } else {
           this.clearAutoPickPoll();
@@ -756,21 +759,25 @@ export class SubtitleAssist {
     const selectNow = () => {
       if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
       this.clearRetimedAndResetDelay();
-      const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
-      if (active?.kind === 'embedded' && active.id === best.track.id) return;
+      if (
+        this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id) &&
+        !this.hasRetimedMpvSub
+      ) {
+        return;
+      }
+      this.subtitleFixer.disableExternalStremioSubtitle();
       const ok = this.subtitleFixer.selectSubtitleTrack('embedded', best.track.id);
       if (this.settings.player.useLibmpv) {
-        if (!ok) {
-          void this.bridge.mpvSelectEmbeddedSub(best.track.id);
-        } else {
+        void this.bridge.mpvSelectEmbeddedSub(best.track.id);
+        if (ok) {
           const confirmTimer = window.setTimeout(() => {
             if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
-            const after = this.subtitleFixer.getActiveSelectedSubtitleInfo();
-            if (!after || after.kind !== 'embedded' || after.id !== best.track.id) {
+            if (!this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id)) {
+              this.subtitleFixer.disableExternalStremioSubtitle();
               this.subtitleFixer.selectSubtitleTrack('embedded', best.track.id);
               void this.bridge.mpvSelectEmbeddedSub(best.track.id);
             }
-          }, 100);
+          }, 120);
           this.embeddedGuardTimers.push(confirmTimer);
         }
       }
@@ -779,13 +786,15 @@ export class SubtitleAssist {
     selectNow();
     this.showToast('Auto Sub', `${best.displayLabel} (1/${totalCount})`, totalCount > 1, false);
 
-    // Guard against Stremio Web's own late-arriving external-subtitle auto-loader overwriting
-    // our embedded selection ~0.5s–1.4s after playback begins.
-    for (const guardDelay of [500, 1400]) {
+    // Guard against Stremio Web's own late-arriving external-subtitle addons overwriting
+    // our embedded selection up to ~7.5s after playback begins (stops immediately if user switches manually).
+    for (const guardDelay of [400, 1200, 2600, 4500, 7500]) {
       const guardTimer = window.setTimeout(() => {
         if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
-        const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
-        if (!active || active.kind !== 'embedded' || active.id !== best.track.id) {
+        if (
+          !this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id) ||
+          this.hasRetimedMpvSub
+        ) {
           selectNow();
         }
       }, guardDelay);

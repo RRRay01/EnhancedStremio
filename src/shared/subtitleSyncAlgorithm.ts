@@ -19,6 +19,12 @@ export interface SyncCorrelationOutput {
   offsetSec: number;
   confidence: number;
   matchedCues: number;
+  /** Best raw correlation/Dice score at the chosen lag */
+  bestRawScore?: number;
+  /** Best raw correlation/Dice score near 0s (|offset| <= 0.5s) */
+  zeroScore?: number;
+  /** Peak prominence z-score above the lag distribution noise floor */
+  zScore?: number;
 }
 
 function parseHmsTimestamp(raw: string): number | null {
@@ -275,18 +281,51 @@ export function findBestSyncOffset(
   const mean = sumScores / count;
   const variance = Math.max(1e-9, sumSq / count - mean * mean);
   const std = Math.sqrt(variance);
+
+  // Measure alignment near 0s (already in sync) so a minor spurious peak far away never overrides an in-sync subtitle
+  const zeroRadiusBins = Math.max(1, Math.round(0.5 / stepSec));
+  let zeroBestLag = 0;
+  let zeroBestScore = -1;
+  for (let lag = -Math.min(maxLagBins, zeroRadiusBins); lag <= Math.min(maxLagBins, zeroRadiusBins); lag++) {
+    const s = scores[lag + maxLagBins];
+    if (s > zeroBestScore) {
+      zeroBestScore = s;
+      zeroBestLag = lag;
+    }
+  }
+  const zeroZScore = (zeroBestScore - mean) / std;
+
+  const candidateOffsetSec = bestLag * stepSec;
+  if (Math.abs(candidateOffsetSec) >= 0.5 && zeroBestScore > 0) {
+    const isLargeShift = Math.abs(candidateOffsetSec) > 8;
+    const zeroIsCredible = zeroBestScore >= 0.25 && zeroZScore >= 2.0;
+    const beatsZeroClearly = isLargeShift
+      ? bestScore >= zeroBestScore * 1.55 && (bestScore - mean) / std >= 4.5
+      : bestScore >= zeroBestScore * 1.06 + 0.015;
+    if (zeroIsCredible && !beatsZeroClearly) {
+      bestLag = zeroBestLag;
+      bestScore = zeroBestScore;
+    }
+  }
+
   const zScore = (bestScore - mean) / std;
 
   // Confidence combines Dice overlap strength and peak prominence (z-score above noise floor)
-  const prominenceConf = Math.max(0, Math.min(1, (zScore - 1.5) / 5.5));
+  const prominenceConf = Math.max(0, Math.min(1, (zScore - 1.8) / 5.5));
   const overlapConf = Math.max(0, Math.min(1, bestScore / 0.55));
-  const confidence = Math.round(Math.min(1, prominenceConf * 0.65 + overlapConf * 0.35) * 100) / 100;
+  const confidence =
+    bestScore < 0.12
+      ? 0
+      : Math.round(Math.min(1, prominenceConf * 0.65 + overlapConf * 0.35) * 100) / 100;
 
   const offsetSec = Math.round(bestLag * stepSec * 100) / 100;
   return {
     offsetSec: Object.is(offsetSec, -0) ? 0 : offsetSec,
     confidence,
     matchedCues: relevantTargetCues,
+    bestRawScore: bestScore,
+    zeroScore: Math.max(0, zeroBestScore),
+    zScore,
   };
 }
 
@@ -715,6 +754,33 @@ export function findBestEnvelopeSyncOffset(
     }
   }
 
+  // Measure exact alignment near 0s (|offset| <= 0.5s) to prevent noisy large-offset false positives
+  const zeroRadiusFrames = Math.max(1, Math.round(0.5 / frameStepSec));
+  let zeroBestLag = 0;
+  let zeroBestScore = -Infinity;
+  for (let lag = -Math.min(maxLag, zeroRadiusFrames); lag <= Math.min(maxLag, zeroRadiusFrames); lag++) {
+    const s = scoreAtLag(lag);
+    if (s > zeroBestScore) {
+      zeroBestScore = s;
+      zeroBestLag = lag;
+    }
+  }
+  const zeroZScore = (zeroBestScore - mean) / std;
+  const rawBestZScore = (bestScore - mean) / std;
+
+  const candidateOffsetSec = bestLag * frameStepSec;
+  if (Math.abs(candidateOffsetSec) >= 0.5 && zeroBestScore > 0) {
+    const isLargeShift = Math.abs(candidateOffsetSec) > 8;
+    const zeroIsCredible = zeroBestScore >= 0.16 && zeroZScore >= 2.2;
+    const beatsZeroClearly = isLargeShift
+      ? bestScore >= zeroBestScore * 1.6 && rawBestZScore >= 4.8
+      : bestScore >= zeroBestScore * 1.08 + 0.015;
+    if (zeroIsCredible && !beatsZeroClearly) {
+      bestLag = zeroBestLag;
+      bestScore = zeroBestScore;
+    }
+  }
+
   // Parabolic sub-frame interpolation around bestLag for ~0.02s precision
   let refinedLag = bestLag;
   if (bestLag > -maxLag && bestLag < maxLag) {
@@ -728,10 +794,12 @@ export function findBestEnvelopeSyncOffset(
   }
 
   const zScore = (bestScore - mean) / std;
-  const prominenceConf = Math.max(0, Math.min(1, (zScore - 2.0) / 5.5));
-  const corrConf = Math.max(0, Math.min(1, bestScore / 0.42));
+  // Across ±60s (~800 coarse lags), pure random noise routinely hits z ≈ 3.0–3.3 and r ≈ 0.12.
+  // Baseline z=2.6 and minimum r=0.14 filter out random noise while preserving genuine shifts.
+  const prominenceConf = Math.max(0, Math.min(1, (zScore - 2.6) / 5.2));
+  const corrConf = Math.max(0, Math.min(1, bestScore / 0.44));
   const confidence =
-    bestScore <= 0.04
+    bestScore < 0.14
       ? 0
       : Math.round(Math.min(1, prominenceConf * 0.65 + corrConf * 0.35) * 100) / 100;
 
@@ -740,7 +808,107 @@ export function findBestEnvelopeSyncOffset(
     offsetSec: Object.is(offsetSec, -0) ? 0 : offsetSec,
     confidence,
     matchedCues: relevantCues,
+    bestRawScore: bestScore,
+    zeroScore: Math.max(0, zeroBestScore),
+    zScore,
   };
+}
+
+/**
+ * Evaluates how well a single candidate `offsetSec` aligns target intervals against one reference
+ * window (envelope Pearson correlation or interval Dice overlap). Used to cross-check large
+ * single-window shifts against `0s` across all extracted windows.
+ */
+function scoreCandidateOffsetOnWindow(
+  win: MultiWindowRef,
+  targetIntervals: readonly TimeInterval[],
+  offsetSec: number,
+  stepSec: number,
+): number {
+  if (win.envelope && win.envelope.length >= 40) {
+    const env = win.envelope;
+    const n = env.length;
+    const dt = win.frameStepSec ?? 0.05;
+    let refMean = 0;
+    for (let i = 0; i < n; i++) refMean += env[i];
+    refMean /= n;
+    let refEnergy = 0;
+    for (let i = 0; i < n; i++) {
+      const v = env[i] - refMean;
+      refEnergy += v * v;
+    }
+    if (refEnergy < 1e-4) return 0;
+
+    const tgt = new Float32Array(n);
+    const winStart = win.windowStartSec;
+    const winEnd = winStart + n * dt;
+    for (const iv of targetIntervals) {
+      const s = iv.startSec + offsetSec;
+      const e = iv.endSec + offsetSec;
+      if (e < winStart || s > winEnd) continue;
+      const b0 = Math.max(0, Math.floor((s - winStart) / dt));
+      const b1 = Math.min(n - 1, Math.ceil((e - winStart) / dt));
+      for (let b = b0; b <= b1; b++) {
+        const boost = b - b0 <= 3 ? 1.35 : 1.0;
+        if (boost > tgt[b]) tgt[b] = boost;
+      }
+    }
+    let sumT = 0;
+    let sumTSq = 0;
+    let dot = 0;
+    for (let i = 0; i < n; i++) {
+      const t = tgt[i];
+      sumT += t;
+      sumTSq += t * t;
+      dot += (env[i] - refMean) * t;
+    }
+    const varT = sumTSq - (sumT * sumT) / n;
+    if (varT < 1e-4) return 0;
+    return dot / (Math.sqrt(refEnergy) * Math.sqrt(varT));
+  }
+
+  if (win.intervals && win.intervals.length >= 3) {
+    const winStart = win.windowStartSec;
+    const winEnd = win.windowEndSec;
+    const numBins = Math.min(60_000, Math.ceil((winEnd - winStart) / stepSec) + 1);
+    if (numBins < 20) return 0;
+    const refMask = new Uint8Array(numBins);
+    const tgtMask = new Uint8Array(numBins);
+    let refOnes = 0;
+    let tgtOnes = 0;
+    for (const iv of win.intervals) {
+      if (iv.endSec < winStart || iv.startSec > winEnd) continue;
+      const b0 = Math.max(0, Math.floor((iv.startSec - winStart) / stepSec));
+      const b1 = Math.min(numBins - 1, Math.ceil((iv.endSec - winStart) / stepSec));
+      for (let b = b0; b <= b1; b++) {
+        if (refMask[b] === 0) {
+          refMask[b] = 1;
+          refOnes++;
+        }
+      }
+    }
+    for (const iv of targetIntervals) {
+      const s = iv.startSec + offsetSec;
+      const e = iv.endSec + offsetSec;
+      if (e < winStart || s > winEnd) continue;
+      const b0 = Math.max(0, Math.floor((s - winStart) / stepSec));
+      const b1 = Math.min(numBins - 1, Math.ceil((e - winStart) / stepSec));
+      for (let b = b0; b <= b1; b++) {
+        if (tgtMask[b] === 0) {
+          tgtMask[b] = 1;
+          tgtOnes++;
+        }
+      }
+    }
+    if (refOnes < 10 || tgtOnes < 10) return 0;
+    let overlap = 0;
+    for (let b = 0; b < numBins; b++) {
+      if (refMask[b] && tgtMask[b]) overlap++;
+    }
+    return (2 * overlap) / (refOnes + tgtOnes);
+  }
+
+  return 0;
 }
 
 /**
@@ -790,10 +958,11 @@ export function computeMultiWindowSync(
     };
   }
 
-  const confident = evaluated.filter((e) => e.out.confidence >= 0.22);
+  const confident = evaluated.filter((e) => e.out.confidence >= 0.25);
 
-  // Check if at least 2 windows (even mildly confident >= 0.16) agree tightly on the same offset!
-  const agreementPool = confident.length >= 2 ? confident : evaluated.filter((e) => e.out.confidence >= 0.16);
+  // Always check ALL mildly confident windows (>= 0.16) for multi-window consensus so two agreeing
+  // windows (e.g. both near 0s) cleanly outvote a single noisy outlier at -40s!
+  const agreementPool = evaluated.filter((e) => e.out.confidence >= 0.16);
   if (agreementPool.length >= 2) {
     let bestCluster: typeof agreementPool = [];
     for (const anchor of agreementPool) {
@@ -834,13 +1003,48 @@ export function computeMultiWindowSync(
     }
   }
 
-  // If 0 or 1 confident windows, pick single strongest
-  if (confident.length <= 1) {
-    const primary = [...evaluated].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+  // Helper: cross-check a candidate single-window offset against 0s across ALL windows
+  const evaluateSingleWinnerSafely = (primary: (typeof evaluated)[number]): TwoWindowSyncOutput => {
     const isZero = Math.abs(primary.out.offsetSec) < 0.15;
+    if (!isZero && Math.abs(primary.out.offsetSec) > 8) {
+      // Cross-check candidate large shift vs 0s across all extracted windows
+      const avgScoreAtZero =
+        evaluated.reduce((s, e) => s + scoreCandidateOffsetOnWindow(e.win, targetIntervals, 0, stepSec), 0) /
+        evaluated.length;
+      const avgScoreAtCand =
+        evaluated.reduce(
+          (s, e) => s + scoreCandidateOffsetOnWindow(e.win, targetIntervals, primary.out.offsetSec, stepSec),
+          0,
+        ) / evaluated.length;
+
+      // If 0s aligns better or nearly as well across all windows, the subtitle is already in sync!
+      if (avgScoreAtZero >= 0.14 && avgScoreAtZero >= avgScoreAtCand * 0.85) {
+        const inSyncConf = Math.round(Math.min(0.85, Math.max(0.35, avgScoreAtZero * 1.4)) * 100) / 100;
+        return {
+          transform: { mode: 'in-sync', offsetSec: 0 },
+          syncMode: 'in-sync',
+          confidence: inSyncConf,
+          matchedCues: evaluated.reduce((s, e) => s + e.out.matchedCues, 0),
+          offsetSec: 0,
+        };
+      }
+
+      // Without multi-window agreement, a large shift (> 8s) requires genuinely high confidence
+      const minConfForUnconfirmedLargeShift = evaluated.length >= 2 ? 0.62 : 0.48;
+      if (primary.out.confidence < minConfForUnconfirmedLargeShift) {
+        return {
+          transform: { mode: 'shifted', offsetSec: 0 },
+          syncMode: 'unverified',
+          confidence: Math.min(primary.out.confidence, 0.2),
+          matchedCues: primary.out.matchedCues,
+          offsetSec: 0,
+        };
+      }
+    }
+
     const syncMode: SubtitleSyncMode =
-      primary.out.confidence < 0.22 ? 'unverified' : isZero ? 'in-sync' : 'shifted';
-    const offset = isZero ? 0 : primary.out.offsetSec;
+      primary.out.confidence < 0.25 ? 'unverified' : isZero ? 'in-sync' : 'shifted';
+    const offset = isZero || syncMode === 'unverified' ? 0 : primary.out.offsetSec;
     return {
       transform: { mode: syncMode === 'in-sync' ? 'in-sync' : 'shifted', offsetSec: offset },
       syncMode,
@@ -848,10 +1052,23 @@ export function computeMultiWindowSync(
       matchedCues: primary.out.matchedCues,
       offsetSec: offset,
     };
+  };
+
+  // If 0 or 1 confident windows, safely validate the single strongest window
+  if (confident.length <= 1) {
+    const primary = [...evaluated].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+    return evaluateSingleWinnerSafely(primary);
   }
 
-  // >= 2 confident windows with different offsets -> fit FPS drift or piecewise cut using earliest & latest
-  const ordered = [...confident].sort((a, b) => a.win.centerSec - b.win.centerSec);
+  // >= 2 confident windows with different offsets -> fit FPS drift or piecewise cut ONLY when
+  // both endpoint windows are genuinely reliable (prevents 1 noisy window from triggering fake drift!)
+  const strongWindows = confident.filter((e) => e.out.confidence >= 0.35);
+  if (strongWindows.length < 2) {
+    const primary = [...confident].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+    return evaluateSingleWinnerSafely(primary);
+  }
+
+  const ordered = [...strongWindows].sort((a, b) => a.win.centerSec - b.win.centerSec);
   const first = ordered[0];
   const last = ordered[ordered.length - 1];
   const avgConfidence = Math.round(((first.out.confidence + last.out.confidence) / 2) * 100) / 100;
@@ -889,6 +1106,12 @@ export function computeMultiWindowSync(
       scale: snapped.ratio,
       fpsLabel: snapped.label,
     };
+  }
+
+  // Require stronger confidence (>= 0.48 on both endpoints) for non-standard linear drift or piecewise cuts
+  if (first.out.confidence < 0.48 || last.out.confidence < 0.48) {
+    const primary = [...strongWindows].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+    return evaluateSingleWinnerSafely(primary);
   }
 
   if (rawScale >= 0.94 && rawScale <= 1.06) {

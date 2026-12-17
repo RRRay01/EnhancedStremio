@@ -886,7 +886,10 @@ export class SubtitleFixer {
 
   getEmbeddedTrackCount(): number {
     const ctrl = this.findStremioVideoController();
-    const embedded = ctrl.state?.subtitlesTracks;
+    const embedded =
+      Array.isArray(ctrl.state?.subtitlesTracks) && ctrl.state.subtitlesTracks.length > 0
+        ? ctrl.state.subtitlesTracks
+        : ctrl.subtitlesTracks;
     return Array.isArray(embedded) ? embedded.length : 0;
   }
 
@@ -912,7 +915,10 @@ export class SubtitleFixer {
     const seenExternalIds = new Set<string>();
     const seenExternalUrls = new Set<string>();
 
-    const embedded = state?.subtitlesTracks;
+    const embedded =
+      Array.isArray(state?.subtitlesTracks) && state.subtitlesTracks.length > 0
+        ? state.subtitlesTracks
+        : ctrl.subtitlesTracks;
     if (Array.isArray(embedded)) {
       for (const raw of embedded) {
         if (!raw || typeof raw !== 'object') continue;
@@ -981,6 +987,31 @@ export class SubtitleFixer {
     }
 
     return result;
+  }
+
+  hasActiveExternalSubtitle(): boolean {
+    const ctrl = this.findStremioVideoController();
+    const selExtra = ctrl.state?.selectedExtraSubtitlesTrackId;
+    return (
+      (typeof selExtra === 'string' || typeof selExtra === 'number') &&
+      String(selExtra).length > 0
+    );
+  }
+
+  isExclusivelyEmbeddedTrackSelected(trackId: string): boolean {
+    const ctrl = this.findStremioVideoController();
+    const state = ctrl.state;
+    if (!state) return false;
+    const selEmb = state.selectedSubtitlesTrackId;
+    const selExtra = state.selectedExtraSubtitlesTrackId;
+    const hasExtra =
+      (typeof selExtra === 'string' || typeof selExtra === 'number') &&
+      String(selExtra).length > 0;
+    if (hasExtra) return false;
+    return (
+      (typeof selEmb === 'string' || typeof selEmb === 'number') &&
+      String(selEmb) === String(trackId)
+    );
   }
 
   getActiveSelectedSubtitleInfo(): { kind: 'embedded' | 'external'; id: string } | null {
@@ -1277,6 +1308,7 @@ export class SubtitleFixer {
     setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
     dispatch?: (action: Record<string, unknown>) => void;
     state?: Record<string, unknown>;
+    subtitlesTracks?: unknown[];
     extraSubtitlesTracks?: unknown[];
   } {
     const result: {
@@ -1288,6 +1320,7 @@ export class SubtitleFixer {
       setSelectedExtraSubtitlesTrack?: (id: string | null) => void;
       dispatch?: (action: Record<string, unknown>) => void;
       state?: Record<string, unknown>;
+      subtitlesTracks?: unknown[];
       extraSubtitlesTracks?: unknown[];
     } = {};
 
@@ -1348,6 +1381,13 @@ export class SubtitleFixer {
           ) => void;
         }
         if (
+          (!result.subtitlesTracks || result.subtitlesTracks.length === 0) &&
+          Array.isArray(props.subtitlesTracks) &&
+          props.subtitlesTracks.length > 0
+        ) {
+          result.subtitlesTracks = props.subtitlesTracks;
+        }
+        if (
           (!result.extraSubtitlesTracks || result.extraSubtitlesTracks.length === 0) &&
           Array.isArray(props.extraSubtitlesTracks) &&
           props.extraSubtitlesTracks.length > 0
@@ -1396,8 +1436,20 @@ export class SubtitleFixer {
             if (setExtraFn && !result.setSelectedExtraSubtitlesTrack) {
               result.setSelectedExtraSubtitlesTrack = setExtraFn as (id: string | null) => void;
             }
-            if (!result.state) {
+            const prevHasEmbedded =
+              Array.isArray(result.state?.subtitlesTracks) &&
+              (result.state?.subtitlesTracks as unknown[]).length > 0;
+            const nextHasEmbedded =
+              Array.isArray(st.subtitlesTracks) && st.subtitlesTracks.length > 0;
+            if (!result.state || (!prevHasEmbedded && nextHasEmbedded)) {
               result.state = st;
+            }
+            if (
+              (!result.subtitlesTracks || result.subtitlesTracks.length === 0) &&
+              Array.isArray(st.subtitlesTracks) &&
+              st.subtitlesTracks.length > 0
+            ) {
+              result.subtitlesTracks = st.subtitlesTracks;
             }
             if (
               (!result.extraSubtitlesTracks || result.extraSubtitlesTracks.length === 0) &&
@@ -1423,6 +1475,8 @@ export class SubtitleFixer {
       if (
         result.state &&
         result.dispatch &&
+        result.subtitlesTracks &&
+        result.subtitlesTracks.length > 0 &&
         result.extraSubtitlesTracks &&
         result.extraSubtitlesTracks.length > 0 &&
         (result.onSubtitlesTrackSelected || result.setSelectedSubtitlesTrack || result.setSubtitlesDelay)

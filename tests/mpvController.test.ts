@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluateEndFileDecision,
   getDefaultMpvStartupOptions,
+  pickBestReferenceEmbeddedSubIndex,
   shouldResetSubDelayOnSidChange,
 } from '../src/main/mpvController';
 
@@ -225,5 +226,32 @@ describe('MpvController startup options & playback lifecycle', () => {
         hasExternalSubLoadedInMpv: false,
       }),
     ).toBe(true);
+  });
+
+  it('pickBestReferenceEmbeddedSubIndex skips bitmap codecs and deprioritizes Forced/Signs tracks', () => {
+    // 0: PGS bitmap, 1: Forced Signs & Songs ASS, 2: Full English dialogue SRT -> picks 2
+    expect(
+      pickBestReferenceEmbeddedSubIndex([
+        { codec: 'hdmv_pgs_subtitle', lang: 'eng', title: 'English PGS' },
+        { codec: 'ass', lang: 'eng', title: 'Signs & Songs (Forced)', forced: true },
+        { codec: 'subrip', lang: 'eng', title: 'English Full' },
+      ]),
+    ).toBe(2);
+
+    // Falls back to forced text track only when no full dialogue track exists
+    expect(
+      pickBestReferenceEmbeddedSubIndex([
+        { codec: 'dvd_subtitle', lang: 'eng' },
+        { codec: 'ass', lang: 'eng', title: 'Forced', forced: true },
+      ]),
+    ).toBe(1);
+
+    // Returns -1 when only bitmap subtitles exist
+    expect(
+      pickBestReferenceEmbeddedSubIndex([
+        { codec: 'hdmv_pgs_subtitle', lang: 'eng' },
+        { codec: 'vobsub', lang: 'ara' },
+      ]),
+    ).toBe(-1);
   });
 });

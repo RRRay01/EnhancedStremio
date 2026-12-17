@@ -523,7 +523,7 @@ export class SubtitleSyncService {
         },
       );
       const refIntervals = parseSubtitleIntervals(extracted.stdout);
-      if (refIntervals.length >= 4) {
+      if (refIntervals.length >= 5) {
         return {
           intervals: refIntervals,
           windowStartSec: startSec,
@@ -606,6 +606,10 @@ export class SubtitleSyncService {
       if (late > w1 + 120) {
         starts.push(late);
       }
+    } else if (durationSec <= 0 && w1 < 60) {
+      // When duration isn't known yet near playback start (often opening theme/credits),
+      // also sample ~4 minutes in so intro music alone never dominates alignment.
+      starts.push(240);
     }
     return starts.sort((a, b) => a - b);
   }
@@ -1141,14 +1145,29 @@ export class SubtitleSyncService {
       maxOffsetSec: 60,
     });
 
-    if (sync.confidence < 0.22) {
+    if (sync.syncMode === 'unverified' || sync.confidence < 0.3) {
       return {
         ok: false,
         offsetSec: 0,
         confidence: sync.confidence,
         method: 'none',
         matchedCues: 0,
-        message: 'Low confidence alignment. Press Shift+S and click the spoken line to sync instantly.',
+        message: 'Low confidence alignment — subtitle left unchanged. Press Shift+S to click the spoken line.',
+      };
+    }
+
+    if (
+      sync.syncMode !== 'in-sync' &&
+      Math.abs(sync.offsetSec) > 8 &&
+      sync.confidence < 0.5
+    ) {
+      return {
+        ok: false,
+        offsetSec: 0,
+        confidence: sync.confidence,
+        method: 'none',
+        matchedCues: 0,
+        message: 'Uncertain large shift rejected to protect sync. Press Shift+S to pick the spoken line.',
       };
     }
 

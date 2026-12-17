@@ -323,4 +323,135 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
     expect(multiFpsRes.fpsLabel).toBe('25 → 23.976 fps');
     expect(multiFpsRes.scale).toBeCloseTo(palToNtsc, 4);
   });
+
+  it('never shifts an already-synced subtitle to -40s when one window is noisy or contains music/intro', () => {
+    const sampleRate = 8000;
+    const winLenSec = 70;
+
+    // Synthesize 8kHz mono PCM with speech bursts
+    const synthPcm = (windowStartSec: number, dialogueIntervals: TimeInterval[]): Int16Array => {
+      const totalSamples = Math.round(winLenSec * sampleRate);
+      const pcm = new Int16Array(totalSamples);
+      for (let i = 0; i < totalSamples; i++) {
+        const tLocal = i / sampleRate;
+        const tGlobal = windowStartSec + tLocal;
+        let amp = 0.04 * Math.sin(2 * Math.PI * 240 * tLocal);
+        for (const iv of dialogueIntervals) {
+          if (tGlobal >= iv.startSec && tGlobal <= iv.endSec) {
+            const syllabic = 0.65 + 0.35 * Math.sin(2 * Math.PI * 4.5 * (tGlobal - iv.startSec));
+            amp +=
+              0.42 *
+              syllabic *
+              (0.6 * Math.sin(2 * Math.PI * 430 * tLocal) + 0.4 * Math.sin(2 * Math.PI * 1180 * tLocal));
+            break;
+          }
+        }
+        pcm[i] = Math.max(-32767, Math.min(32767, Math.round(amp * 32767)));
+      }
+      return pcm;
+    };
+
+    // Already-synced target cues across 3 windows (true offset = 0s)
+    const baseOffsets = [5.0, 11.4, 18.2, 26.5, 34.1, 42.8, 51.0, 59.4];
+    const makeWin = (start: number): TimeInterval[] =>
+      baseOffsets.map((o, idx) => ({
+        startSec: start + o,
+        endSec: start + o + 1.7 + (idx % 3) * 0.4,
+      }));
+
+    const w1Ref = makeWin(180);
+    const w2Ref = makeWin(540);
+    const w3Ref = makeWin(960);
+
+    // Target is already synced on w2 & w3, PLUS has extra cues 40s later in w1
+    // (simulating an opening credits / music window that correlates falsely at -40s)
+    const w1SpuriousShifted = w1Ref.map((iv) => ({
+      startSec: iv.startSec + 40.0,
+      endSec: iv.endSec + 40.0,
+    }));
+    const target = [...w1SpuriousShifted, ...w2Ref, ...w3Ref];
+
+    const env1 = extractSpeechActivityEnvelope(synthPcm(180, w1Ref), sampleRate, 0.05);
+    const env2 = extractSpeechActivityEnvelope(synthPcm(540, w2Ref), sampleRate, 0.05);
+    const env3 = extractSpeechActivityEnvelope(synthPcm(960, w3Ref), sampleRate, 0.05);
+
+    const res = computeMultiWindowSync(
+      [
+        { windowStartSec: 180, windowEndSec: 250, centerSec: 215, envelope: env1, frameStepSec: 0.05 },
+        { windowStartSec: 540, windowEndSec: 610, centerSec: 575, envelope: env2, frameStepSec: 0.05 },
+        { windowStartSec: 960, windowEndSec: 1030, centerSec: 995, envelope: env3, frameStepSec: 0.05 },
+      ],
+      target,
+      { maxOffsetSec: 60 },
+    );
+
+    expect(res.syncMode).toBe('in-sync');
+    expect(Math.abs(res.offsetSec)).toBeLessThanOrEqual(0.25);
+
+    // Also test a 2-window case where window 1 is noisy music / unrelated audio and window 2 is
+    // already in sync (0s): must stay in-sync at 0s and never apply a fake -40s shift or warp!
+    const noisyMusicIntervals: TimeInterval[] = [
+      { startSec: 183, endSec: 187.5 },
+      { startSec: 194, endSec: 199.2 },
+      { startSec: 208, endSec: 214.0 },
+      { startSec: 223, endSec: 228.5 },
+      { startSec: 237, endSec: 243.0 },
+    ];
+    const noisyEnv1 = extractSpeechActivityEnvelope(synthPcm(180, noisyMusicIntervals), sampleRate, 0.05);
+    const twoWinRes = computeMultiWindowSync(
+      [
+        { windowStartSec: 180, windowEndSec: 250, centerSec: 215, envelope: noisyEnv1, frameStepSec: 0.05 },
+        { windowStartSec: 540, windowEndSec: 610, centerSec: 575, envelope: env2, frameStepSec: 0.05 },
+      ],
+      [...w1SpuriousShifted, ...w2Ref],
+      { maxOffsetSec: 60 },
+    );
+    expect(twoWinRes.syncMode).toBe('in-sync');
+    expect(Math.abs(twoWinRes.offsetSec)).toBeLessThanOrEqual(0.25);
+
+    // Single-window zero-offset hysteresis: when 0s already aligns cleanly, an unrelated
+    // repetition at -40s must NOT hijack the offset away from 0s.
+    const dualPeakTarget = [...w2Ref, ...w2Ref.map((iv) => ({ startSec: iv.startSec + 40, endSec: iv.endSec + 40 }))];
+    const zeroHysteresisRes = findBestEnvelopeSyncOffset(env2, 540, 0.05, dualPeakTarget, { maxOffsetSec: 60 });
+    expect(Math.abs(zeroHysteresisRes.offsetSec)).toBeLessThanOrEqual(0.25);
+  });
+
+  it('rejects random uncorrelated dialogue over +-60s instead of hallucinating a large shift', () => {
+    // Deterministic PRNG for reproducible uncorrelated intervals
+    let seed = 1337;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 0xffffffff;
+    };
+
+    const makeRandomIntervals = (start: number, count: number): TimeInterval[] => {
+      const out: TimeInterval[] = [];
+      let t = start + 2;
+      for (let i = 0; i < count; i++) {
+        const dur = 1.0 + rand() * 2.2;
+        out.push({ startSec: t, endSec: t + dur });
+        t += dur + 1.5 + rand() * 5.0;
+      }
+      return out;
+    };
+
+    const ref1 = makeRandomIntervals(200, 12);
+    const ref2 = makeRandomIntervals(700, 12);
+    // Completely unrelated target subtitle intervals
+    const unrelatedTarget = [...makeRandomIntervals(140, 22), ...makeRandomIntervals(640, 22)];
+
+    const res = computeMultiWindowSync(
+      [
+        { windowStartSec: 200, windowEndSec: 275, centerSec: 237.5, intervals: ref1 },
+        { windowStartSec: 700, windowEndSec: 775, centerSec: 737.5, intervals: ref2 },
+      ],
+      unrelatedTarget,
+      { maxOffsetSec: 60 },
+    );
+
+    // Must never confidently claim a large shift like -40s on uncorrelated intervals
+    const acceptedLargeShift = res.syncMode !== 'unverified' && res.confidence >= 0.3 && Math.abs(res.offsetSec) > 8;
+    expect(acceptedLargeShift).toBe(false);
+  });
 });
+
