@@ -1,3 +1,4 @@
+import { classifyStreamProbePolicy } from '../shared/streamScorer';
 import type {
   AppSettings,
   EnhancedBridgeAPI,
@@ -409,7 +410,9 @@ export class StreamPickerUI {
   }
 
   private playStream(item: RankedStream): void {
-    void this.bridge.prewarmStream(item.stream);
+    if (!item.isUncachedDebrid) {
+      void this.bridge.prewarmStream(item.stream, { userInitiated: true });
+    }
 
     const rawDesc = (item.stream.title ?? item.stream.description ?? '').trim();
     const firstLine = rawDesc.split('\n')[0]?.trim();
@@ -502,8 +505,30 @@ export class StreamPickerUI {
       return;
     }
 
-    const maxList = Math.max(5, Math.min(50, this.settings.streamPicker.maxProbeLookups || 50));
+    const rawCap =
+      typeof this.settings.streamPicker.maxProbeLookups === 'number'
+        ? this.settings.streamPicker.maxProbeLookups
+        : 10;
+    const probeCap = Math.max(0, Math.min(30, rawCap));
+    const maxList = Math.max(20, probeCap);
     const others = (this.response?.streams ?? []).slice(0, maxList);
+    const hasProbeableStream = others.some((s) => {
+      if (s.stream.infoHash) return true;
+      if (!s.stream.url || !/^https?:\/\//i.test(s.stream.url)) return false;
+      const policy = classifyStreamProbePolicy(s.stream);
+      return policy === 'direct-fast' || policy === 'debrid-throttled';
+    });
+    const slotSafeCount = this.response?.slotSafeSkippedCount ?? 0;
+    const headStatusHtml = this.response?.probedCount
+      ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· ${this.response.probedCount} verified</span>`
+      : slotSafeCount > 0
+        ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· Slot-safe</span>`
+        : '';
+    const probeBtnHtml = hasProbeableStream
+      ? `<button class="btn-sm" data-action="probe" ${this.probing ? 'disabled' : ''} title="Check direct streams for embedded subtitles (TorBox links stay slot-safe)">
+            ${this.probing ? 'Probing...' : probeCap > 0 ? `Probe ${probeCap}` : 'Probe'}
+          </button>`
+      : '';
     const listHtml = this.expanded
       ? `
         <div class="list">
@@ -532,11 +557,9 @@ export class StreamPickerUI {
     this.setCardVisible(true);
     this.cardEl.innerHTML = `
       <div class="head">
-        <div class="head-title">Recommended Stream${this.response?.probedCount ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· ${this.response.probedCount} probed</span>` : ''}</div>
+        <div class="head-title">Recommended Stream${headStatusHtml}</div>
         <div class="head-actions">
-          <button class="btn-sm" data-action="probe" ${this.probing ? 'disabled' : ''} title="Probe up to ${maxList} streams for embedded subtitle tracks">
-            ${this.probing ? 'Probing...' : `Probe ${maxList}`}
-          </button>
+          ${probeBtnHtml}
           <button class="btn-sm" data-action="toggle-list">${this.expanded ? 'Less' : `Top ${others.length}`}</button>
           <button class="btn-sm" data-action="dismiss" title="Hide for this episode" aria-label="Hide">${SE_ICONS.close}</button>
         </div>
@@ -661,10 +684,12 @@ export class StreamPickerUI {
         const idx = Number(el.dataset.playIdx);
         const item = this.response?.streams?.[idx];
         if (!item?.stream.url) return;
+        const policy = classifyStreamProbePolicy(item.stream);
+        if (policy === 'skip-slot-limited' || policy === 'skip-uncached') return;
         this.clearHoverTimer();
         this.hoverTimer = window.setTimeout(() => {
           this.hoverTimer = null;
-          void this.bridge.prewarmStream(item.stream);
+          void this.bridge.prewarmStream(item.stream, { userInitiated: false });
         }, 150);
       });
       el.addEventListener('mouseleave', () => {

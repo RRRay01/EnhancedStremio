@@ -2529,10 +2529,10 @@ export class EnhancedPanel {
           </div>
           <div class="setting-row">
             <div>
-              <div class="setting-label">Fast Stream Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups}</span></div>
-              <div class="setting-hint">EBML/MP4 header probes per title (5–50)</div>
+              <div class="setting-label">Fast Stream Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
+              <div class="setting-hint">Header probes for direct streams (0–30). TorBox links are automatically slot-protected and learned on play.</div>
             </div>
-            <input class="slider-input" type="range" min="5" max="50" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
+            <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
           </div>
         </div>
       `
@@ -2782,7 +2782,7 @@ export class EnhancedPanel {
     const probeSlider = this.bodyEl.querySelector<HTMLInputElement>('[data-probe-lookups-slider]');
     probeSlider?.addEventListener('input', () => {
       const lbl = this.bodyEl.querySelector<HTMLElement>('[data-probe-lookups-label]');
-      if (lbl) lbl.textContent = probeSlider.value;
+      if (lbl) lbl.textContent = probeSlider.value === '0' ? 'Off' : probeSlider.value;
     });
     probeSlider?.addEventListener('change', () => {
       const maxProbeLookups = Number(probeSlider.value);

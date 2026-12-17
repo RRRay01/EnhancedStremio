@@ -7,6 +7,7 @@ import type {
   MpvChapter,
   MpvPlaybackState,
   MpvRuntimeStatus,
+  ProbedSubtitleTrack,
   SubtitleStylePresetId,
 } from '../shared/types';
 
@@ -139,6 +140,44 @@ export function normalizeMpvTrackList(parsed: unknown): unknown {
   });
 }
 
+/**
+ * Extracts normalized embedded (non-external) subtitle tracks from mpv's JSON `track-list`.
+ * `ready` is only true once at least one video or audio stream is present so we never
+ * prematurely cache an empty track list before libmpv finishes demuxing the container header.
+ */
+export function extractEmbeddedSubtitleTracksFromMpvTrackList(parsed: unknown): {
+  ready: boolean;
+  tracks: ProbedSubtitleTrack[];
+} {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return { ready: false, tracks: [] };
+  }
+  let hasMediaTrack = false;
+  const tracks: ProbedSubtitleTrack[] = [];
+
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== 'object') continue;
+    const t = entry as Record<string, unknown>;
+    if (t.type === 'video' || t.type === 'audio') {
+      hasMediaTrack = true;
+      continue;
+    }
+    if (t.type !== 'sub' || t.external === true) continue;
+    const rawLang = typeof t.lang === 'string' ? t.lang : undefined;
+    const rawTitle = typeof t.title === 'string' ? t.title : undefined;
+    const language = normalizeSubtitleLanguageCode(rawLang, rawTitle);
+    const codec = String(t.codec ?? 'unknown').toLowerCase();
+    tracks.push({
+      language,
+      title: rawTitle,
+      codec,
+      isAss: codec === 'ass' || codec === 'ssa',
+    });
+  }
+
+  return { ready: hasMediaTrack, tracks };
+}
+
 export function parseMpvPropertyValue(name: string, raw: string | null): unknown {
   if (raw === null) return null;
   if (BOOLEAN_PROPS.has(name)) {
@@ -229,6 +268,7 @@ export interface MpvControllerCallbacks {
   onQuitRequest(): void;
   onPlaybackStarting?: () => void;
   onPlaybackStopped?: () => void;
+  onEmbeddedTracksDiscovered?: (rawUrl: string, tracks: ProbedSubtitleTrack[]) => void;
   resolveCachedUrl?: (rawUrl: string) => string | null;
   wrapStreamUrl?: (rawUrl: string) => { url: string; proxied: boolean };
 }
@@ -339,6 +379,7 @@ export class MpvController {
   private cachedAudioCodec: string | undefined;
   private cachedHwdec: string | undefined;
   private cachedMediaMetaTracksRaw: string | null = null;
+  private learnedTracksForUrl: string | null = null;
   private lastPlaybackState: MpvPlaybackState = {
     active: false,
     playing: false,
@@ -1183,6 +1224,7 @@ export class MpvController {
     this.cachedAudioCodec = undefined;
     this.cachedHwdec = undefined;
     this.cachedMediaMetaTracksRaw = null;
+    this.learnedTracksForUrl = null;
   }
 
   private pollObservedProperties(forceEmitPlayback: boolean): void {
@@ -1265,6 +1307,23 @@ export class MpvController {
         }
         if (!this.cachedHwdec) {
           this.cachedHwdec = this.getPropString('hwdec-current') ?? undefined;
+        }
+        if (
+          tracksRaw &&
+          this.activeRawUrl &&
+          this.learnedTracksForUrl !== this.activeRawUrl &&
+          this.callbacks.onEmbeddedTracksDiscovered
+        ) {
+          try {
+            const parsedTracks = JSON.parse(tracksRaw);
+            const extracted = extractEmbeddedSubtitleTracksFromMpvTrackList(parsedTracks);
+            if (extracted.ready) {
+              this.learnedTracksForUrl = this.activeRawUrl;
+              this.callbacks.onEmbeddedTracksDiscovered(this.activeRawUrl, extracted.tracks);
+            }
+          } catch {
+            // Ignore malformed track-list JSON
+          }
         }
       }
 

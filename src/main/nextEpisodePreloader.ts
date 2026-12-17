@@ -231,12 +231,25 @@ export class NextEpisodePreloader {
         playerHashUrl: best.playerHashUrl,
       });
 
-      // Warm up the next episode's torrent/HTTP stream directly into LocalStreamProxy RAM (2 MiB Head + 512 KiB Tail)
+      // Skip prewarming uncached Debrid links so we never queue background downloads
+      if (best.isUncachedDebrid) {
+        this.setState({
+          status: 'ready',
+          forVideoId,
+          nextEpisode: nextEp,
+          stream: best,
+          bytesPreloaded: 0,
+          playerHashUrl: best.playerHashUrl,
+        });
+        return this.getState();
+      }
+
+      // Warm up the next episode's torrent/HTTP stream directly into LocalStreamProxy RAM (2 blocks Head + Tail)
       const warm = await this.streamPickerService.prewarmStream(
         best.stream,
         controller.signal,
         8 * 1024 * 1024,
-        { allowDuringPlayback: true, prefetchBlocks: 2 },
+        { allowDuringPlayback: true, prefetchBlocks: 2, userInitiated: true },
       );
       if (controller.signal.aborted) return this.getState();
 

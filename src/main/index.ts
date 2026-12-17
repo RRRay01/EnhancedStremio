@@ -815,12 +815,17 @@ function registerIpcHandlers(
     return streamPickerService.getRecommendedStreams(request);
   });
 
-  ipcMain.handle('se:streams:prewarm', async (event, stream: StremioStreamRaw) => {
-    assertMainWindowSender(event);
-    if (!streamPickerService) return { ok: false };
-    const res = await streamPickerService.prewarmStream(stream, undefined, 2 * 1024 * 1024);
-    return { ok: res.ok };
-  });
+  ipcMain.handle(
+    'se:streams:prewarm',
+    async (event, stream: StremioStreamRaw, options?: { userInitiated?: boolean }) => {
+      assertMainWindowSender(event);
+      if (!streamPickerService) return { ok: false };
+      const res = await streamPickerService.prewarmStream(stream, undefined, 2 * 1024 * 1024, {
+        userInitiated: Boolean(options?.userInitiated),
+      });
+      return { ok: res.ok };
+    },
+  );
 
   // Next-Episode Preloader (#3)
   ipcMain.handle(
@@ -1126,6 +1131,9 @@ async function createMainWindow(
       },
       onPlaybackStopped: () => {
         localStreamProxy?.abortActiveStream();
+      },
+      onEmbeddedTracksDiscovered: (rawUrl, tracks) => {
+        streamPickerService?.recordPlayedStreamSubtitles(rawUrl, tracks);
       },
       resolveCachedUrl: (rawUrl) => streamUrlResolver?.getCachedFinalUrl(rawUrl) ?? null,
       wrapStreamUrl: (rawUrl) => {

@@ -21,7 +21,7 @@ const VALID_SUB_PRESETS = new Set<SubtitleStylePresetId>([
 
 function clampProbeLookups(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.max(5, Math.min(50, Math.round(value)));
+  return Math.max(0, Math.min(30, Math.round(value)));
 }
 
 function clampDelay(value: unknown, fallback: number): number {
@@ -233,9 +233,11 @@ export class SettingsStore {
       }
       const raw = readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<AppSettings>;
-      const hadLegacyDefaultProbeCap = parsed?.streamPicker?.maxProbeLookups === 12;
+      const hadLegacyHighProbeCap =
+        parsed?.streamPicker?.maxProbeLookups === 50 ||
+        parsed?.streamPicker?.maxProbeLookups === 12;
       const merged = mergeSettings(DEFAULT_APP_SETTINGS, parsed);
-      if (hadLegacyDefaultProbeCap) {
+      if (hadLegacyHighProbeCap) {
         merged.streamPicker.maxProbeLookups = DEFAULT_APP_SETTINGS.streamPicker.maxProbeLookups;
         this.settings = merged;
         this.saveToDisk();

@@ -84,6 +84,7 @@ const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
   { provider: 'RD+', regex: /\[?\bRD\+\]?/i },
   { provider: 'AD+', regex: /\[?\bAD\+\]?/i },
   { provider: 'TB+', regex: /\[?\bTB\+\]?/i },
+  { provider: 'TB+', regex: /\btorbox\s*\((?:instant|your\s+media|cached)\)/i },
   { provider: 'PM+', regex: /\[?\bPM\+\]?/i },
   { provider: 'DL+', regex: /\[?\bDL\+\]?/i },
   { provider: 'ED+', regex: /\[?\bED\+\]?/i },
@@ -92,7 +93,63 @@ const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
 ];
 
 const UNCACHED_DEBRID_REGEX =
-  /\[(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|⏳|-)\]|\b(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|⏳)|⏳/i;
+  /\[(?:RD|AD|TB|PM|DL|ED|OC)(?:\s*(?:download|dl|uncached|⏳|⬇️|-))?\]|\b(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|uncached|⏳|⬇️)|[⏳⬇️]|\btorbox\s*\(download\)|\buncached\b/i;
+
+const TORBOX_URL_REGEX =
+  /(?:^https?:\/\/[^/]*torbox\.app\b|\/(?:resolve|playback|stream|play)\/[^?]*\btorbox\b|\/torbox\/|[?&](?:service|debrid|provider)=torbox\b)/i;
+
+const TORBOX_TEXT_REGEX =
+  /\btorbox\b|\[TB(?:[+\-⏳⚡⬇️]|\s+(?:download|dl|cached|instant|uncached))?\]|(?:^|[\s|•·([])TB[+⚡⏳⬇️](?=$|[\s|•·)\]])|(?:^|[\s|•·([])[⚡⏳⬇️]\s*TB(?=$|[\s|•·)\]+])/i;
+
+const DEBRID_RESOLVER_URL_REGEX =
+  /(?:\/resolve\/(?:torbox|realdebrid|alldebrid|premiumize|debridlink|offcloud|easydebrid|putio|pikpak|debrid)\b|\/(?:torbox|realdebrid|alldebrid|premiumize|debridlink|offcloud|easydebrid)\/|\/(?:playback|stremio\/torz)\/|torrentio\.strem\.fun\/resolve|comet\.|mediafusion\.|stremthru\.|jackettio\.|knightcrawler\.|aiostreams\.|torbox\.app\/|real-debrid\.com\/|alldebrid\.com\/|premiumize\.me\/|debrid-link\.com\/)/i;
+
+const DEBRID_PROVIDER_TEXT_REGEX =
+  /\b(?:torbox|real-?debrid|alldebrid|premiumize|debrid-?link|offcloud|easydebrid)\b|\[(?:RD|AD|TB|PM|DL|ED|OC)[+\-⏳⚡⬇️]?\]|(?:^|[\s|•·([])(?:RD|AD|TB|PM|DL|ED|OC)\+(?=$|[\s|•·)\]])/i;
+
+export type StreamProbePolicy =
+  | 'direct-fast'
+  | 'debrid-throttled'
+  | 'skip-slot-limited'
+  | 'skip-uncached';
+
+export function buildStreamCombinedText(stream: StremioStreamRaw): string {
+  return [
+    stream.name ?? '',
+    stream.addonName ?? '',
+    stream.title ?? '',
+    stream.description ?? '',
+    stream.behaviorHints?.filename ?? '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Returns true if the stream is served through TorBox (where hitting resolver URLs
+ * invokes TorBox's API and can occupy active/queued download slots).
+ */
+export function isTorBoxStream(stream: StremioStreamRaw, combinedText?: string): boolean {
+  if (typeof stream.url === 'string' && TORBOX_URL_REGEX.test(stream.url)) {
+    return true;
+  }
+  const text = combinedText ?? buildStreamCombinedText(stream);
+  return TORBOX_TEXT_REGEX.test(text);
+}
+
+/**
+ * Returns true if the stream URL points to a Debrid resolver/proxy endpoint rather than
+ * a plain direct media CDN URL.
+ */
+export function isDebridResolverUrl(rawUrl?: string, combinedText?: string): boolean {
+  if (typeof rawUrl === 'string' && DEBRID_RESOLVER_URL_REGEX.test(rawUrl)) {
+    return true;
+  }
+  if (typeof rawUrl === 'string' && /^https?:\/\//i.test(rawUrl) && combinedText) {
+    return DEBRID_PROVIDER_TEXT_REGEX.test(combinedText);
+  }
+  return false;
+}
 
 export function getLanguageSpec(code: string): LanguageSpec {
   const norm = code.trim().toLowerCase();
@@ -305,15 +362,31 @@ export function detectCachedDebrid(
   stream: StremioStreamRaw,
   combinedText: string,
 ): { isCached: boolean; isUncached?: boolean; provider?: string } {
+  // Explicit uncached markers (e.g. [TB download], ⏳, ⬇️, Uncached) take priority over everything
+  // unless an explicit cached marker (+ / ⚡ / Instant / Your Media) is present.
+  let cachedMatch: { provider: string } | null = null;
   for (const pat of CACHED_DEBRID_PATTERNS) {
     if (pat.regex.test(combinedText)) {
-      return { isCached: true, isUncached: false, provider: pat.provider };
+      cachedMatch = { provider: pat.provider };
+      break;
     }
+  }
+  if (cachedMatch) {
+    const provider =
+      cachedMatch.provider === 'Cached' && isTorBoxStream(stream, combinedText)
+        ? 'TB+'
+        : cachedMatch.provider;
+    return { isCached: true, isUncached: false, provider };
   }
   if (UNCACHED_DEBRID_REGEX.test(combinedText)) {
     return { isCached: false, isUncached: true };
   }
-  // Direct HTTPS URL without a torrent infoHash is an instant HTTP/Debrid stream
+  // A Debrid resolver URL without any cached (+/⚡/Instant) badge is uncached or unknown-cache:
+  // never misclassify it as "Direct HTTP" (which would trigger unwanted download slots on probe!).
+  if (isDebridResolverUrl(stream.url, combinedText)) {
+    return { isCached: false, isUncached: true };
+  }
+  // Direct HTTPS URL without a torrent infoHash or Debrid resolver is an instant direct HTTP stream
   if (
     typeof stream.url === 'string' &&
     /^https?:\/\//i.test(stream.url) &&
@@ -322,6 +395,28 @@ export function detectCachedDebrid(
     return { isCached: true, isUncached: false, provider: 'Direct HTTP' };
   }
   return { isCached: false, isUncached: false };
+}
+
+/**
+ * Determines whether a stream can be safely header-probed / prewarmed without exhausting
+ * Debrid or TorBox active/queued download slots.
+ */
+export function classifyStreamProbePolicy(
+  stream: StremioStreamRaw,
+  combinedText?: string,
+): StreamProbePolicy {
+  const text = combinedText ?? buildStreamCombinedText(stream);
+  const debrid = detectCachedDebrid(stream, text);
+  if (debrid.isUncached) {
+    return 'skip-uncached';
+  }
+  if (isTorBoxStream(stream, text)) {
+    return 'skip-slot-limited';
+  }
+  if (isDebridResolverUrl(stream.url, text)) {
+    return 'debrid-throttled';
+  }
+  return 'direct-fast';
 }
 
 export interface RankStreamsOptions {
@@ -361,7 +456,13 @@ export function rankStreams(
     const isHdr = /\b(?:hdr10\+?|hdr|dolby\s*vision|\bdv\b)\b/i.test(combinedText);
     const debrid = detectCachedDebrid(stream, combinedText);
 
-    const hasPreferredSubHint = langSpec.textPatterns.some((re) => re.test(combinedText));
+    const addonSubHint =
+      Array.isArray(stream.subtitles) &&
+      stream.subtitles.some((sub) =>
+        matchesPreferredLanguage({ language: sub?.lang ?? '', title: sub?.id ?? '' }, langSpec.code),
+      );
+    const hasPreferredSubHint =
+      addonSubHint || langSpec.textPatterns.some((re) => re.test(combinedText));
     const hasMultiSubHint = MULTI_SUB_PATTERNS.some((re) => re.test(combinedText));
 
     const probedSubtitles = options.probedSubtitlesById?.get(id);

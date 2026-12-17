@@ -259,6 +259,11 @@ export interface StremioStreamRaw {
     videoSize?: number;
     notWebReady?: boolean;
   };
+  subtitles?: Array<{
+    id?: string;
+    url?: string;
+    lang?: string;
+  }>;
   addonName?: string;
   addonId?: string;
   addonTransportUrl?: string;
@@ -311,6 +316,7 @@ export interface StreamPickerResponse {
   streams: RankedStream[];
   recommended: RankedStream | null;
   probedCount: number;
+  slotSafeSkippedCount?: number;
   queriedAddons: number;
   fetchedAt: number;
   error?: string;
@@ -565,7 +571,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     preferredSubLang: 'ara',
     preferCachedDebrid: true,
     autoProbeTopStreams: true,
-    maxProbeLookups: 50,
+    maxProbeLookups: 10,
   },
   downloads: {
     directory: '',
@@ -707,7 +713,10 @@ export interface EnhancedBridgeAPI {
   chooseDownloadDirectory(): Promise<string | null>;
   // Stream Recommended Picker (#4)
   getRecommendedStreams(request: StreamPickerRequest): Promise<StreamPickerResponse>;
-  prewarmStream(stream: StremioStreamRaw): Promise<{ ok: boolean }>;
+  prewarmStream(
+    stream: StremioStreamRaw,
+    options?: { userInitiated?: boolean },
+  ): Promise<{ ok: boolean }>;
   // Next-Episode Preloader (#3)
   preloadNextEpisode(request: {
     imdbId: string;

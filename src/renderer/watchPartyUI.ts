@@ -795,7 +795,9 @@ export class WatchPartyUI {
       });
 
       if (chosen?.playerHashUrl) {
-        void this.bridge.prewarmStream(chosen.stream);
+        if (!chosen.isUncachedDebrid) {
+          void this.bridge.prewarmStream(chosen.stream, { userInitiated: true });
+        }
         this.suppressLocalPublishUntil = Date.now() + 3000;
         window.location.hash = chosen.playerHashUrl;
         this.armLaunchStuckWatchdog(pending, detailHash, mySeq);

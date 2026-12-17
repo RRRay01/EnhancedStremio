@@ -2,9 +2,12 @@ import { inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   buildStremioPlayerHashUrl,
+  classifyStreamProbePolicy,
   detectCachedDebrid,
   encodeZlibStoredBytes,
   getStreamUniqueId,
+  isDebridResolverUrl,
+  isTorBoxStream,
   matchesPreferredLanguage,
   rankStreams,
 } from '../src/shared/streamScorer';
@@ -350,5 +353,87 @@ describe('streamScorer', () => {
     expect(ranked[0].isHealthy).toBe(true);
     expect(ranked[1].stream.infoHash).toBe(dyingOneSeedWithSub.infoHash);
     expect(ranked[1].isHealthy).toBe(false);
+  });
+
+  it('classifies TorBox cached vs uncached streams accurately and never falls back to Direct HTTP', () => {
+    const cachedTbTorrentio: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.mkv\n💾 2.4 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key123/hash/0/movie.mkv',
+    };
+    const cachedTbYourMedia: StremioStreamRaw = {
+      name: 'TorBox (Your Media) 4K',
+      title: 'Movie.2025.2160p.WEB-DL.mkv',
+      url: 'https://stremio.torbox.app/stream/abc123',
+    };
+    const uncachedTbBracket: StremioStreamRaw = {
+      name: '[TB] Comet 1080p',
+      title: 'Movie.2025.1080p.BluRay.mkv',
+      url: 'https://comet.elfhosted.com/playback/abcdef1234567890',
+    };
+    const uncachedTbArrow: StremioStreamRaw = {
+      name: 'TB ⬇️ MediaFusion 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.mkv',
+      url: 'https://mediafusion.elfhosted.com/streaming_provider/torbox/abcdef',
+    };
+    const uncachedTbNoBadgeUrl: StremioStreamRaw = {
+      name: 'Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.mkv',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key123/hash/0/movie.mkv',
+    };
+    const directCdnNtb: StremioStreamRaw = {
+      name: 'Direct CDN 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL.NTb.mkv\n💾 1.8 GB',
+      url: 'https://cdn.example.com/videos/show-s01e01.mkv',
+    };
+
+    expect(isTorBoxStream(cachedTbTorrentio)).toBe(true);
+    expect(classifyStreamProbePolicy(cachedTbTorrentio)).toBe('skip-slot-limited');
+    expect(detectCachedDebrid(cachedTbTorrentio, `${cachedTbTorrentio.name} ${cachedTbTorrentio.title}`)).toEqual({
+      isCached: true,
+      isUncached: false,
+      provider: 'TB+',
+    });
+
+    expect(isTorBoxStream(cachedTbYourMedia)).toBe(true);
+    expect(classifyStreamProbePolicy(cachedTbYourMedia)).toBe('skip-slot-limited');
+    expect(detectCachedDebrid(cachedTbYourMedia, cachedTbYourMedia.name!)).toEqual({
+      isCached: true,
+      isUncached: false,
+      provider: 'TB+',
+    });
+
+    expect(isTorBoxStream(uncachedTbBracket)).toBe(true);
+    expect(classifyStreamProbePolicy(uncachedTbBracket)).toBe('skip-uncached');
+    expect(detectCachedDebrid(uncachedTbBracket, uncachedTbBracket.name!).isUncached).toBe(true);
+
+    expect(isTorBoxStream(uncachedTbArrow)).toBe(true);
+    expect(classifyStreamProbePolicy(uncachedTbArrow)).toBe('skip-uncached');
+
+    expect(isTorBoxStream(uncachedTbNoBadgeUrl)).toBe(true);
+    expect(classifyStreamProbePolicy(uncachedTbNoBadgeUrl)).toBe('skip-uncached');
+
+    // Release group NTb on a genuine direct CDN must NOT be misclassified as TorBox or Debrid!
+    expect(isTorBoxStream(directCdnNtb)).toBe(false);
+    expect(isDebridResolverUrl(directCdnNtb.url, `${directCdnNtb.name} ${directCdnNtb.title}`)).toBe(false);
+    expect(classifyStreamProbePolicy(directCdnNtb)).toBe('direct-fast');
+  });
+
+  it('uses debrid-throttled policy for cached non-TorBox Debrid and zero-slot addon subtitles hint', () => {
+    const cachedRd: StremioStreamRaw = {
+      name: '[RD+] Torrentio 1080p',
+      title: 'Show.S01E01.1080p.WEB-DL.mkv\n💾 1.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/realdebrid/key/hash/0/show.mkv',
+      subtitles: [{ id: 'sub-1', lang: 'ara', url: 'https://subs.example/ar.vtt' }],
+    };
+    expect(isTorBoxStream(cachedRd)).toBe(false);
+    expect(classifyStreamProbePolicy(cachedRd)).toBe('debrid-throttled');
+
+    const ranked = rankStreams([cachedRd], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+    expect(ranked[0].hasPreferredSubHint).toBe(true);
   });
 });

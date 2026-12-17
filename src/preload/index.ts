@@ -77,7 +77,8 @@ const bridge: EnhancedBridgeAPI = {
   // Stream Recommended Picker (#4)
   getRecommendedStreams: (request: StreamPickerRequest) =>
     ipcRenderer.invoke('se:streams:recommend', request),
-  prewarmStream: (stream: StremioStreamRaw) => ipcRenderer.invoke('se:streams:prewarm', stream),
+  prewarmStream: (stream: StremioStreamRaw, options?: { userInitiated?: boolean }) =>
+    ipcRenderer.invoke('se:streams:prewarm', stream, options),
 
   // Next-Episode Preloader (#3)
   preloadNextEpisode: (request) => ipcRenderer.invoke('se:nextEpisode:preload', request),
