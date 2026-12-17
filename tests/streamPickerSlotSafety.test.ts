@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { extractEmbeddedSubtitleTracksFromMpvTrackList } from '../src/main/mpvController';
 import { SettingsStore } from '../src/main/settingsStore';
-import { StreamPickerService } from '../src/main/streamPickerService';
+import { planHintFirstProbeQueue, StreamPickerService } from '../src/main/streamPickerService';
 import type { StremioDataService } from '../src/main/stremioDataService';
+import { rankStreams } from '../src/shared/streamScorer';
 import type { StremioLibrarySnapshot, StremioStreamRaw } from '../src/shared/types';
 
 function encodeVintSize(len: number): Buffer {
@@ -68,6 +69,16 @@ describe('StreamPickerService TorBox & Debrid slot safety', () => {
       const payload = urlPath.includes('ara') ? mkvAra : mkvEng;
       setTimeout(() => {
         currentMediaRequests--;
+        if (urlPath.includes('err500')) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Internal Server Error');
+          return;
+        }
+        if (urlPath.includes('err429')) {
+          res.writeHead(429, { 'Content-Type': 'text/plain' });
+          res.end('Too Many Requests');
+          return;
+        }
         res.writeHead(206, {
           'Content-Type': 'video/x-matroska',
           'Content-Range': `bytes 0-${payload.length - 1}/${payload.length}`,
@@ -338,6 +349,234 @@ describe('StreamPickerService TorBox & Debrid slot safety', () => {
       streamPicker: { ...store.get().streamPicker, maxProbeLookups: 99 },
     });
     expect(clamped.streamPicker.maxProbeLookups).toBe(30);
+
+    // stopAfterVerifiedCount clamps cleanly to 1..3 and defaults to 1
+    expect(store.get().streamPicker.stopAfterVerifiedCount).toBe(1);
+    expect(
+      store.update({
+        streamPicker: { ...store.get().streamPicker, stopAfterVerifiedCount: 0 },
+      }).streamPicker.stopAfterVerifiedCount,
+    ).toBe(1);
+    expect(
+      store.update({
+        streamPicker: { ...store.get().streamPicker, stopAfterVerifiedCount: 9 },
+      }).streamPicker.stopAfterVerifiedCount,
+    ).toBe(3);
+  });
+
+  it('probes hinted cached TorBox streams strictly 1-by-1 (explicit before likely) and stops immediately on 1st verified Arabic match', async () => {
+    const store = new SettingsStore(tempDir);
+    store.update({
+      streamPicker: {
+        ...store.get().streamPicker,
+        maxProbeLookups: 20,
+        stopAfterVerifiedCount: 1,
+        probeCachedTorBox: true,
+      },
+    });
+
+    addonStreams = [
+      // Unhinted 4K cached TorBox -> MUST be skipped (0 requests!)
+      {
+        name: '[TB+] Torrentio 4K',
+        title: 'Movie.2025.2160p.BluRay.x265-SCENE.mkv\n💾 12.0 GB',
+        url: `${baseUrl}/resolve/torbox/key/hash0/0/unhinted-4k.mkv`,
+        behaviorHints: { filename: 'unhinted-4k.mkv', videoSize: 12_000_000_000 },
+      },
+      // Uncached TorBox WITH Arabic hint -> MUST NEVER be probed!
+      {
+        name: '[TB download] Torrentio 1080p',
+        title: 'Movie.2025.1080p.Arabic.WEB-DL.mkv\n💾 2.4 GB',
+        url: `${baseUrl}/resolve/torbox/key/hash1/0/uncached-ara.mkv`,
+        behaviorHints: { filename: 'uncached-ara.mkv', videoSize: 2_400_000_000 },
+      },
+      // Tier-2 likely cached TorBox (Netflix WEB-DL) — higher res than Tier-1 explicit
+      {
+        name: '[TB+] Torrentio 4K',
+        title: 'Movie.2025.2160p.NF.WEB-DL.HDR10.mkv\n💾 7.0 GB',
+        url: `${baseUrl}/resolve/torbox/key/hash2/0/likely-nf-ara.mkv`,
+        behaviorHints: { filename: 'Movie.2025.2160p.NF.WEB-DL.HDR10.mkv', videoSize: 7_000_000_000 },
+      },
+      // Tier-1 explicit Arabic hint cached TorBox (1080p) -> MUST be probed FIRST!
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Movie.2025.1080p.WEB-DL.Arabic.🇸🇦.mkv\n💾 2.1 GB',
+        url: `${baseUrl}/resolve/torbox/key/hash3/0/explicit-ara.mkv`,
+        behaviorHints: { filename: 'Movie.2025.1080p.WEB-DL.Arabic.mkv', videoSize: 2_100_000_000 },
+      },
+      // Extra hinted cached TorBox streams that must never be touched after #1 matches
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Movie.2025.1080p.DSNP.WEB-DL.mkv\n💾 2.0 GB',
+        url: `${baseUrl}/resolve/torbox/key/hash4/0/likely-dsnp-ara.mkv`,
+        behaviorHints: { filename: 'Movie.2025.1080p.DSNP.WEB-DL.mkv', videoSize: 2_000_000_000 },
+      },
+    ];
+
+    const svc = createService(store);
+    try {
+      const res = await svc.getRecommendedStreams({
+        type: 'movie',
+        imdbId: 'tt5555555',
+        videoId: 'tt5555555',
+      });
+
+      // Strictly 1-by-1 sequential execution and stopped immediately after 1st verified Arabic hit!
+      expect(maxConcurrentMediaRequests).toBe(1);
+      expect(mediaRequests).toEqual(['/resolve/torbox/key/hash3/0/explicit-ara.mkv']);
+      expect(res.recommended?.hasVerifiedPreferredSub).toBe(true);
+      expect(res.recommended?.stream.url).toContain('explicit-ara.mkv');
+      expect(res.verifiedCount).toBe(1);
+      expect(res.earlyStopped).toBe(true);
+    } finally {
+      svc.dispose();
+    }
+  });
+
+  it('respects stopAfterVerifiedCount=3 sequentially and stops as soon as 3 verified matches are found', async () => {
+    const store = new SettingsStore(tempDir);
+    store.update({
+      streamPicker: {
+        ...store.get().streamPicker,
+        maxProbeLookups: 20,
+        stopAfterVerifiedCount: 3,
+      },
+    });
+
+    // 7 hinted direct CDN streams: #0 eng (miss), #1 ara (hit 1), #2 ara (hit 2), #3 eng (miss), #4 ara (hit 3), #5..6 ara (never probed!)
+    const suffixes = ['eng0', 'ara1', 'ara2', 'eng3', 'ara4', 'ara5', 'ara6'];
+    addonStreams = suffixes.map((tag, i) => ({
+      name: `Direct CDN 1080p #${i}`,
+      title: `Show.S01E01.1080p.NF.WEB-DL.R${i}.mkv\n💾 ${(2.0 - i * 0.05).toFixed(2)} GB`,
+      url: `${baseUrl}/videos/${tag}.mkv`,
+      behaviorHints: { filename: `Show.S01E01.NF.R${i}.mkv`, videoSize: 2_000_000_000 - i * 1000 },
+    }));
+
+    const svc = createService(store);
+    try {
+      const res = await svc.getRecommendedStreams({
+        type: 'series',
+        imdbId: 'tt6666666',
+        videoId: 'tt6666666:1:1',
+      });
+
+      expect(maxConcurrentMediaRequests).toBe(1);
+      // Should probe exactly 5 streams (eng0, ara1, ara2, eng3, ara4) and stop before ara5 & ara6!
+      expect(mediaRequests).toEqual([
+        '/videos/eng0.mkv',
+        '/videos/ara1.mkv',
+        '/videos/ara2.mkv',
+        '/videos/eng3.mkv',
+        '/videos/ara4.mkv',
+      ]);
+      expect(res.verifiedCount).toBe(3);
+      expect(res.earlyStopped).toBe(true);
+    } finally {
+      svc.dispose();
+    }
+  });
+
+  it('trips circuit breaker immediately on TorBox HTTP 500/429 and aborts remaining TorBox probes', async () => {
+    const store = new SettingsStore(tempDir);
+    store.update({
+      streamPicker: {
+        ...store.get().streamPicker,
+        maxProbeLookups: 15,
+        stopAfterVerifiedCount: 1,
+        probeCachedTorBox: true,
+      },
+    });
+
+    addonStreams = [
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Show.S01E01.1080p.Arabic.WEB-DL.mkv\n💾 2.0 GB',
+        url: `${baseUrl}/resolve/torbox/key/h1/0/err500-ara.mkv`,
+        behaviorHints: { filename: 'Show.S01E01.1080p.Arabic.WEB-DL.mkv', videoSize: 2_000_000_001 },
+      },
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Show.S01E01.1080p.NF.WEB-DL.mkv\n💾 1.9 GB',
+        url: `${baseUrl}/resolve/torbox/key/h2/0/second-ara.mkv`,
+        behaviorHints: { filename: 'Show.S01E01.1080p.NF.WEB-DL.mkv', videoSize: 1_900_000_002 },
+      },
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Show.S01E01.1080p.DSNP.WEB-DL.mkv\n💾 1.8 GB',
+        url: `${baseUrl}/resolve/torbox/key/h3/0/third-ara.mkv`,
+        behaviorHints: { filename: 'Show.S01E01.1080p.DSNP.WEB-DL.mkv', videoSize: 1_800_000_003 },
+      },
+    ];
+
+    const svc = createService(store);
+    try {
+      const res = await svc.getRecommendedStreams({
+        type: 'series',
+        imdbId: 'tt7777777',
+        videoId: 'tt7777777:1:1',
+      });
+
+      // Only 1 TorBox probe attempted before HTTP 500 tripped the circuit breaker!
+      expect(mediaRequests).toEqual(['/resolve/torbox/key/h1/0/err500-ara.mkv']);
+      expect(res.circuitBreakerTripped).toBe(true);
+    } finally {
+      svc.dispose();
+    }
+  });
+
+  it('planHintFirstProbeQueue finds explicit hints buried past the top 10 unhinted streams and honors probeCachedTorBox=false', () => {
+    const raw: StremioStreamRaw[] = [
+      ...Array.from({ length: 12 }, (_, i) => ({
+        name: 'Direct CDN 4K',
+        title: `Movie.2025.2160p.BluRay.R${i}.mkv\n💾 10.0 GB`,
+        url: `https://cdn.example.com/unhinted-${i}.mkv`,
+        behaviorHints: { filename: `unhinted-${i}.mkv`, videoSize: 10_000_000_000 + i },
+      })),
+      {
+        name: 'Direct CDN 720p',
+        title: 'Movie.2025.720p.Arabic.WEB-DL.mkv\n💾 0.9 GB',
+        url: 'https://cdn.example.com/buried-explicit-ara.mkv',
+        behaviorHints: { filename: 'buried-explicit-ara.mkv', videoSize: 900_000_000 },
+      },
+      {
+        name: '[TB+] Torrentio 1080p',
+        title: 'Movie.2025.1080p.NF.WEB-DL.mkv\n💾 2.0 GB',
+        url: 'https://torrentio.strem.fun/resolve/torbox/key/h99/0/tb-nf.mkv',
+        behaviorHints: { filename: 'tb-nf.mkv', videoSize: 2_000_000_000 },
+      },
+    ];
+
+    const ranked = rankStreams(raw, {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+
+    const planWithTb = planHintFirstProbeQueue(ranked, {
+      effectiveCap: 5,
+      stopAfterVerifiedCount: 1,
+      autoProbeTopStreams: true,
+      probeTop: false,
+      probeCachedTorBox: true,
+      alreadyProbedIds: new Set(),
+      seenDedupKeys: new Set(),
+    });
+    // Explicit Arabic buried at #13 MUST come first, then Tier-2 NF TorBox second!
+    expect(planWithTb.tasks[0].item.stream.url).toBe('https://cdn.example.com/buried-explicit-ara.mkv');
+    expect(planWithTb.tasks[0].hintTier).toBe('explicit');
+    expect(planWithTb.tasks[1].item.stream.url).toContain('tb-nf.mkv');
+    expect(planWithTb.tasks[1].hintTier).toBe('likely');
+
+    const planNoTb = planHintFirstProbeQueue(ranked, {
+      effectiveCap: 5,
+      stopAfterVerifiedCount: 1,
+      autoProbeTopStreams: true,
+      probeTop: false,
+      probeCachedTorBox: false,
+      alreadyProbedIds: new Set(),
+      seenDedupKeys: new Set(),
+    });
+    expect(planNoTb.tasks.some((t) => t.policy === 'torbox-hint-only')).toBe(false);
   });
 
   it('does not mark mpv track-list ready before video/audio demux tracks exist', () => {

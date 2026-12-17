@@ -11,6 +11,7 @@ import {
   getStreamUniqueId,
   matchesPreferredLanguage,
   rankStreams,
+  type StreamProbePolicy,
 } from '../shared/streamScorer';
 import type {
   ProbedSubtitleTrack,
@@ -19,6 +20,7 @@ import type {
   StreamPickerResponse,
   StremioLibrarySnapshot,
   StremioStreamRaw,
+  SubHintTier,
 } from '../shared/types';
 import {
   cachedIpv4Lookup,
@@ -41,16 +43,163 @@ const STREAM_CACHE_MAX_ENTRIES = 60;
 const PROBE_CACHE_MAX_ENTRIES = 2500;
 const RECENT_STREAMS_MAX_ENTRIES = 500;
 const MAX_PROBE_LOOKUPS_CAP = 30;
-const PROBE_POOL_CONCURRENCY = 12;
-const DEBRID_THROTTLED_MAX_PROBES = 4;
-const DEBRID_THROTTLED_CONCURRENCY = 2;
 const PROBE_TIMEOUT_MS = 1600;
 const SERVER_BASE_URL = 'http://127.0.0.1:11470';
 const ADDON_TIMEOUT_MS = 2500;
 const FIRST_ADDON_COALESCE_MS = 140;
 const PROGRESSIVE_EMIT_THROTTLE_MS = 80;
-const PROMISING_SUB_GROUP_REGEX =
-  /\b(?:flux|ntb|amzn|atvp|dsnp|hmax|nf|tepes|cmrg|successfulcrab|playweb|ggwp|subsplease|erai[\s.-]?raws|varyg|toons?hub|judas|ember)\b/i;
+
+export interface ProbePlanTask {
+  item: RankedStream;
+  allowTorrent: boolean;
+  policy: StreamProbePolicy;
+  hintTier: SubHintTier;
+}
+
+export interface PlanHintFirstProbeOptions {
+  effectiveCap: number;
+  stopAfterVerifiedCount: number;
+  autoProbeTopStreams: boolean;
+  probeTop: boolean;
+  probeCachedTorBox: boolean;
+  alreadyProbedIds: { has(id: string): boolean };
+  seenDedupKeys: Set<string>;
+  existingQueuedTotal?: number;
+  existingTorBoxQueued?: number;
+  existingDebridQueued?: number;
+  existingTorrentQueued?: number;
+}
+
+const HINT_TIER_ORDER: Record<SubHintTier, number> = {
+  explicit: 0,
+  likely: 1,
+  none: 2,
+};
+
+/**
+ * Pure Hint-First probe planner:
+ * 1. Scans ALL ranked streams (never truncating before seeing hinted items further down the list).
+ * 2. Groups eligible streams into 3 confidence tiers:
+ *    - Tier 1 (`explicit`): Explicit preferred-language hint (e.g. Arabic, 🇸🇦, ARA, Shahid, addon sub metadata)
+ *    - Tier 2 (`likely`): Multi-Sub / streaming WEB-DL / anime fansub groups (NF, ATVP, DSNP, AMZN, SubsPlease, etc.)
+ *    - Tier 3 (`none`): Unhinted streams (NEVER probed on TorBox!)
+ * 3. Preserves quality/health score ordering within each tier.
+ * 4. Enforces strict per-provider caps and never queues uncached Debrid/TorBox streams.
+ */
+export function planHintFirstProbeQueue(
+  rankedList: readonly RankedStream[],
+  options: PlanHintFirstProbeOptions,
+): {
+  tasks: ProbePlanTask[];
+  torboxQueuedDelta: number;
+  debridQueuedDelta: number;
+  torrentQueuedDelta: number;
+} {
+  const existingTotal = options.existingQueuedTotal ?? 0;
+  const remainingTotal = Math.max(0, options.effectiveCap - existingTotal);
+  if (remainingTotal <= 0) {
+    return { tasks: [], torboxQueuedDelta: 0, debridQueuedDelta: 0, torrentQueuedDelta: 0 };
+  }
+
+  const stopTarget = Math.max(1, Math.min(3, Math.round(options.stopAfterVerifiedCount || 1)));
+  // Keep TorBox attempts strictly bounded even if user sets maxProbeLookups=30
+  const torboxCap = Math.min(options.effectiveCap, Math.max(3, stopTarget + 2));
+  const debridCap = Math.min(options.effectiveCap, Math.max(4, stopTarget + 3));
+
+  let torboxQueued = options.existingTorBoxQueued ?? 0;
+  let debridQueued = options.existingDebridQueued ?? 0;
+  let torrentQueued = options.existingTorrentQueued ?? 0;
+
+  const buckets: Record<SubHintTier, ProbePlanTask[]> = {
+    explicit: [],
+    likely: [],
+    none: [],
+  };
+
+  for (const item of rankedList) {
+    const dedupKey = toContentProbeCacheKey(item.stream, item.id);
+    if (options.seenDedupKeys.has(dedupKey)) continue;
+    if (options.alreadyProbedIds.has(item.id)) {
+      options.seenDedupKeys.add(dedupKey);
+      continue;
+    }
+
+    const hintTier: SubHintTier = item.subHintTier ?? 'none';
+
+    if (
+      item.stream.url &&
+      /^https?:\/\//i.test(item.stream.url) &&
+      (options.autoProbeTopStreams || options.probeTop)
+    ) {
+      const policy = classifyStreamProbePolicy(item.stream);
+      // Uncached Debrid/TorBox must NEVER be probed (triggers cloud downloads!)
+      if (policy === 'skip-uncached') continue;
+      // Never waste background probes on unhealthy CAM/low-seeder links
+      if (!item.isHealthy) continue;
+
+      if (policy === 'torbox-hint-only') {
+        // TorBox strict safety gate: cached [TB+] only, opt-in enabled, and MUST have a subtitle hint!
+        if (!options.probeCachedTorBox || !item.isCachedDebrid || item.isUncachedDebrid) continue;
+        if (hintTier === 'none') continue;
+      }
+
+      options.seenDedupKeys.add(dedupKey);
+      buckets[hintTier].push({ item, allowTorrent: false, policy, hintTier });
+    } else if (options.probeTop && item.stream.infoHash) {
+      if (!item.isHealthy) continue;
+      options.seenDedupKeys.add(dedupKey);
+      buckets[hintTier].push({ item, allowTorrent: true, policy: 'direct-fast', hintTier });
+    }
+  }
+
+  const orderedCandidates = [...buckets.explicit, ...buckets.likely, ...buckets.none];
+  const selected: ProbePlanTask[] = [];
+  let torboxQueuedDelta = 0;
+  let debridQueuedDelta = 0;
+  let torrentQueuedDelta = 0;
+
+  for (const task of orderedCandidates) {
+    if (selected.length >= remainingTotal) break;
+
+    if (task.allowTorrent) {
+      if (torrentQueued >= 4) continue;
+      torrentQueued++;
+      torrentQueuedDelta++;
+      selected.push(task);
+      continue;
+    }
+
+    if (task.policy === 'torbox-hint-only') {
+      if (torboxQueued >= torboxCap) continue;
+      torboxQueued++;
+      torboxQueuedDelta++;
+      selected.push(task);
+      continue;
+    }
+
+    if (task.policy === 'debrid-throttled') {
+      if (debridQueued >= debridCap) continue;
+      debridQueued++;
+      debridQueuedDelta++;
+      selected.push(task);
+      continue;
+    }
+
+    selected.push(task);
+  }
+
+  return {
+    tasks: selected,
+    torboxQueuedDelta,
+    debridQueuedDelta,
+    torrentQueuedDelta,
+  };
+}
+
+function isCircuitBreakerHttpStatus(status: number | undefined): boolean {
+  if (typeof status !== 'number') return false;
+  return status === 403 || status === 429 || status >= 500;
+}
 
 function toSafeProbeCacheKey(streamId: string): string {
   if (streamId.startsWith('url:')) {
@@ -211,7 +360,10 @@ export class StreamPickerService {
   private readonly probeCachePath: string;
   private readonly diskProbeCache = new Map<string, ProbedSubtitleTrack[]>();
   private readonly probedSubtitles = new Map<string, ProbedSubtitleTrack[]>();
-  private readonly inFlightProbes = new Map<string, Promise<ProbedSubtitleTrack[] | null>>();
+  private readonly inFlightProbes = new Map<
+    string,
+    Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }>
+  >();
   private readonly streamListCache = new Map<string, CachedAddonStreams>();
   private readonly recentStreamByUrl = new Map<string, StremioStreamRaw>();
   private readonly fastProber = new FastMediaProber();
@@ -563,21 +715,21 @@ export class StreamPickerService {
     streamId: string,
     allowTorrentStart: boolean,
     probeSignal: AbortSignal,
-  ): Promise<ProbedSubtitleTrack[] | null> {
+  ): Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }> {
     const existing = this.lookupCachedProbe(stream, streamId);
-    if (existing) return existing;
+    if (existing) return { tracks: existing };
 
     const contentKey = toContentProbeCacheKey(stream, streamId);
     const pending = this.inFlightProbes.get(contentKey);
     if (pending) {
       const shared = await pending;
-      if (shared) {
-        this.probedSubtitles.set(streamId, shared);
+      if (shared.tracks) {
+        this.probedSubtitles.set(streamId, shared.tracks);
       }
       return shared;
     }
 
-    const work = (async (): Promise<ProbedSubtitleTrack[] | null> => {
+    const work = (async (): Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }> => {
       let mediaUrl: string | null = null;
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
         // Zero-network fast path: if LocalStreamProxy already prefetched Block 0, parse in 0.1 ms!
@@ -586,7 +738,7 @@ export class StreamPickerService {
           const parsedRam = parseSubtitleTracksFromHeaderBuffer(ramHead);
           if (parsedRam.parsed) {
             this.storeCachedProbe(stream, streamId, parsedRam.tracks);
-            return parsedRam.tracks;
+            return { tracks: parsedRam.tracks };
           }
         }
 
@@ -602,11 +754,16 @@ export class StreamPickerService {
         mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
       }
 
-      if (!mediaUrl || probeSignal.aborted) return null;
+      if (!mediaUrl || probeSignal.aborted) return { tracks: null };
 
       // Fast path: pure-Node incremental Matroska EBML / MP4 header prober (no ffprobe spawn!)
       if (!allowTorrentStart && stream.url && /^https?:\/\//i.test(mediaUrl)) {
-        const fast = await this.fastProber.probeUrl(mediaUrl, PROBE_TIMEOUT_MS, probeSignal);
+        const detailed = await this.fastProber.probeUrlDetailed(
+          mediaUrl,
+          PROBE_TIMEOUT_MS,
+          probeSignal,
+        );
+        const fast = detailed.result;
         if (fast) {
           this.storeCachedProbe(stream, streamId, fast.tracks);
           // Feed resolved CDN URL back into proxy & resolver so clicking Play skips Debrid 302!
@@ -614,10 +771,10 @@ export class StreamPickerService {
             this.localStreamProxy?.seedResolvedUrl(stream.url, fast.finalUrl);
             this.urlResolver?.seedResolvedUrl(stream.url, fast.finalUrl, fast.bytesRead);
           }
-          return fast.tracks;
+          return { tracks: fast.tracks };
         }
         // Do NOT fall back to slow ffprobe.exe (hlsv2/probe) on passive HTTP stream timeouts!
-        return null;
+        return { tracks: null, httpStatus: detailed.httpStatus };
       }
 
       // Fallback for torrents (only when explicitly probing infoHash streams)
@@ -631,7 +788,7 @@ export class StreamPickerService {
         }>;
       }>(probeUrl, 4500, probeSignal);
 
-      if (!probed || !Array.isArray(probed.streams)) return null;
+      if (!probed || !Array.isArray(probed.streams)) return { tracks: null };
 
       const subs: ProbedSubtitleTrack[] = probed.streams
         .filter((s) => s.track === 'subtitle')
@@ -646,7 +803,7 @@ export class StreamPickerService {
         });
 
       this.storeCachedProbe(stream, streamId, subs);
-      return subs;
+      return { tracks: subs };
     })();
 
     this.inFlightProbes.set(contentKey, work);
@@ -670,7 +827,7 @@ export class StreamPickerService {
         return { ok: false, bytesPreloaded: 0 };
       }
       // Protect TorBox slots: only prewarm TorBox links on explicit user play/next-episode action
-      if (policy === 'skip-slot-limited' && !options?.userInitiated) {
+      if (policy === 'torbox-hint-only' && !options?.userInitiated) {
         return { ok: false, bytesPreloaded: 0 };
       }
 
@@ -759,13 +916,29 @@ export class StreamPickerService {
     },
   ): Promise<StreamPickerResponse> {
     const settings = this.settingsStore.get();
-    const { preferredSubLang, preferCachedDebrid, autoProbeTopStreams, maxProbeLookups } =
-      settings.streamPicker;
+    const {
+      preferredSubLang,
+      preferCachedDebrid,
+      autoProbeTopStreams,
+      maxProbeLookups,
+      stopAfterVerifiedCount,
+      probeCachedTorBox,
+    } = settings.streamPicker;
     const rawCap =
       typeof maxProbeLookups === 'number' && Number.isFinite(maxProbeLookups)
         ? Math.round(maxProbeLookups)
         : 10;
     const lookupCap = Math.max(0, Math.min(MAX_PROBE_LOOKUPS_CAP, rawCap));
+    const stopTarget = Math.max(
+      1,
+      Math.min(
+        3,
+        typeof stopAfterVerifiedCount === 'number' && Number.isFinite(stopAfterVerifiedCount)
+          ? Math.round(stopAfterVerifiedCount)
+          : 1,
+      ),
+    );
+    const allowTorBoxHints = probeCachedTorBox !== false;
     const usingLibmpv = this.isUsingLibmpv();
 
     // If user navigated to a different episode/movie, cancel stale background probes immediately
@@ -781,11 +954,28 @@ export class StreamPickerService {
         if (!item.stream.url || !/^https?:\/\//i.test(item.stream.url)) continue;
         if (this.probedSubtitles.has(item.id)) continue;
         const policy = classifyStreamProbePolicy(item.stream);
-        if (policy === 'skip-slot-limited' || policy === 'skip-uncached') {
+        if (policy === 'skip-uncached') {
+          skipped++;
+        } else if (
+          policy === 'torbox-hint-only' &&
+          (!allowTorBoxHints || item.subHintTier === 'none')
+        ) {
           skipped++;
         }
       }
       return skipped;
+    };
+
+    const verifiedHealthyIds = new Set<string>();
+    let earlyStopped = false;
+    let circuitBreakerTripped = false;
+
+    const syncVerifiedFromRanked = (rankedList: RankedStream[]): void => {
+      for (const item of rankedList) {
+        if (item.isHealthy && item.hasVerifiedPreferredSub) {
+          verifiedHealthyIds.add(item.id);
+        }
+      }
     };
 
     const buildSafeResponse = (
@@ -793,6 +983,7 @@ export class StreamPickerService {
       currentProbedCount: number,
       queriedAddons: number,
     ): StreamPickerResponse => {
+      syncVerifiedFromRanked(currentRanked);
       const displayCap = Math.max(20, Math.min(Math.max(lookupCap, 20), 50));
       const withUrls = currentRanked.slice(0, displayCap).map((item) => {
         const { addonTransportUrl: _omitSecretUrl, ...safeStream } = item.stream;
@@ -814,6 +1005,9 @@ export class StreamPickerService {
         streams: withUrls,
         recommended: withUrls[0] ?? null,
         probedCount: currentProbedCount,
+        verifiedCount: verifiedHealthyIds.size,
+        earlyStopped,
+        circuitBreakerTripped,
         slotSafeSkippedCount: countSlotSafeSkipped(currentRanked),
         queriedAddons,
         fetchedAt: Date.now(),
@@ -853,7 +1047,7 @@ export class StreamPickerService {
       const policy = classifyStreamProbePolicy(primary.stream);
       // Never passively prewarm TorBox or uncached Debrid resolver URLs on Details open
       // (doing so triggers TorBox createtorrent and fills active/queued slots just from browsing!)
-      if (policy === 'skip-slot-limited' || policy === 'skip-uncached') return;
+      if (policy === 'torbox-hint-only' || policy === 'skip-uncached') return;
       if (policy === 'debrid-throttled' && (!primary.isCachedDebrid || primary.isUncachedDebrid)) {
         return;
       }
@@ -869,82 +1063,62 @@ export class StreamPickerService {
       }
     };
 
-    // Dynamic probe queue shared between initial fast addons and slower late-arriving addons
-    interface ProbeTask {
-      item: RankedStream;
-      allowTorrent: boolean;
-      isDebridThrottled: boolean;
-    }
-    const probeQueue: ProbeTask[] = [];
+    // Hint-First sequential 1-by-1 probe queue shared between initial and late-arriving addons
+    const probeQueue: ProbePlanTask[] = [];
     const seenDedupKeys = new Set<string>();
-    let torrentQueued = 0;
+    let torboxQueued = 0;
     let debridQueued = 0;
+    let torrentQueued = 0;
     let cursor = 0;
-    let activeWorkers = 0;
-    let activeDebridWorkers = 0;
+    let drainingQueue = false;
     let newlyProbedTotal = 0;
     let lastEmitAt = 0;
     let progressiveMode = false;
-    let foundHealthyVerifiedPreferred = false;
+    let torboxCircuitOpen = false;
+    let debridCircuitOpen = false;
 
     const enqueueProbeCandidates = (rankedList: RankedStream[]) => {
       if (extraRankHints?.skipBackgroundWarmup) return;
-      if (rankedList.some((r) => r.isHealthy && r.hasVerifiedPreferredSub)) {
-        foundHealthyVerifiedPreferred = true;
+      syncVerifiedFromRanked(rankedList);
+      if (verifiedHealthyIds.size >= stopTarget) {
+        earlyStopped = true;
+        return;
       }
       if (lookupCap <= 0 && !request.probeTop) return;
       const effectiveCap = lookupCap > 0 ? lookupCap : request.probeTop ? 4 : 0;
       if (probeQueue.length >= effectiveCap) return;
 
-      const debridCap = Math.min(effectiveCap, DEBRID_THROTTLED_MAX_PROBES);
-      const wave1: ProbeTask[] = [];
-      const wave2: ProbeTask[] = [];
-      const remainingSlots = effectiveCap - probeQueue.length;
+      const plan = planHintFirstProbeQueue(rankedList, {
+        effectiveCap,
+        stopAfterVerifiedCount: stopTarget,
+        autoProbeTopStreams,
+        probeTop: Boolean(request.probeTop),
+        probeCachedTorBox: allowTorBoxHints,
+        alreadyProbedIds: this.probedSubtitles,
+        seenDedupKeys,
+        existingQueuedTotal: probeQueue.length,
+        existingTorBoxQueued: torboxQueued,
+        existingDebridQueued: debridQueued,
+        existingTorrentQueued: torrentQueued,
+      });
 
-      for (const item of rankedList) {
-        if (wave1.length + wave2.length >= remainingSlots) break;
-        const dedupKey = toContentProbeCacheKey(item.stream, item.id);
-        if (seenDedupKeys.has(dedupKey)) continue;
-        seenDedupKeys.add(dedupKey);
+      if (plan.tasks.length === 0) return;
+      torboxQueued += plan.torboxQueuedDelta;
+      debridQueued += plan.debridQueuedDelta;
+      torrentQueued += plan.torrentQueuedDelta;
 
-        if (this.probedSubtitles.has(item.id)) continue;
+      probeQueue.push(...plan.tasks);
 
-        if (
-          item.stream.url &&
-          /^https?:\/\//i.test(item.stream.url) &&
-          (autoProbeTopStreams || request.probeTop)
-        ) {
-          const policy = classifyStreamProbePolicy(item.stream);
-          // Zero-slot protection: NEVER probe uncached Debrid or TorBox resolver URLs in the background!
-          if (policy === 'skip-uncached' || policy === 'skip-slot-limited') {
-            continue;
-          }
-
-          const isDebridThrottled = policy === 'debrid-throttled';
-          if (isDebridThrottled) {
-            if (foundHealthyVerifiedPreferred || debridQueued >= debridCap) continue;
-            debridQueued++;
-          }
-
-          const isHighProbSub =
-            item.hasPreferredSubHint ||
-            item.hasMultiSubHint ||
-            PROMISING_SUB_GROUP_REGEX.test(
-              `${item.displayName} ${item.displayTitle} ${item.stream.behaviorHints?.filename ?? ''}`,
-            );
-          if (isHighProbSub) {
-            wave1.push({ item, allowTorrent: false, isDebridThrottled });
-          } else {
-            wave2.push({ item, allowTorrent: false, isDebridThrottled });
-          }
-        } else if (request.probeTop && item.stream.infoHash && torrentQueued < 4) {
-          torrentQueued++;
-          wave2.push({ item, allowTorrent: true, isDebridThrottled: false });
-        }
+      // Re-sort only the unvisited tail so a late-arriving Tier-1 explicit hint jumps ahead of Tier-2/3
+      if (cursor < probeQueue.length) {
+        const tail = probeQueue.slice(cursor);
+        tail.sort((a, b) => {
+          const tierDiff = HINT_TIER_ORDER[a.hintTier] - HINT_TIER_ORDER[b.hintTier];
+          if (tierDiff !== 0) return tierDiff;
+          return b.item.score - a.item.score;
+        });
+        probeQueue.splice(cursor, tail.length, ...tail);
       }
-
-      // Probe highest-probability subtitle releases first so verified winners jump to #1 fast
-      probeQueue.push(...wave1, ...wave2);
     };
 
     const maybeEmitLive = (force = false) => {
@@ -959,66 +1133,70 @@ export class StreamPickerService {
       );
     };
 
+    /**
+     * Strictly 1-by-1 sequential Hint-First Early-Stop loop:
+     * - Probes one candidate at a time in descending (hintTier, qualityScore) order.
+     * - Immediately emits live UI updates the moment a verified match is found.
+     * - Stops immediately once `stopTarget` (1..3) verified healthy preferred-language matches exist.
+     * - Trips a per-provider circuit breaker on HTTP 403/429/5xx to avoid hammering TorBox/Debrid.
+     */
     const drainProbeQueue = async (): Promise<void> => {
-      if (cursor >= probeQueue.length || batchSignal.aborted) return;
-      const remainingItems = probeQueue.slice(cursor);
-      const hasOnlyDebrid = remainingItems.every((t) => t.isDebridThrottled);
-      const poolLimit = hasOnlyDebrid ? DEBRID_THROTTLED_CONCURRENCY : PROBE_POOL_CONCURRENCY;
-      const needed = Math.min(poolLimit - activeWorkers, probeQueue.length - cursor);
-      if (needed <= 0) return;
+      if (drainingQueue || cursor >= probeQueue.length || batchSignal.aborted) return;
+      drainingQueue = true;
+      try {
+        while (cursor < probeQueue.length && !batchSignal.aborted) {
+          if (verifiedHealthyIds.size >= stopTarget) {
+            earlyStopped = true;
+            break;
+          }
 
-      const worker = async () => {
-        activeWorkers++;
-        try {
-          while (cursor < probeQueue.length && !batchSignal.aborted) {
-            const idx = cursor++;
-            const { item, allowTorrent, isDebridThrottled } = probeQueue[idx];
+          const task = probeQueue[cursor++];
+          const { item, allowTorrent, policy } = task;
 
-            // Early-stop remaining Debrid resolver probes once we already found a healthy verified match
-            if (isDebridThrottled && foundHealthyVerifiedPreferred) {
-              continue;
+          if (policy === 'torbox-hint-only' && torboxCircuitOpen) continue;
+          if (policy === 'debrid-throttled' && debridCircuitOpen) continue;
+
+          const { tracks, httpStatus } = await this.probeStreamSubtitles(
+            item.stream,
+            item.id,
+            allowTorrent,
+            batchSignal,
+          );
+
+          if (tracks === null && isCircuitBreakerHttpStatus(httpStatus)) {
+            if (policy === 'torbox-hint-only') {
+              torboxCircuitOpen = true;
+              circuitBreakerTripped = true;
+            } else if (policy === 'debrid-throttled') {
+              debridCircuitOpen = true;
+              circuitBreakerTripped = true;
             }
-            if (isDebridThrottled && activeDebridWorkers >= DEBRID_THROTTLED_CONCURRENCY) {
-              // Put back at end of queue if direct workers are also running and debrid slots are busy
-              if (cursor < probeQueue.length) {
-                probeQueue.push(probeQueue[idx]);
-                continue;
+            continue;
+          }
+
+          if (tracks !== null) {
+            newlyProbedTotal++;
+            const isVerifiedMatch =
+              Boolean(item.isHealthy) &&
+              tracks.some((t) => matchesPreferredLanguage(t, preferredSubLang));
+            if (isVerifiedMatch) {
+              verifiedHealthyIds.add(item.id);
+              if (verifiedHealthyIds.size >= stopTarget) {
+                earlyStopped = true;
               }
-            }
-
-            if (isDebridThrottled) activeDebridWorkers++;
-            let tracks: ProbedSubtitleTrack[] | null = null;
-            try {
-              tracks = await this.probeStreamSubtitles(
-                item.stream,
-                item.id,
-                allowTorrent,
-                batchSignal,
-              );
-            } finally {
-              if (isDebridThrottled) activeDebridWorkers--;
-            }
-
-            if (tracks !== null) {
-              newlyProbedTotal++;
-              if (
-                item.isHealthy &&
-                tracks.some((t) => matchesPreferredLanguage(t, preferredSubLang))
-              ) {
-                foundHealthyVerifiedPreferred = true;
-              }
+              // Force-emit immediately so the user sees Verified #1 without delay
+              maybeEmitLive(true);
+              if (earlyStopped) break;
+            } else {
               maybeEmitLive(false);
             }
           }
-        } finally {
-          activeWorkers--;
         }
-      };
+      } finally {
+        drainingQueue = false;
+      }
 
-      await Promise.all(Array.from({ length: needed }, () => worker()));
-
-      // Only flush disk cache & final UI refresh when the last worker in the pool finishes
-      if (activeWorkers === 0 && !batchSignal.aborted) {
+      if (!batchSignal.aborted) {
         if (newlyProbedTotal > 0) {
           this.saveProbeCache();
           ranked = rankAll(currentRawStreams);
@@ -1137,7 +1315,7 @@ export class StreamPickerService {
           return false;
         }
         const policy = classifyStreamProbePolicy(r.stream);
-        return policy !== 'skip-slot-limited' && policy !== 'skip-uncached';
+        return policy !== 'torbox-hint-only' && policy !== 'skip-uncached';
       });
       if (bestDirect?.stream.url) {
         if (this.localStreamProxy?.canProxyUrl(bestDirect.stream.url)) {

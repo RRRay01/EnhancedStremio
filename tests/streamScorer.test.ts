@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildStremioPlayerHashUrl,
   classifyStreamProbePolicy,
+  classifySubtitleHintTier,
   detectCachedDebrid,
   encodeZlibStoredBytes,
   getStreamUniqueId,
@@ -388,7 +389,7 @@ describe('streamScorer', () => {
     };
 
     expect(isTorBoxStream(cachedTbTorrentio)).toBe(true);
-    expect(classifyStreamProbePolicy(cachedTbTorrentio)).toBe('skip-slot-limited');
+    expect(classifyStreamProbePolicy(cachedTbTorrentio)).toBe('torbox-hint-only');
     expect(detectCachedDebrid(cachedTbTorrentio, `${cachedTbTorrentio.name} ${cachedTbTorrentio.title}`)).toEqual({
       isCached: true,
       isUncached: false,
@@ -396,7 +397,7 @@ describe('streamScorer', () => {
     });
 
     expect(isTorBoxStream(cachedTbYourMedia)).toBe(true);
-    expect(classifyStreamProbePolicy(cachedTbYourMedia)).toBe('skip-slot-limited');
+    expect(classifyStreamProbePolicy(cachedTbYourMedia)).toBe('torbox-hint-only');
     expect(detectCachedDebrid(cachedTbYourMedia, cachedTbYourMedia.name!)).toEqual({
       isCached: true,
       isUncached: false,
@@ -435,5 +436,35 @@ describe('streamScorer', () => {
       usingLibmpv: true,
     });
     expect(ranked[0].hasPreferredSubHint).toBe(true);
+    expect(ranked[0].subHintTier).toBe('explicit');
+  });
+
+  it('classifies subtitle hint tiers cleanly into explicit, likely, and none', () => {
+    const explicitFlag: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.🇸🇦.mkv',
+    };
+    const explicitShahid: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Series.S01E01.1080p.SHAHID.WEB-DL.mkv',
+    };
+    const likelyNetflix: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Series.S01E01.1080p.NF.WEB-DL.DDP5.1.mkv',
+    };
+    const likelySubsPlease: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: '[SubsPlease] Anime - 04 (1080p).mkv',
+    };
+    const noHint: StremioStreamRaw = {
+      name: '[TB+] Torrentio 4K',
+      title: 'Movie.2025.2160p.BluRay.x265-SCENE.mkv',
+    };
+
+    expect(classifySubtitleHintTier(explicitFlag, `${explicitFlag.name} ${explicitFlag.title}`, 'ara').tier).toBe('explicit');
+    expect(classifySubtitleHintTier(explicitShahid, `${explicitShahid.name} ${explicitShahid.title}`, 'ara').tier).toBe('explicit');
+    expect(classifySubtitleHintTier(likelyNetflix, `${likelyNetflix.name} ${likelyNetflix.title}`, 'ara').tier).toBe('likely');
+    expect(classifySubtitleHintTier(likelySubsPlease, `${likelySubsPlease.name} ${likelySubsPlease.title}`, 'ara').tier).toBe('likely');
+    expect(classifySubtitleHintTier(noHint, `${noHint.name} ${noHint.title}`, 'ara').tier).toBe('none');
   });
 });

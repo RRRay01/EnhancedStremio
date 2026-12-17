@@ -2723,8 +2723,29 @@ export class EnhancedPanel {
           </div>
           <div class="setting-row">
             <div>
-              <div class="setting-label">Fast Stream Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
-              <div class="setting-hint">Header probes for direct streams (0–30). TorBox links are automatically slot-protected and learned on play.</div>
+              <div class="setting-label">Stop After Verified Matches</div>
+              <div class="setting-hint">Checks hinted streams 1-by-1 and stops as soon as this many verified matches are found</div>
+            </div>
+            <select class="select" data-picker-stop-after>
+              <option value="1" ${this.settings.streamPicker.stopAfterVerifiedCount === 1 ? 'selected' : ''}>1 match (Fastest)</option>
+              <option value="2" ${this.settings.streamPicker.stopAfterVerifiedCount === 2 ? 'selected' : ''}>2 matches</option>
+              <option value="3" ${this.settings.streamPicker.stopAfterVerifiedCount === 3 ? 'selected' : ''}>3 matches</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Hint-First Probing on Cached TorBox</div>
+              <div class="setting-hint">Checks hinted [TB+] streams 1-by-1 with early-stop &amp; error breaker; uncached &amp; unhinted links are never touched</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-picker-torbox-hints ${this.settings.streamPicker.probeCachedTorBox ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Max Sequential Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
+              <div class="setting-hint">Upper cap (0–30) if early-stop has not matched yet; cached TorBox is always tightly capped</div>
             </div>
             <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
           </div>
@@ -2970,6 +2991,20 @@ export class EnhancedPanel {
       const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({
         player: { ...this.settings.player, animeUpscaleAutoForAnime: checked },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLSelectElement>('[data-picker-stop-after]')?.addEventListener('change', (e) => {
+      const stopAfterVerifiedCount = Number((e.target as HTMLSelectElement).value);
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, stopAfterVerifiedCount },
+      });
+    });
+
+    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-torbox-hints]')?.addEventListener('change', (e) => {
+      const probeCachedTorBox = (e.target as HTMLInputElement).checked;
+      void this.saveSettingsPatch({
+        streamPicker: { ...this.settings.streamPicker, probeCachedTorBox },
       });
     });
 

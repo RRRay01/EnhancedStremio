@@ -24,6 +24,11 @@ function clampProbeLookups(value: unknown, fallback: number): number {
   return Math.max(0, Math.min(30, Math.round(value)));
 }
 
+function clampStopAfterVerified(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.min(3, Math.round(value)));
+}
+
 function clampDelay(value: unknown, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.max(0, Math.min(10, Math.round(value)));
@@ -166,6 +171,14 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
         patch.streamPicker?.maxProbeLookups,
         base.streamPicker.maxProbeLookups,
       ),
+      stopAfterVerifiedCount: clampStopAfterVerified(
+        patch.streamPicker?.stopAfterVerifiedCount,
+        base.streamPicker.stopAfterVerifiedCount,
+      ),
+      probeCachedTorBox:
+        typeof patch.streamPicker?.probeCachedTorBox === 'boolean'
+          ? patch.streamPicker.probeCachedTorBox
+          : base.streamPicker.probeCachedTorBox,
     },
     downloads: {
       directory:

@@ -338,7 +338,10 @@ export class StreamPickerUI {
     const changed =
       wasEnabled !== settings.streamPicker.enabled ||
       this.settings.streamPicker.preferredSubLang !== settings.streamPicker.preferredSubLang ||
-      this.settings.streamPicker.preferCachedDebrid !== settings.streamPicker.preferCachedDebrid;
+      this.settings.streamPicker.preferCachedDebrid !== settings.streamPicker.preferCachedDebrid ||
+      this.settings.streamPicker.stopAfterVerifiedCount !==
+        settings.streamPicker.stopAfterVerifiedCount ||
+      this.settings.streamPicker.probeCachedTorBox !== settings.streamPicker.probeCachedTorBox;
     this.settings = settings;
     if (!settings.streamPicker.enabled) {
       this.setCardVisible(false);
@@ -451,6 +454,8 @@ export class StreamPickerUI {
       parts.push(`<span class="meta-ok">${lang} Sub Hint</span>`);
     } else if (!item.probedSubtitles && item.hasMultiSubHint) {
       parts.push(`<span>Multi-Sub</span>`);
+    } else if (!item.probedSubtitles && item.subHintTier === 'likely') {
+      parts.push(`<span>Likely Multi-Sub</span>`);
     }
 
     if (item.isCachedDebrid) {
@@ -512,21 +517,31 @@ export class StreamPickerUI {
     const probeCap = Math.max(0, Math.min(30, rawCap));
     const maxList = Math.max(20, probeCap);
     const others = (this.response?.streams ?? []).slice(0, maxList);
+    const allowTorBoxHints = this.settings.streamPicker.probeCachedTorBox !== false;
     const hasProbeableStream = others.some((s) => {
       if (s.stream.infoHash) return true;
       if (!s.stream.url || !/^https?:\/\//i.test(s.stream.url)) return false;
       const policy = classifyStreamProbePolicy(s.stream);
-      return policy === 'direct-fast' || policy === 'debrid-throttled';
+      if (policy === 'direct-fast' || policy === 'debrid-throttled') return true;
+      if (policy === 'torbox-hint-only') {
+        return allowTorBoxHints && s.isCachedDebrid && s.subHintTier !== 'none';
+      }
+      return false;
     });
     const slotSafeCount = this.response?.slotSafeSkippedCount ?? 0;
-    const headStatusHtml = this.response?.probedCount
-      ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· ${this.response.probedCount} verified</span>`
-      : slotSafeCount > 0
-        ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· Slot-safe</span>`
-        : '';
+    const verifiedCount = this.response?.verifiedCount ?? 0;
+    const earlyStopped = Boolean(this.response?.earlyStopped);
+    const headStatusHtml =
+      verifiedCount > 0
+        ? ` <span class="se-mono" style="font-size:11px; color:var(--se-ok-text); font-weight:500;">· ${verifiedCount} verified${earlyStopped ? ' (stopped early)' : ''}</span>`
+        : this.response?.probedCount
+          ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· ${this.response.probedCount} checked</span>`
+          : slotSafeCount > 0
+            ? ` <span class="se-mono" style="font-size:11px; color:var(--se-text-muted); font-weight:500;">· Slot-safe</span>`
+            : '';
     const probeBtnHtml = hasProbeableStream
-      ? `<button class="btn-sm" data-action="probe" ${this.probing ? 'disabled' : ''} title="Check direct streams for embedded subtitles (TorBox links stay slot-safe)">
-            ${this.probing ? 'Probing...' : probeCap > 0 ? `Probe ${probeCap}` : 'Probe'}
+      ? `<button class="btn-sm" data-action="probe" ${this.probing ? 'disabled' : ''} title="Check hinted streams 1-by-1 and stop once verified matches are found">
+            ${this.probing ? 'Probing...' : 'Check Subs'}
           </button>`
       : '';
     const listHtml = this.expanded
@@ -685,7 +700,7 @@ export class StreamPickerUI {
         const item = this.response?.streams?.[idx];
         if (!item?.stream.url) return;
         const policy = classifyStreamProbePolicy(item.stream);
-        if (policy === 'skip-slot-limited' || policy === 'skip-uncached') return;
+        if (policy === 'torbox-hint-only' || policy === 'skip-uncached') return;
         this.clearHoverTimer();
         this.hoverTimer = window.setTimeout(() => {
           this.hoverTimer = null;

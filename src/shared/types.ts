@@ -103,6 +103,8 @@ export interface StreamPickerSettings {
   preferCachedDebrid: boolean;
   autoProbeTopStreams: boolean;
   maxProbeLookups: number;
+  stopAfterVerifiedCount: number;
+  probeCachedTorBox: boolean;
 }
 
 export interface DownloadSettings {
@@ -276,6 +278,8 @@ export interface ProbedSubtitleTrack {
   isAss: boolean;
 }
 
+export type SubHintTier = 'explicit' | 'likely' | 'none';
+
 export interface RankedStream {
   id: string;
   stream: StremioStreamRaw;
@@ -295,6 +299,8 @@ export interface RankedStream {
   isHdr: boolean;
   hasPreferredSubHint: boolean;
   hasMultiSubHint: boolean;
+  subHintTier: SubHintTier;
+  subHintReason?: string;
   probedSubtitles?: ProbedSubtitleTrack[];
   hasVerifiedPreferredSub: boolean;
   hasVerifiedPreferredAss: boolean;
@@ -316,6 +322,9 @@ export interface StreamPickerResponse {
   streams: RankedStream[];
   recommended: RankedStream | null;
   probedCount: number;
+  verifiedCount?: number;
+  earlyStopped?: boolean;
+  circuitBreakerTripped?: boolean;
   slotSafeSkippedCount?: number;
   queriedAddons: number;
   fetchedAt: number;
@@ -572,6 +581,8 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
     preferCachedDebrid: true,
     autoProbeTopStreams: true,
     maxProbeLookups: 10,
+    stopAfterVerifiedCount: 1,
+    probeCachedTorBox: true,
   },
   downloads: {
     directory: '',

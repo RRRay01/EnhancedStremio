@@ -642,6 +642,11 @@ export interface FastProbeResult {
   bytesRead: number;
 }
 
+export interface FastProbeDetailedResult {
+  result: FastProbeResult | null;
+  httpStatus?: number;
+}
+
 const INITIAL_HEAD_BYTES = 32 * 1024;
 const MAX_CONTINUATION_BYTES = 256 * 1024;
 const MAX_SEEK_BYTES = 96 * 1024;
@@ -681,6 +686,7 @@ export class FastMediaProber {
     signal?: AbortSignal,
     shouldStopEarly?: (buf: Buffer) => boolean,
     redirectDepth = 0,
+    statusOut?: { httpStatus?: number },
   ): Promise<{ buffer: Buffer; finalUrl: string; totalSize?: number } | null> {
     if (signal?.aborted || redirectDepth > MAX_REDIRECTS) {
       return Promise.resolve(null);
@@ -732,6 +738,7 @@ export class FastMediaProber {
                 signal,
                 shouldStopEarly,
                 redirectDepth + 1,
+                statusOut,
               ).then(done);
             } catch {
               done(null);
@@ -740,6 +747,7 @@ export class FastMediaProber {
           }
 
           if (status !== 200 && status !== 206) {
+            if (statusOut) statusOut.httpStatus = status;
             res.resume();
             done(null);
             return;
@@ -894,6 +902,20 @@ export class FastMediaProber {
     timeoutMs = 1800,
     signal?: AbortSignal,
   ): Promise<FastProbeResult | null> {
+    const detailed = await this.probeUrlDetailed(rawUrl, timeoutMs, signal);
+    return detailed.result;
+  }
+
+  /**
+   * Like `probeUrl()`, but also surfaces non-2xx HTTP status codes (e.g. 429, 500, 503)
+   * so callers can immediately trip a Debrid/TorBox circuit breaker instead of retrying.
+   */
+  async probeUrlDetailed(
+    rawUrl: string,
+    timeoutMs = 1800,
+    signal?: AbortSignal,
+  ): Promise<FastProbeDetailedResult> {
+    const statusOut: { httpStatus?: number } = {};
     const head = await this.fetchRangeIncremental(
       rawUrl,
       0,
@@ -919,9 +941,22 @@ export class FastMediaProber {
         // Not MKV and not MP4 — abort early if server ignored Range
         return buf.length >= 4096;
       },
+      0,
+      statusOut,
     );
-    if (!head || head.buffer.length < 16) return null;
+    if (!head || head.buffer.length < 16) {
+      return { result: null, httpStatus: statusOut.httpStatus };
+    }
 
+    const result = await this.parseHeadAndFollowups(head, timeoutMs, signal);
+    return { result, httpStatus: statusOut.httpStatus };
+  }
+
+  private async parseHeadAndFollowups(
+    head: { buffer: Buffer; finalUrl: string; totalSize?: number },
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<FastProbeResult | null> {
     let bytesRead = head.buffer.length;
 
     const mkv = parseMatroskaSubtitleTracks(head.buffer);

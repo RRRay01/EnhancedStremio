@@ -16,7 +16,15 @@ export const SUPPORTED_SUB_LANGUAGES: LanguageSpec[] = [
     code: 'ara',
     label: 'Arabic (العربية)',
     isoAliases: ['ara', 'ar', 'arb', 'arabic', 'العربية', 'العربيه', 'عربي', 'عربى'],
-    textPatterns: [/\barabic\b/i, /\bara\b/i, /\barb\b/i, /العربي[ةه]|عرب[يى]/, /🇸🇦|🇪🇬|🇦🇪|🇲🇦|🇯🇴|🇱🇧/],
+    textPatterns: [
+      /\barabic\b/i,
+      /\bara\b/i,
+      /\barb\b/i,
+      /\bar[\s._-]?subs?\b/i,
+      /\b(?:shahid|osn\+?|starzplay|viu)\b/i,
+      /العربي[ةه]|عرب[يى]|مترجم/,
+      /🇸🇦|🇪🇬|🇦🇪|🇲🇦|🇯🇴|🇱🇧|🇰🇼|🇶🇦/,
+    ],
   },
   {
     code: 'eng',
@@ -77,6 +85,9 @@ const MULTI_SUB_PATTERNS = [
   /🇬🇧.*🇸🇦|🇸🇦.*🇬🇧/,
 ];
 
+const LIKELY_STREAMING_SUB_REGEX =
+  /\b(?:nf|netflix|atvp|apple\s*tv\+?|dsnp|disney\+?|amzn|amazon|hmax|max\.web|flux|ntb|tepes|cmrg|successfulcrab|playweb|smurf|ggwp|multi)\b/i;
+
 const TRUSTED_WEB_GROUPS =
   /\b(?:flux|ntb|amzn|atvp|dsnp|hmax|nf|tepes|cmrg|successfulcrab|playweb|ggwp|subsplease|erai[\s.-]?raws|varyg|toons?hub)\b/i;
 
@@ -110,7 +121,7 @@ const DEBRID_PROVIDER_TEXT_REGEX =
 export type StreamProbePolicy =
   | 'direct-fast'
   | 'debrid-throttled'
-  | 'skip-slot-limited'
+  | 'torbox-hint-only'
   | 'skip-uncached';
 
 export function buildStreamCombinedText(stream: StremioStreamRaw): string {
@@ -400,6 +411,11 @@ export function detectCachedDebrid(
 /**
  * Determines whether a stream can be safely header-probed / prewarmed without exhausting
  * Debrid or TorBox active/queued download slots.
+ * - `skip-uncached`: NEVER probe or prewarm (queues downloads).
+ * - `torbox-hint-only`: Cached `[TB+]` only; NEVER passively prewarm; ONLY allow 1-by-1
+ *   sequential header probing on streams with subtitle hints (explicit/likely) and early-stop.
+ * - `debrid-throttled`: Cached non-TorBox Debrid (RD+/AD+/PM+); sequential early-stop.
+ * - `direct-fast`: Plain direct HTTP CDN stream.
  */
 export function classifyStreamProbePolicy(
   stream: StremioStreamRaw,
@@ -411,12 +427,66 @@ export function classifyStreamProbePolicy(
     return 'skip-uncached';
   }
   if (isTorBoxStream(stream, text)) {
-    return 'skip-slot-limited';
+    return 'torbox-hint-only';
   }
   if (isDebridResolverUrl(stream.url, text)) {
     return 'debrid-throttled';
   }
   return 'direct-fast';
+}
+
+/**
+ * Classifies how likely a stream is to contain embedded subtitles in `preferredSubLang`
+ * purely from metadata/filename/addon hints (0 network requests).
+ * - `explicit`: Addon subtitle list or title/filename explicitly names the preferred language.
+ * - `likely`: Multi-sub release, major global streaming WEB-DL (NF/ATVP/DSNP/AMZN/HMAX), or
+ *   trusted multi-language release group (SubsPlease, Erai-raws, FLUX, NTb, etc.).
+ * - `none`: No subtitle hint present.
+ */
+export function classifySubtitleHintTier(
+  stream: StremioStreamRaw,
+  combinedText: string,
+  preferredSubLang: string,
+): { tier: RankedStream['subHintTier']; reason?: string; hasPreferredSubHint: boolean; hasMultiSubHint: boolean } {
+  const langSpec = getLanguageSpec(preferredSubLang);
+  const addonSubHint =
+    Array.isArray(stream.subtitles) &&
+    stream.subtitles.some((sub) =>
+      matchesPreferredLanguage({ language: sub?.lang ?? '', title: sub?.id ?? '' }, langSpec.code),
+    );
+  const textLangHint = langSpec.textPatterns.some((re) => re.test(combinedText));
+  const hasPreferredSubHint = addonSubHint || textLangHint;
+  const hasMultiSubHint = MULTI_SUB_PATTERNS.some((re) => re.test(combinedText));
+
+  if (hasPreferredSubHint) {
+    return {
+      tier: 'explicit',
+      reason: addonSubHint ? 'Addon Sub Metadata' : `${langSpec.label.split(' ')[0]} Hint`,
+      hasPreferredSubHint,
+      hasMultiSubHint,
+    };
+  }
+  if (hasMultiSubHint) {
+    return {
+      tier: 'likely',
+      reason: 'Multi-Sub Release',
+      hasPreferredSubHint,
+      hasMultiSubHint,
+    };
+  }
+  if (LIKELY_STREAMING_SUB_REGEX.test(combinedText)) {
+    return {
+      tier: 'likely',
+      reason: 'Streaming WEB-DL / Multi-Lang',
+      hasPreferredSubHint,
+      hasMultiSubHint,
+    };
+  }
+  return {
+    tier: 'none',
+    hasPreferredSubHint,
+    hasMultiSubHint,
+  };
 }
 
 export interface RankStreamsOptions {
@@ -456,14 +526,8 @@ export function rankStreams(
     const isHdr = /\b(?:hdr10\+?|hdr|dolby\s*vision|\bdv\b)\b/i.test(combinedText);
     const debrid = detectCachedDebrid(stream, combinedText);
 
-    const addonSubHint =
-      Array.isArray(stream.subtitles) &&
-      stream.subtitles.some((sub) =>
-        matchesPreferredLanguage({ language: sub?.lang ?? '', title: sub?.id ?? '' }, langSpec.code),
-      );
-    const hasPreferredSubHint =
-      addonSubHint || langSpec.textPatterns.some((re) => re.test(combinedText));
-    const hasMultiSubHint = MULTI_SUB_PATTERNS.some((re) => re.test(combinedText));
+    const hintInfo = classifySubtitleHintTier(stream, combinedText, langSpec.code);
+    const { hasPreferredSubHint, hasMultiSubHint } = hintInfo;
 
     const probedSubtitles = options.probedSubtitlesById?.get(id);
     const matchingProbed = probedSubtitles
@@ -619,6 +683,8 @@ export function rankStreams(
       isHdr,
       hasPreferredSubHint,
       hasMultiSubHint,
+      subHintTier: hintInfo.tier,
+      subHintReason: hintInfo.reason,
       probedSubtitles,
       hasVerifiedPreferredSub,
       hasVerifiedPreferredAss,
