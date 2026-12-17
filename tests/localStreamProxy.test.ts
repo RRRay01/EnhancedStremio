@@ -1,18 +1,29 @@
 import http, { type Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LocalStreamProxy } from '../src/main/localStreamProxy';
+import {
+  computeDirectSeekBurstEnd,
+  LocalStreamProxy,
+  PROXY_BLOCK_SIZE,
+  PROXY_TAIL_PREFETCH_BYTES,
+  shouldPreemptStaleBlock,
+} from '../src/main/localStreamProxy';
+import { SeekCoalescer } from '../src/main/mpvController';
 
 interface MockUpstream {
   server: Server;
   baseUrl: string;
   redirectHits: number;
   cdnRangeHits: number;
+  connectionCount: number;
+  requestedRanges: string[];
   close: () => Promise<void>;
 }
 
 async function createMockUpstream(payload: Buffer, supportRanges = true): Promise<MockUpstream> {
   let redirectHits = 0;
   let cdnRangeHits = 0;
+  let connectionCount = 0;
+  const requestedRanges: string[] = [];
 
   const server = http.createServer((req, res) => {
     const url = req.url ?? '/';
@@ -26,6 +37,7 @@ async function createMockUpstream(payload: Buffer, supportRanges = true): Promis
     if (url === '/cdn/ep1.mkv') {
       cdnRangeHits++;
       const range = req.headers.range;
+      if (typeof range === 'string') requestedRanges.push(range);
       if (supportRanges && range) {
         const m = /^bytes=(\d+)-(\d*)$/.exec(range);
         const start = m ? Number(m[1]) : 0;
@@ -53,6 +65,10 @@ async function createMockUpstream(payload: Buffer, supportRanges = true): Promis
     res.end();
   });
 
+  server.on('connection', () => {
+    connectionCount++;
+  });
+
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const addr = server.address();
   const port = typeof addr === 'object' && addr ? addr.port : 0;
@@ -65,6 +81,12 @@ async function createMockUpstream(payload: Buffer, supportRanges = true): Promis
     },
     get cdnRangeHits() {
       return cdnRangeHits;
+    },
+    get connectionCount() {
+      return connectionCount;
+    },
+    get requestedRanges() {
+      return requestedRanges;
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
@@ -183,8 +205,84 @@ describe('LocalStreamProxy', () => {
       prefetchBlocks: 2,
     });
     expect(warmed.ok).toBe(true);
-    expect(warmed.bytesWarmed).toBe(2 * 1024 * 1024 + 512 * 1024);
+    expect(warmed.bytesWarmed).toBe(2 * PROXY_BLOCK_SIZE + PROXY_TAIL_PREFETCH_BYTES);
     expect(ep2Upstream.redirectHits).toBe(1);
+  });
+
+  it('reuses keep-alive upstream TCP sockets and serves mid-block seeks via direct-offset burst without discarding leading bytes', async () => {
+    // 12 MiB payload (24 x 512 KiB blocks) so far seeks land well outside initial read-ahead
+    const size = 12 * 1024 * 1024;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4096) {
+      payload.writeUInt32BE(i, i);
+    }
+
+    const upstream = await createMockUpstream(payload, true);
+    disposables.push(() => upstream.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const localUrl = proxy.registerStream(`${upstream.baseUrl}/resolve/ep1`, true);
+
+    // 1) Initial opening read (warms TCP sockets + Block 0 + Tail)
+    const r0 = await fetch(localUrl, { headers: { Range: 'bytes=0-32767' } });
+    expect(r0.status).toBe(206);
+    expect(Buffer.from(await r0.arrayBuffer()).equals(payload.subarray(0, 32768))).toBe(true);
+
+    // 2) Far mid-block seek: 400 KiB inside Block 16 across into Block 17
+    const seekStart = 16 * PROXY_BLOCK_SIZE + 400 * 1024;
+    const seekEnd = 17 * PROXY_BLOCK_SIZE + 64 * 1024 - 1;
+    const rSeek = await fetch(localUrl, {
+      headers: { Range: `bytes=${seekStart}-${seekEnd}` },
+    });
+    expect(rSeek.status).toBe(206);
+    const seekBuf = Buffer.from(await rSeek.arrayBuffer());
+    expect(seekBuf.equals(payload.subarray(seekStart, seekEnd + 1))).toBe(true);
+
+    // Direct-offset seek burst must request starting at exact `seekStart` (not blockStart!)
+    expect(upstream.requestedRanges.some((r) => r.startsWith(`bytes=${seekStart}-`))).toBe(true);
+
+    // Keep-alive socket preservation: total TCP connections must be strictly fewer than total Range fetches!
+    expect(upstream.cdnRangeHits).toBeGreaterThan(upstream.connectionCount);
+  });
+
+  it('preempts stale in-flight read-ahead blocks while always preserving Block 0 and active window', () => {
+    expect(shouldPreemptStaleBlock(0, 50, 6)).toBe(false);
+    expect(shouldPreemptStaleBlock(49, 50, 6)).toBe(false);
+    expect(shouldPreemptStaleBlock(50, 50, 6)).toBe(false);
+    expect(shouldPreemptStaleBlock(56, 50, 6)).toBe(false);
+    expect(shouldPreemptStaleBlock(48, 50, 6)).toBe(true);
+    expect(shouldPreemptStaleBlock(57, 50, 6)).toBe(true);
+    expect(shouldPreemptStaleBlock(5, 50, 6)).toBe(true);
+
+    // Direct-offset burst triggers only at >= 32 KiB into a block
+    expect(computeDirectSeekBurstEnd(10 * PROXY_BLOCK_SIZE + 16 * 1024, 12 * PROXY_BLOCK_SIZE, 20 * PROXY_BLOCK_SIZE)).toBeNull();
+    expect(computeDirectSeekBurstEnd(10 * PROXY_BLOCK_SIZE + 128 * 1024, 12 * PROXY_BLOCK_SIZE, 20 * PROXY_BLOCK_SIZE)).toBe(
+      11 * PROXY_BLOCK_SIZE - 1,
+    );
+  });
+
+  it('coalesces rapid scrub-bar drags with 0 ms leading dispatch and trailing final target', async () => {
+    const dispatched: number[] = [];
+    const coalescer = new SeekCoalescer((t) => dispatched.push(t), 25);
+
+    const t0 = 10_000;
+    // Leading click executes immediately
+    coalescer.schedule(120, t0);
+    expect(dispatched).toEqual([120]);
+
+    // Rapid slider drag fires 4 intermediate targets within 15 ms -> coalesced to final target (260)
+    coalescer.schedule(150, t0 + 4);
+    coalescer.schedule(190, t0 + 8);
+    coalescer.schedule(225, t0 + 12);
+    coalescer.schedule(260, t0 + 16);
+    expect(dispatched).toEqual([120]);
+
+    await new Promise((r) => setTimeout(r, 45));
+    expect(dispatched).toEqual([120, 260]);
+    coalescer.cancel();
   });
 
   it('returns 302 redirect to rawUrl instead of 502 when upstream metadata fails', async () => {

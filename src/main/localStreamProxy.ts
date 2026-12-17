@@ -1,15 +1,50 @@
 import { randomBytes } from 'node:crypto';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import https from 'node:https';
+import { cachedIpv4Lookup } from './fastMediaProber';
 
-const BLOCK_SIZE = 1024 * 1024; // 1 MiB aligned blocks for lower latency & finer parallelism
-const TAIL_PREFETCH_BYTES = 512 * 1024; // 512 KiB tail prefetch for Matroska Cues / Tags / MP4 moov
-const MAX_CACHE_BLOCKS = 32; // 32 x 1 MiB = 32 MiB bounded RAM cache
-const READAHEAD_BLOCKS = 4; // 4 parallel read-ahead blocks (max 5 concurrent connections -> fast startup without 429s)
+export const PROXY_BLOCK_SIZE = 512 * 1024; // 512 KiB aligned blocks for half-latency TTFB & finer parallelism
+export const PROXY_TAIL_PREFETCH_BYTES = 1024 * 1024; // 1 MiB tail prefetch for large 4K MKV Cues / MP4 moov
+const BLOCK_SIZE = PROXY_BLOCK_SIZE;
+const TAIL_PREFETCH_BYTES = PROXY_TAIL_PREFETCH_BYTES;
+const MAX_CACHE_BLOCKS = 96; // 96 x 512 KiB = 48 MiB bounded RAM cache for instant timeline scrubbing
+const READAHEAD_BLOCKS = 6; // 6 x 512 KiB = 3 MiB parallel read-ahead
+const DIRECT_SEEK_MIN_OFFSET = 32 * 1024; // Avoid discarding >=32 KiB on mid-block seeks
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
 const UPSTREAM_TIMEOUT_MS = 18_000;
 const MAX_BLOCK_RETRIES = 2;
+
+export function shouldPreemptStaleBlock(
+  inFlightBlockIdx: number,
+  targetBlockIdx: number,
+  readaheadWindow = READAHEAD_BLOCKS,
+): boolean {
+  if (inFlightBlockIdx === 0) return false; // Always preserve Block 0 header
+  return (
+    inFlightBlockIdx < targetBlockIdx - 1 ||
+    inFlightBlockIdx > targetBlockIdx + readaheadWindow
+  );
+}
+
+export function computeDirectSeekBurstEnd(
+  cursor: number,
+  requestEnd: number,
+  totalSize: number,
+  blockSize = BLOCK_SIZE,
+): number | null {
+  const blockIdx = Math.floor(cursor / blockSize);
+  const blockOffset = cursor - blockIdx * blockSize;
+  if (blockOffset < DIRECT_SEEK_MIN_OFFSET) return null;
+  const blockEnd = Math.min((blockIdx + 1) * blockSize - 1, totalSize - 1);
+  return Math.min(requestEnd, blockEnd);
+}
+
+function canPreserveKeepAlive(res: IncomingMessage, expectedLen: number): boolean {
+  const status = res.statusCode ?? 0;
+  const cl = Number(res.headers['content-length'] ?? '0');
+  return status === 206 && Number.isFinite(cl) && cl > 0 && cl <= expectedLen;
+}
 
 interface StreamMetadata {
   rawUrl: string;
@@ -28,6 +63,7 @@ interface InFlightBlock {
   failed: boolean;
   waiters: Set<() => void>;
   promise: Promise<Buffer | null>;
+  abortController: AbortController;
 }
 
 interface ActiveStreamState {
@@ -40,6 +76,7 @@ interface ActiveStreamState {
   tailStart: number;
   tailBuffer: Buffer | null;
   tailPromise: Promise<Buffer | null> | null;
+  lastServedBlock: number;
   abortController: AbortController;
 }
 
@@ -146,14 +183,18 @@ export class LocalStreamProxy {
   private readonly httpAgent = new http.Agent({
     family: 4,
     keepAlive: true,
-    keepAliveMsecs: 15_000,
-    maxSockets: 24,
+    keepAliveMsecs: 20_000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
+    lookup: cachedIpv4Lookup,
   });
   private readonly httpsAgent = new https.Agent({
     family: 4,
     keepAlive: true,
-    keepAliveMsecs: 15_000,
-    maxSockets: 24,
+    keepAliveMsecs: 20_000,
+    maxSockets: 32,
+    maxFreeSockets: 16,
+    lookup: cachedIpv4Lookup,
   });
 
   private server: Server | null = null;
@@ -170,6 +211,7 @@ export class LocalStreamProxy {
     if (this.server && this.port > 0) return this.port;
 
     const srv = http.createServer((req, res) => {
+      req.socket?.setNoDelay(true);
       void this.handleRequest(req, res);
     });
     srv.keepAliveTimeout = 60_000;
@@ -277,6 +319,7 @@ export class LocalStreamProxy {
         tailStart: -1,
         tailBuffer: null,
         tailPromise: null,
+        lastServedBlock: -1,
         abortController: new AbortController(),
       };
       this.urlToId.set(rawUrl, id);
@@ -287,6 +330,7 @@ export class LocalStreamProxy {
       state.inFlightBlocks.clear();
       state.tailPromise = null;
       state.metaPromise = null;
+      state.lastServedBlock = -1;
     }
 
     if (markAsActive) {
@@ -417,6 +461,7 @@ export class LocalStreamProxy {
     if (!state) return;
     state.abortController.abort();
     for (const inf of state.inFlightBlocks.values()) {
+      inf.abortController.abort();
       inf.failed = true;
       inf.done = true;
       notifyWaiters(inf);
@@ -424,6 +469,25 @@ export class LocalStreamProxy {
     state.inFlightBlocks.clear();
     state.tailPromise = null;
     state.metaPromise = null;
+    state.lastServedBlock = -1;
+  }
+
+  /**
+   * Immediately cancels stale in-flight read-ahead blocks from an old timeline position
+   * when the user scrubs, freeing upstream sockets and Debrid bandwidth for the seek target.
+   */
+  private preemptStaleBlocks(state: ActiveStreamState, targetBlockIdx: number): void {
+    for (const [idx, inf] of Array.from(state.inFlightBlocks.entries())) {
+      if (shouldPreemptStaleBlock(idx, targetBlockIdx, READAHEAD_BLOCKS)) {
+        state.inFlightBlocks.delete(idx);
+        inf.abortController.abort();
+        if (!inf.done) {
+          inf.failed = true;
+          inf.done = true;
+          notifyWaiters(inf);
+        }
+      }
+    }
   }
 
   private evictOldStreams(keepId: string): void {
@@ -515,6 +579,7 @@ export class LocalStreamProxy {
         );
 
         activeReq = req;
+        req.setNoDelay(true);
         req.on('timeout', () => {
           req.destroy(new Error('Upstream request timed out'));
         });
@@ -532,16 +597,20 @@ export class LocalStreamProxy {
   private async readStreamToBuffer(res: IncomingMessage, maxBytes?: number): Promise<Buffer> {
     const chunks: Buffer[] = [];
     let total = 0;
+    const preserveKeepAlive = maxBytes !== undefined && canPreserveKeepAlive(res, maxBytes);
     return await new Promise<Buffer>((resolve, reject) => {
       res.on('data', (chunk: Buffer) => {
         chunks.push(chunk);
         total += chunk.byteLength;
-        if (maxBytes !== undefined && total >= maxBytes) {
+        if (!preserveKeepAlive && maxBytes !== undefined && total >= maxBytes) {
           res.destroy();
           resolve(Buffer.concat(chunks, total).subarray(0, maxBytes));
         }
       });
-      res.on('end', () => resolve(Buffer.concat(chunks, total)));
+      res.on('end', () => {
+        const full = Buffer.concat(chunks, total);
+        resolve(maxBytes !== undefined && full.byteLength > maxBytes ? full.subarray(0, maxBytes) : full);
+      });
       res.on('error', (err) => {
         if (maxBytes !== undefined && total >= maxBytes) {
           resolve(Buffer.concat(chunks, total).subarray(0, maxBytes));
@@ -567,6 +636,7 @@ export class LocalStreamProxy {
       resolvePromise = resolve;
     });
 
+    const blockAbort = new AbortController();
     const inFlight: InFlightBlock = {
       chunks: [],
       bytesReceived: 0,
@@ -574,16 +644,19 @@ export class LocalStreamProxy {
       failed: false,
       waiters: new Set(),
       promise,
+      abortController: blockAbort,
     };
     state.inFlightBlocks.set(blockIdx, inFlight);
 
     const signal = state.abortController.signal;
+    const preserveKeepAlive = canPreserveKeepAlive(res, expectedLen);
     const onAbort = () => {
       if (!res.destroyed) res.destroy();
       finishFail();
     };
     const cleanupAbort = () => {
       signal.removeEventListener('abort', onAbort);
+      blockAbort.signal.removeEventListener('abort', onAbort);
     };
 
     const finishSuccess = () => {
@@ -608,11 +681,12 @@ export class LocalStreamProxy {
       resolvePromise(null);
     };
 
-    if (signal.aborted) {
+    if (signal.aborted || blockAbort.signal.aborted) {
       onAbort();
       return inFlight;
     }
     signal.addEventListener('abort', onAbort, { once: true });
+    blockAbort.signal.addEventListener('abort', onAbort, { once: true });
 
     res.on('data', (chunk: Buffer) => {
       if (inFlight.done) return;
@@ -623,8 +697,12 @@ export class LocalStreamProxy {
       notifyWaiters(inFlight);
 
       if (inFlight.bytesReceived >= expectedLen) {
-        res.destroy();
-        finishSuccess();
+        // CRITICAL: Never destroy `res` on an exact 206 range response so the warm TCP+TLS
+        // socket returns cleanly to the keep-alive agent pool for 0 ms handshakes on seeks!
+        if (!preserveKeepAlive) {
+          res.destroy();
+          finishSuccess();
+        }
       }
     });
 
@@ -825,6 +903,17 @@ export class LocalStreamProxy {
       resolvePromise = resolve;
     });
 
+    const blockAbort = new AbortController();
+    const onStreamAbort = () => blockAbort.abort();
+    if (signal.aborted) {
+      blockAbort.abort();
+    } else {
+      signal.addEventListener('abort', onStreamAbort, { once: true });
+    }
+    const cleanupStreamAbort = () => {
+      signal.removeEventListener('abort', onStreamAbort);
+    };
+
     const inFlight: InFlightBlock = {
       chunks: [],
       bytesReceived: 0,
@@ -832,11 +921,13 @@ export class LocalStreamProxy {
       failed: false,
       waiters: new Set(),
       promise,
+      abortController: blockAbort,
     };
     state.inFlightBlocks.set(blockIdx, inFlight);
 
     const runAttempt = (attempt: number): void => {
-      if (signal.aborted || inFlight.done) {
+      if (signal.aborted || blockAbort.signal.aborted || inFlight.done) {
+        cleanupStreamAbort();
         if (!inFlight.done) {
           inFlight.failed = true;
           inFlight.done = true;
@@ -853,16 +944,17 @@ export class LocalStreamProxy {
 
       const scheduleRetryOrFail = (statusCode?: number) => {
         if (inFlight.done) return;
-        const canRetry = !signal.aborted && attempt < MAX_BLOCK_RETRIES;
+        const canRetry = !signal.aborted && !blockAbort.signal.aborted && attempt < MAX_BLOCK_RETRIES;
         if (canRetry) {
           // If CDN link expired (403/404/410), fall back to rawUrl on retry
           if (statusCode === 403 || statusCode === 404 || statusCode === 410) {
             meta.finalUrl = state.rawUrl;
           }
-          const delayMs = attempt === 0 ? 250 : 650;
+          const delayMs = attempt === 0 ? 200 : 550;
           setTimeout(() => runAttempt(attempt + 1), delayMs);
           return;
         }
+        cleanupStreamAbort();
         inFlight.failed = true;
         inFlight.done = true;
         state.inFlightBlocks.delete(blockIdx);
@@ -870,7 +962,7 @@ export class LocalStreamProxy {
         resolvePromise(null);
       };
 
-      void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, signal)
+      void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, blockAbort.signal)
         .then(({ res, finalUrl }) => {
           const status = res.statusCode ?? 0;
           if (status !== 206 && !(status === 200 && start === 0)) {
@@ -882,22 +974,24 @@ export class LocalStreamProxy {
             meta.finalUrl = finalUrl;
           }
 
+          const preserveKeepAlive = canPreserveKeepAlive(res, expectedLen);
           const onResAbort = () => {
             if (!res.destroyed) res.destroy();
             scheduleRetryOrFail();
           };
           const cleanupResAbort = () => {
-            signal.removeEventListener('abort', onResAbort);
+            blockAbort.signal.removeEventListener('abort', onResAbort);
           };
-          if (signal.aborted) {
+          if (blockAbort.signal.aborted) {
             onResAbort();
             return;
           }
-          signal.addEventListener('abort', onResAbort, { once: true });
+          blockAbort.signal.addEventListener('abort', onResAbort, { once: true });
 
           const finishSuccess = () => {
             if (inFlight.done) return;
             cleanupResAbort();
+            cleanupStreamAbort();
             const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
             const trimmed = full.byteLength > expectedLen ? full.subarray(0, expectedLen) : full;
             this.storeBlock(state, blockIdx, trimmed);
@@ -914,7 +1008,7 @@ export class LocalStreamProxy {
             inFlight.chunks.push(slice);
             inFlight.bytesReceived += slice.byteLength;
             notifyWaiters(inFlight);
-            if (inFlight.bytesReceived >= expectedLen) {
+            if (inFlight.bytesReceived >= expectedLen && !preserveKeepAlive) {
               res.destroy();
               finishSuccess();
             }
@@ -1068,24 +1162,73 @@ export class LocalStreamProxy {
     }
 
     let clientClosed = false;
+    const reqAbort = new AbortController();
     req.on('close', () => {
       clientClosed = true;
+      reqAbort.abort();
     });
     const isClosed = () => clientClosed || res.destroyed;
 
+    const firstBlockIdx = Math.floor(start / BLOCK_SIZE);
+    const isSeekJump =
+      firstBlockIdx > 0 &&
+      state.lastServedBlock >= 0 &&
+      Math.abs(firstBlockIdx - state.lastServedBlock) > READAHEAD_BLOCKS + 2;
+    if (isSeekJump) {
+      // Immediately cancel stale read-ahead blocks from the old playback position!
+      this.preemptStaleBlocks(state, firstBlockIdx);
+    }
+    state.lastServedBlock = firstBlockIdx;
+
     let cursor = start;
+
+    // Unaligned Direct-Offset Seek Fast-Path:
+    // If a seek lands >=32 KiB into an uncached, non-in-flight block, fetch directly from
+    // `cursor` to `blockEnd` so the VERY FIRST TCP packet reaches libmpv with zero discarded bytes!
+    const burstEnd = computeDirectSeekBurstEnd(cursor, end, totalSize, BLOCK_SIZE);
+    if (
+      burstEnd !== null &&
+      !state.blocks.has(firstBlockIdx) &&
+      !state.inFlightBlocks.has(firstBlockIdx)
+    ) {
+      const burstSent = await this.streamDirectSeekBurst(
+        state,
+        meta,
+        firstBlockIdx,
+        cursor,
+        burstEnd,
+        res,
+        reqAbort.signal,
+        isClosed,
+      );
+      if (burstSent > 0) {
+        cursor += burstSent;
+      } else if (isClosed()) {
+        return;
+      }
+    }
+
+    let firstSeekBlock = isSeekJump;
     while (cursor <= end && !isClosed()) {
       const blockIdx = Math.floor(cursor / BLOCK_SIZE);
       const blockOffset = cursor - blockIdx * BLOCK_SIZE;
       const blockLen = Math.min(BLOCK_SIZE, totalSize - blockIdx * BLOCK_SIZE);
       const wantFromBlock = Math.min(end - cursor + 1, blockLen - blockOffset);
+      state.lastServedBlock = blockIdx;
 
-      // Keep 6 parallel 1 MiB blocks racing ahead of the read cursor
-      this.triggerReadahead(state, meta, blockIdx);
+      // On the initial block of a seek jump, give the sought block 100% first-RTT priority
+      // and launch striped read-ahead as soon as its first chunk lands!
+      if (!firstSeekBlock) {
+        this.triggerReadahead(state, meta, blockIdx);
+      }
 
       // 1) Completed block in RAM cache -> write immediately
       const cached = state.blocks.get(blockIdx);
       if (cached) {
+        if (firstSeekBlock) {
+          firstSeekBlock = false;
+          this.triggerReadahead(state, meta, blockIdx);
+        }
         state.blocks.delete(blockIdx);
         state.blocks.set(blockIdx, cached);
         const take = Math.min(wantFromBlock, cached.byteLength - blockOffset);
@@ -1114,6 +1257,10 @@ export class LocalStreamProxy {
       const targetEndOff = blockOffset + wantFromBlock;
       while (localOff < targetEndOff && !isClosed()) {
         if (inFlight.bytesReceived > localOff) {
+          if (firstSeekBlock) {
+            firstSeekBlock = false;
+            this.triggerReadahead(state, meta, blockIdx);
+          }
           const chunk = sliceInFlight(inFlight, localOff, targetEndOff - localOff);
           if (chunk.byteLength > 0) {
             const ok = await this.writeChunkWithBackpressure(res, chunk, isClosed);
@@ -1132,6 +1279,10 @@ export class LocalStreamProxy {
           // Block finished; check if remaining bytes are now in completed cache
           const doneBuf = state.blocks.get(blockIdx);
           if (doneBuf && doneBuf.byteLength > localOff) {
+            if (firstSeekBlock) {
+              firstSeekBlock = false;
+              this.triggerReadahead(state, meta, blockIdx);
+            }
             const take = Math.min(targetEndOff - localOff, doneBuf.byteLength - localOff);
             const ok = await this.writeChunkWithBackpressure(
               res,
@@ -1167,6 +1318,93 @@ export class LocalStreamProxy {
 
     if (!res.writableEnded && !res.destroyed) {
       res.end();
+    }
+  }
+
+  /**
+   * Streams the exact unaligned tail of a mid-block seek (`bytes=startOffset-burstEnd`)
+   * directly to libmpv so the very first TCP packet carries needed video bytes instead of
+   * waiting to discard 32–511 KiB before the seek offset, while preserving keep-alive sockets.
+   */
+  private async streamDirectSeekBurst(
+    state: ActiveStreamState,
+    meta: StreamMetadata,
+    blockIdx: number,
+    startOffset: number,
+    burstEnd: number,
+    res: ServerResponse,
+    reqSignal: AbortSignal,
+    isClosed: () => boolean,
+  ): Promise<number> {
+    const expectedLen = burstEnd - startOffset + 1;
+    if (expectedLen <= 0 || isClosed() || state.abortController.signal.aborted) return 0;
+
+    const combined = new AbortController();
+    const onAbort = () => combined.abort();
+    state.abortController.signal.addEventListener('abort', onAbort, { once: true });
+    reqSignal.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      const { res: upRes, finalUrl } = await this.openUpstreamRange(
+        meta.finalUrl,
+        `bytes=${startOffset}-${burstEnd}`,
+        combined.signal,
+      );
+      if (upRes.statusCode !== 206) {
+        upRes.resume();
+        return 0;
+      }
+      if (finalUrl && finalUrl !== meta.finalUrl) {
+        meta.finalUrl = finalUrl;
+      }
+
+      const preserveKeepAlive = canPreserveKeepAlive(upRes, expectedLen);
+      let sent = 0;
+      let triggeredReadahead = false;
+
+      const onCombinedAbort = () => {
+        if (!upRes.destroyed) upRes.destroy();
+      };
+      combined.signal.addEventListener('abort', onCombinedAbort, { once: true });
+
+      try {
+        for await (const rawChunk of upRes) {
+          if (isClosed() || combined.signal.aborted) {
+            if (!upRes.destroyed) upRes.destroy();
+            break;
+          }
+          const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk as Uint8Array);
+          const remaining = expectedLen - sent;
+          if (remaining <= 0) {
+            if (!preserveKeepAlive && !upRes.destroyed) upRes.destroy();
+            break;
+          }
+          const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+          if (!triggeredReadahead) {
+            triggeredReadahead = true;
+            this.triggerReadahead(state, meta, blockIdx);
+          }
+          const ok = await this.writeChunkWithBackpressure(res, slice, isClosed);
+          if (!ok) {
+            if (!upRes.destroyed) upRes.destroy();
+            break;
+          }
+          sent += slice.byteLength;
+          if (sent >= expectedLen && !preserveKeepAlive) {
+            if (!upRes.destroyed) upRes.destroy();
+            break;
+          }
+        }
+      } finally {
+        combined.signal.removeEventListener('abort', onCombinedAbort);
+      }
+
+      return sent;
+    } catch {
+      return 0;
+    } finally {
+      state.abortController.signal.removeEventListener('abort', onAbort);
+      reqSignal.removeEventListener('abort', onAbort);
     }
   }
 

@@ -769,23 +769,45 @@ export class StreamPickerService {
     let currentQueriedAddons = 0;
     let ranked: RankedStream[] = [];
     let lastPrewarmedUrl = '';
+    let lastSecondaryPrewarmUrl = '';
 
-    const fireAndForgetPrewarm = (candidate: RankedStream | undefined) => {
+    const fireAndForgetPrewarm = (primary: RankedStream | undefined, secondary?: RankedStream) => {
+      if (extraRankHints?.skipBackgroundWarmup) return;
+
       if (
-        extraRankHints?.skipBackgroundWarmup ||
-        !candidate ||
-        candidate.isUncachedDebrid ||
-        !candidate.stream.url ||
-        !/^https?:\/\//i.test(candidate.stream.url) ||
-        candidate.stream.url === lastPrewarmedUrl
+        primary &&
+        !primary.isUncachedDebrid &&
+        primary.stream.url &&
+        /^https?:\/\//i.test(primary.stream.url) &&
+        primary.stream.url !== lastPrewarmedUrl
       ) {
-        return;
+        lastPrewarmedUrl = primary.stream.url;
+        if (this.localStreamProxy?.canProxyUrl(primary.stream.url)) {
+          // Prefetch 3 x 512 KiB = 1.5 MiB head + 1 MiB tail so opening GOP + MKV Cues hit RAM in <1 ms!
+          void this.localStreamProxy
+            .prewarmUrl(primary.stream.url, { prefetchBlocks: 3 })
+            .catch(() => {});
+        } else if (this.urlResolver) {
+          void this.urlResolver.resolveAndWarm(primary.stream.url).catch(() => {});
+        }
       }
-      lastPrewarmedUrl = candidate.stream.url;
-      if (this.localStreamProxy?.canProxyUrl(candidate.stream.url)) {
-        void this.localStreamProxy.prewarmUrl(candidate.stream.url).catch(() => {});
-      } else if (this.urlResolver) {
-        void this.urlResolver.resolveAndWarm(candidate.stream.url).catch(() => {});
+
+      if (
+        secondary &&
+        !secondary.isUncachedDebrid &&
+        secondary.stream.url &&
+        /^https?:\/\//i.test(secondary.stream.url) &&
+        secondary.stream.url !== lastPrewarmedUrl &&
+        secondary.stream.url !== lastSecondaryPrewarmUrl
+      ) {
+        lastSecondaryPrewarmUrl = secondary.stream.url;
+        if (this.localStreamProxy?.canProxyUrl(secondary.stream.url)) {
+          void this.localStreamProxy
+            .prewarmUrl(secondary.stream.url, { prefetchBlocks: 1 })
+            .catch(() => {});
+        } else if (this.urlResolver) {
+          void this.urlResolver.resolveAndWarm(secondary.stream.url).catch(() => {});
+        }
       }
     };
 
@@ -846,7 +868,7 @@ export class StreamPickerService {
       if (!force && now - lastEmitAt < PROGRESSIVE_EMIT_THROTTLE_MS) return;
       lastEmitAt = now;
       ranked = rankAll(currentRawStreams);
-      fireAndForgetPrewarm(ranked[0]);
+      fireAndForgetPrewarm(ranked[0], ranked[1]);
       this.onStreamsUpdated(
         buildSafeResponse(ranked, countProbedInTop(ranked), currentQueriedAddons),
       );
@@ -889,7 +911,7 @@ export class StreamPickerService {
         if (newlyProbedTotal > 0) {
           this.saveProbeCache();
           ranked = rankAll(currentRawStreams);
-          fireAndForgetPrewarm(ranked[0]);
+          fireAndForgetPrewarm(ranked[0], ranked[1]);
           maybeEmitLive(true);
         } else if (progressiveMode) {
           maybeEmitLive(true);
@@ -947,8 +969,8 @@ export class StreamPickerService {
 
     enqueueProbeCandidates(ranked);
 
-    // Fire-and-forget prewarm of Pass-1 #1 direct stream in parallel (no blocking barrier!)
-    fireAndForgetPrewarm(ranked[0]);
+    // Fire-and-forget prewarm of Pass-1 #1 & #2 direct streams in parallel (no blocking barrier!)
+    fireAndForgetPrewarm(ranked[0], ranked[1]);
 
     if (!extraRankHints?.skipBackgroundWarmup && !request.probeTop && this.onStreamsUpdated) {
       // Progressive mode: return Pass-1 instant ranking right away, then stream live
@@ -1003,7 +1025,9 @@ export class StreamPickerService {
       );
       if (bestDirect?.stream.url) {
         if (this.localStreamProxy?.canProxyUrl(bestDirect.stream.url)) {
-          const warmed = await this.localStreamProxy.prewarmUrl(bestDirect.stream.url);
+          const warmed = await this.localStreamProxy.prewarmUrl(bestDirect.stream.url, {
+            prefetchBlocks: 3,
+          });
           if (warmed.ok) this.lastContinueWatchingPrewarmKey = prewarmKey;
         } else if (this.urlResolver) {
           const warmed = await this.urlResolver.resolveAndWarm(bestDirect.stream.url, {

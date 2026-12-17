@@ -170,6 +170,57 @@ export function formatMpvPropertyArg(value: unknown): string {
   return String(value);
 }
 
+/**
+ * Leading-edge immediate + trailing-edge coalescer for rapid scrub-bar drags.
+ * Single clicks and arrow jumps execute in 0 ms; fast slider drags coalesce
+ * intermediate timestamps within `windowMs` so libmpv never piles up 20+ HTTP seeks.
+ */
+export class SeekCoalescer {
+  private lastDispatchedAt = 0;
+  private pendingTarget: number | null = null;
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor(
+    private readonly onDispatch: (targetSec: number) => void,
+    private readonly windowMs = 28,
+  ) {}
+
+  schedule(targetSec: number, now = Date.now()): void {
+    const clamped = Math.max(0, targetSec);
+    if (!Number.isFinite(clamped)) return;
+
+    const elapsed = now - this.lastDispatchedAt;
+    if (this.timer === null && elapsed >= this.windowMs) {
+      this.lastDispatchedAt = now;
+      this.pendingTarget = null;
+      this.onDispatch(clamped);
+      return;
+    }
+
+    this.pendingTarget = clamped;
+    if (this.timer === null) {
+      const delay = Math.max(1, this.windowMs - elapsed);
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        const next = this.pendingTarget;
+        this.pendingTarget = null;
+        if (next !== null) {
+          this.lastDispatchedAt = Date.now();
+          this.onDispatch(next);
+        }
+      }, delay);
+    }
+  }
+
+  cancel(): void {
+    this.pendingTarget = null;
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+  }
+}
+
 export interface MpvControllerCallbacks {
   sendShellMessage(payloadJson: string): void;
   onPlaybackStateChanged(state: MpvPlaybackState): void;
@@ -190,6 +241,7 @@ interface KoffiMpvBindings {
   mpv_set_property_string: (ctx: unknown, name: string, value: string) => number;
   mpv_get_property_string: (ctx: unknown, name: string) => string | null;
   mpv_command: (ctx: unknown, args: Array<string | null>) => number;
+  mpv_command_async: (ctx: unknown, replyUserdata: number, args: Array<string | null>) => number;
   mpv_wait_event: (ctx: unknown, timeout: number) => unknown;
   mpv_terminate_destroy: (ctx: unknown) => void;
   eventStruct: unknown;
@@ -229,6 +281,10 @@ export class MpvController {
   private ffmpegVersion: string | undefined;
   private pollTimer: NodeJS.Timeout | null = null;
   private startupPollTimer: NodeJS.Timeout | null = null;
+  private fastSeekPollTimer: NodeJS.Timeout | null = null;
+  private readonly seekCoalescer = new SeekCoalescer((targetSec) => {
+    this.dispatchAsyncKeyframeSeek(targetSec);
+  }, 28);
 
   private readonly observedProps = new Set<string>([
     'time-pos',
@@ -369,6 +425,7 @@ export class MpvController {
           'const char*',
         ]),
         mpv_command: lib.func('int mpv_command(void*, const char**)'),
+        mpv_command_async: lib.func('int mpv_command_async(void*, uint64, const char**)'),
         mpv_wait_event: lib.func('void* mpv_wait_event(void*, double)'),
         mpv_terminate_destroy: lib.func('void mpv_terminate_destroy(void*)'),
         eventStruct,
@@ -434,17 +491,23 @@ export class MpvController {
       bindings.mpv_set_option_string(ctx, 'terminal', 'no');
       bindings.mpv_set_option_string(ctx, 'ytdl', 'no');
       bindings.mpv_set_option_string(ctx, 'network-timeout', '15');
+      bindings.mpv_set_option_string(ctx, 'hr-seek', 'no');
+      bindings.mpv_set_option_string(ctx, 'hr-seek-framedrop', 'yes');
       bindings.mpv_set_option_string(ctx, 'cache', 'yes');
-      bindings.mpv_set_option_string(ctx, 'cache-pause-initial', 'yes');
-      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.2');
-      bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '150MiB');
-      bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '75MiB');
-      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '35');
+      bindings.mpv_set_option_string(ctx, 'cache-pause-initial', 'no');
+      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.1');
+      bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '250MiB');
+      bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '120MiB');
+      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '60');
+      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-probesize', '2000000');
+      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-analyzeduration', '1.5');
+      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-o', 'fflags=+fastseek');
       bindings.mpv_set_option_string(
         ctx,
         'stream-lavf-o',
-        'reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=5',
+        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,multiple_requests=1',
       );
+      bindings.mpv_set_option_string(ctx, 'vd-lavc-fast', 'yes');
       bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
       bindings.mpv_set_option_string(ctx, 'sub-ass-override', 'no');
       bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
@@ -519,6 +582,26 @@ export class MpvController {
     }
   }
 
+  /**
+   * Non-blocking libmpv command dispatch (`mpv_command_async`) so `loadfile`, `seek`, and
+   * `sub-add` never stall the Node.js event loop where `LocalStreamProxy` serves HTTP chunks.
+   */
+  private runCommandAsync(args: string[]): number {
+    if (!this.bindings || !this.ctx || args.length === 0) return -1;
+    try {
+      return this.bindings.mpv_command_async(this.ctx, 0, [...args, null]);
+    } catch {
+      return this.runCommand(args);
+    }
+  }
+
+  private dispatchAsyncKeyframeSeek(seconds: number): void {
+    if (!this.ctx || !Number.isFinite(seconds)) return;
+    const clamped = Math.max(0, seconds);
+    this.runCommandAsync(['seek', clamped.toFixed(3), 'absolute+keyframes']);
+    this.startFastSeekPolling();
+  }
+
   private emitShellSignal(signalName: string, payload: unknown): void {
     this.callbacks.sendShellMessage(
       JSON.stringify({
@@ -546,8 +629,12 @@ export class MpvController {
 
   seekTo(seconds: number): void {
     if (!this.ctx || !Number.isFinite(seconds)) return;
-    this.setPropString('time-pos', Math.max(0, seconds).toFixed(3));
-    this.pollObservedProperties(true);
+    const clamped = Math.max(0, seconds);
+    this.seekCoalescer.schedule(clamped);
+    this.emitShellSignal('mpv-prop-change', {
+      name: 'time-pos',
+      data: clamped,
+    });
   }
 
   setPaused(paused: boolean): void {
@@ -739,6 +826,20 @@ export class MpvController {
           this.assStylingActive = propVal === 'no';
         }
 
+        // Fast non-blocking keyframe scrub when Stremio Web drags/clicks the timeline (`time-pos`)
+        if (propName === 'time-pos') {
+          const target = Number(propVal);
+          if (Number.isFinite(target) && target >= 0) {
+            this.seekCoalescer.schedule(target);
+            this.lastEmittedRaw.set('time-pos', target.toFixed(3));
+            this.emitShellSignal('mpv-prop-change', {
+              name: 'time-pos',
+              data: target,
+            });
+          }
+          break;
+        }
+
         // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
         if (
           this.activeStylePreset !== 'default' &&
@@ -825,8 +926,19 @@ export class MpvController {
           if (cmdArgs[1] && /^https?:\/\//i.test(cmdArgs[1])) {
             this.activeExternalSubUrl = cmdArgs[1];
           }
+        } else if (cmdName === 'seek') {
+          // Force fast keyframe-aligned seeking unless caller explicitly asked for exact
+          if (cmdArgs.length >= 2) {
+            const flags = cmdArgs[2] ?? 'relative';
+            if (!flags.includes('exact') && !flags.includes('keyframes')) {
+              cmdArgs[2] = `${flags}+keyframes`;
+            }
+          }
+          this.startFastSeekPolling();
         } else if (cmdName === 'stop') {
+          this.seekCoalescer.cancel();
           this.stopFastStartupPolling();
+          this.stopFastSeekPolling();
           this.callbacks.onPlaybackStopped?.();
           this.activeMediaUrl = null;
           this.activeRawUrl = null;
@@ -849,7 +961,21 @@ export class MpvController {
           });
         }
 
-        this.runCommand(cmdArgs);
+        // Use non-blocking mpv_command_async for I/O-heavy commands so LocalStreamProxy never stalls!
+        if (
+          cmdName === 'loadfile' ||
+          cmdName === 'seek' ||
+          cmdName === 'sub-add' ||
+          cmdName === 'stop'
+        ) {
+          if (cmdName === 'loadfile') {
+            this.seekCoalescer.cancel();
+            this.stopFastSeekPolling();
+          }
+          this.runCommandAsync(cmdArgs);
+        } else {
+          this.runCommand(cmdArgs);
+        }
         if (cmdName === 'loadfile' || cmdName === 'sub-add') {
           this.applyActiveSubtitlePresetProps();
         }
@@ -897,13 +1023,45 @@ export class MpvController {
       }
       this.drainEvents();
       this.checkAndEmitVideoReady();
-    }, 35);
+    }, 20);
   }
 
   private stopFastStartupPolling(): void {
     if (this.startupPollTimer) {
       clearInterval(this.startupPollTimer);
       this.startupPollTimer = null;
+    }
+  }
+
+  /**
+   * Temporarily polls at 25 ms right after a scrub/seek so Stremio Web's timeline and
+   * buffering spinner clear the millisecond libmpv finishes decoding the target keyframe.
+   */
+  private startFastSeekPolling(): void {
+    this.stopFastSeekPolling();
+    const startedAt = Date.now();
+    this.fastSeekPollTimer = setInterval(() => {
+      const elapsed = Date.now() - startedAt;
+      if (!this.hasActiveFile || elapsed > 1500) {
+        this.stopFastSeekPolling();
+        return;
+      }
+      this.drainEvents();
+      this.pollObservedProperties(false);
+      if (elapsed >= 120) {
+        const seeking = this.lastEmittedRaw.get('seeking');
+        const buffering = this.lastEmittedRaw.get('paused-for-cache');
+        if (seeking !== 'yes' && seeking !== 'true' && buffering !== 'yes' && buffering !== 'true') {
+          this.stopFastSeekPolling();
+        }
+      }
+    }, 25);
+  }
+
+  private stopFastSeekPolling(): void {
+    if (this.fastSeekPollTimer) {
+      clearInterval(this.fastSeekPollTimer);
+      this.fastSeekPollTimer = null;
     }
   }
 
@@ -972,7 +1130,7 @@ export class MpvController {
           this.activeMediaUrl = this.activeRawUrl;
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
-          this.runCommand(retryArgs);
+          this.runCommandAsync(retryArgs);
           continue;
         }
 
@@ -1328,7 +1486,9 @@ export class MpvController {
   }
 
   dispose(): void {
+    this.seekCoalescer.cancel();
     this.stopFastStartupPolling();
+    this.stopFastSeekPolling();
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
