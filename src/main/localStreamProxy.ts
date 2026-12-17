@@ -43,7 +43,7 @@ export function computeDirectSeekBurstEnd(
 function canPreserveKeepAlive(res: IncomingMessage, expectedLen: number): boolean {
   const status = res.statusCode ?? 0;
   const cl = Number(res.headers['content-length'] ?? '0');
-  return status === 206 && Number.isFinite(cl) && cl > 0 && cl <= expectedLen;
+  return status === 206 && Number.isFinite(cl) && cl > 0 && cl === expectedLen;
 }
 
 interface StreamMetadata {
@@ -181,7 +181,6 @@ function sliceInFlight(inFlight: InFlightBlock, startOffset: number, maxLen: num
 export class LocalStreamProxy {
   private readonly sessionToken = randomBytes(24).toString('hex');
   private readonly httpAgent = new http.Agent({
-    family: 4,
     keepAlive: true,
     keepAliveMsecs: 20_000,
     maxSockets: 32,
@@ -189,7 +188,6 @@ export class LocalStreamProxy {
     lookup: cachedIpv4Lookup,
   });
   private readonly httpsAgent = new https.Agent({
-    family: 4,
     keepAlive: true,
     keepAliveMsecs: 20_000,
     maxSockets: 32,
@@ -428,9 +426,10 @@ export class LocalStreamProxy {
     }
   }
 
-  abortBackgroundPrewarms(): void {
+  abortBackgroundPrewarms(exceptRawUrl?: string): void {
+    const keepId = exceptRawUrl ? this.urlToId.get(exceptRawUrl) : undefined;
     for (const [id] of this.streams) {
-      if (id !== this.activeStreamId) {
+      if (id !== this.activeStreamId && id !== keepId) {
         this.abortStreamById(id);
       }
     }
@@ -773,10 +772,17 @@ export class LocalStreamProxy {
           (contentLength !== null && Number.isFinite(contentLength) && contentLength > 0
             ? contentLength
             : null);
+        const expectedInitialLen = totalSize !== null ? Math.min(BLOCK_SIZE, totalSize) : null;
+        const rangeChunkFull =
+          expectedInitialLen !== null &&
+          (contentLength === null ||
+            !Number.isFinite(contentLength) ||
+            contentLength >= expectedInitialLen);
         const acceptRanges =
           !isPlaylist &&
           totalSize !== null &&
-          (status === 206 || String(res.headers['accept-ranges'] ?? '').toLowerCase() === 'bytes');
+          status === 206 &&
+          rangeChunkFull;
 
         const meta: StreamMetadata = {
           rawUrl: state.rawUrl,
@@ -1344,6 +1350,7 @@ export class LocalStreamProxy {
     state.abortController.signal.addEventListener('abort', onAbort, { once: true });
     reqSignal.addEventListener('abort', onAbort, { once: true });
 
+    let sent = 0;
     try {
       const { res: upRes, finalUrl } = await this.openUpstreamRange(
         meta.finalUrl,
@@ -1359,7 +1366,6 @@ export class LocalStreamProxy {
       }
 
       const preserveKeepAlive = canPreserveKeepAlive(upRes, expectedLen);
-      let sent = 0;
       let triggeredReadahead = false;
 
       const onCombinedAbort = () => {
@@ -1401,7 +1407,7 @@ export class LocalStreamProxy {
 
       return sent;
     } catch {
-      return 0;
+      return sent;
     } finally {
       state.abortController.signal.removeEventListener('abort', onAbort);
       reqSignal.removeEventListener('abort', onAbort);

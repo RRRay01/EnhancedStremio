@@ -305,4 +305,122 @@ describe('LocalStreamProxy', () => {
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toBe(rawUrl);
   });
+
+  it('preserves an in-flight prewarm for the starting playback URL when abortBackgroundPrewarms(exceptRawUrl) is called', async () => {
+    const size = 2 * 1024 * 1024;
+    const payload = Buffer.alloc(size, 0xcd);
+    const upstreamA = await createMockUpstream(payload, true);
+    const upstreamB = await createMockUpstream(payload, true);
+    disposables.push(() => upstreamA.close(), () => upstreamB.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const urlA = `${upstreamA.baseUrl}/resolve/ep1`;
+    const urlB = `${upstreamB.baseUrl}/resolve/ep1`;
+
+    // User clicks Play on A (which starts prewarm), while B was prewarmed in background
+    await proxy.prewarmUrl(urlA);
+    await proxy.prewarmUrl(urlB);
+    expect(upstreamA.redirectHits).toBe(1);
+
+    // Playback starts on urlA -> abortBackgroundPrewarms(urlA) keeps urlA's resolved state alive
+    proxy.abortBackgroundPrewarms(urlA);
+    const localUrl = proxy.registerStream(urlA, true);
+    const res = await fetch(localUrl, { headers: { Range: 'bytes=0-16383' } });
+    expect(res.status).toBe(206);
+    expect(Buffer.from(await res.arrayBuffer()).equals(payload.subarray(0, 16384))).toBe(true);
+    // Still only 1 redirect hit on urlA — never aborted & re-requested!
+    expect(upstreamA.redirectHits).toBe(1);
+  });
+
+  it('falls back cleanly to pipeDirect when an upstream caps 206 responses smaller than PROXY_BLOCK_SIZE', async () => {
+    const size = 2 * 1024 * 1024;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4) payload.writeUInt32BE(i, i);
+
+    const cappedMax = 128 * 1024; // 128 KiB cap (< 512 KiB PROXY_BLOCK_SIZE)
+    const server = http.createServer((req, res) => {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      const start = m ? Number(m[1]) : 0;
+      const reqEnd = m && m[2] ? Number(m[2]) : size - 1;
+      const cappedEnd = Math.min(reqEnd, start + cappedMax - 1, size - 1);
+      const slice = payload.subarray(start, cappedEnd + 1);
+      res.writeHead(206, {
+        'Content-Type': 'video/x-matroska',
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${cappedEnd}/${size}`,
+        'Content-Length': String(slice.byteLength),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    disposables.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const localUrl = proxy.registerStream(`http://127.0.0.1:${port}/capped.mkv`, true);
+    const res = await fetch(localUrl, { headers: { Range: 'bytes=0-65535' } });
+    expect(res.status).toBe(206);
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.equals(payload.subarray(0, 65536))).toBe(true);
+  });
+
+  it('never duplicates bytes when a mid-block direct seek burst drops partway through', async () => {
+    const size = 10 * 1024 * 1024;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4) payload.writeUInt32BE(i, i);
+
+    const seekStart = 12 * PROXY_BLOCK_SIZE + 256 * 1024; // mid-block offset (>= 32 KiB)
+    const seekEnd = 13 * PROXY_BLOCK_SIZE - 1; // 256 KiB total burst
+    let droppedDirectBurstOnce = false;
+
+    const server = http.createServer((req, res) => {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      const start = m ? Number(m[1]) : 0;
+      const end = m && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+      const slice = payload.subarray(start, end + 1);
+
+      res.writeHead(206, {
+        'Content-Type': 'video/x-matroska',
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+        'Content-Length': String(slice.byteLength),
+      });
+
+      // Simulate an upstream connection reset halfway through the direct seek burst
+      if (start === seekStart && !droppedDirectBurstOnce) {
+        droppedDirectBurstOnce = true;
+        res.write(slice.subarray(0, 64 * 1024));
+        setTimeout(() => res.destroy(), 15);
+        return;
+      }
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    disposables.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const localUrl = proxy.registerStream(`http://127.0.0.1:${port}/burst-drop.mkv`, true);
+    const r0 = await fetch(localUrl, { headers: { Range: 'bytes=0-16383' } });
+    expect(r0.status).toBe(206);
+    await r0.arrayBuffer();
+
+    const rSeek = await fetch(localUrl, {
+      headers: { Range: `bytes=${seekStart}-${seekEnd}` },
+    });
+    expect(rSeek.status).toBe(206);
+    const body = Buffer.from(await rSeek.arrayBuffer());
+    expect(droppedDirectBurstOnce).toBe(true);
+    expect(body.byteLength).toBe(seekEnd - seekStart + 1);
+    expect(body.equals(payload.subarray(seekStart, seekEnd + 1))).toBe(true);
+  });
 });

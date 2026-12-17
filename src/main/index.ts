@@ -1126,8 +1126,8 @@ async function createMainWindow(
       onQuitRequest: () => {
         app.quit();
       },
-      onPlaybackStarting: () => {
-        streamPickerService?.abortBackgroundProbes();
+      onPlaybackStarting: (rawUrl) => {
+        streamPickerService?.abortBackgroundProbes(rawUrl);
       },
       onPlaybackStopped: () => {
         localStreamProxy?.abortActiveStream();

@@ -27,35 +27,52 @@ const DNS_CACHE_MAX_ENTRIES = 512;
 
 interface DnsCacheEntry {
   address: string;
+  family: number;
   expiresAt: number;
 }
 
 const dnsCache = new Map<string, DnsCacheEntry>();
-const dnsInFlight = new Map<string, Promise<string>>();
+const dnsInFlight = new Map<string, Promise<{ address: string; family: number }>>();
 
-function resolveIpv4Cached(hostname: string): Promise<string> {
+function resolveIpv4PreferredCached(hostname: string): Promise<{ address: string; family: number }> {
   const key = hostname.toLowerCase();
   const now = Date.now();
   const cached = dnsCache.get(key);
   if (cached && cached.expiresAt > now) {
-    return Promise.resolve(cached.address);
+    return Promise.resolve({ address: cached.address, family: cached.family });
   }
   const pending = dnsInFlight.get(key);
   if (pending) return pending;
 
-  const promise = new Promise<string>((resolve, reject) => {
+  const storeAndResolve = (
+    address: string,
+    family: number,
+    resolve: (value: { address: string; family: number }) => void,
+  ) => {
+    dnsCache.set(key, { address, family, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
+    if (dnsCache.size > DNS_CACHE_MAX_ENTRIES) {
+      const oldest = dnsCache.keys().next().value;
+      if (oldest !== undefined) dnsCache.delete(oldest);
+    }
+    resolve({ address, family });
+  };
+
+  const promise = new Promise<{ address: string; family: number }>((resolve, reject) => {
     dns.lookup(hostname, { family: 4, all: false }, (err, address) => {
-      dnsInFlight.delete(key);
-      if (err || !address) {
-        reject(err ?? new Error(`DNS lookup failed for ${hostname}`));
+      if (!err && address) {
+        dnsInFlight.delete(key);
+        storeAndResolve(address, 4, resolve);
         return;
       }
-      dnsCache.set(key, { address, expiresAt: Date.now() + DNS_CACHE_TTL_MS });
-      if (dnsCache.size > DNS_CACHE_MAX_ENTRIES) {
-        const oldest = dnsCache.keys().next().value;
-        if (oldest !== undefined) dnsCache.delete(oldest);
-      }
-      resolve(address);
+      // Fallback to OS default (allows IPv6-only hosts if no IPv4 A record exists)
+      dns.lookup(hostname, { family: 0, all: false }, (fallbackErr, fallbackAddress, fallbackFamily) => {
+        dnsInFlight.delete(key);
+        if (fallbackErr || !fallbackAddress) {
+          reject(err ?? fallbackErr ?? new Error(`DNS lookup failed for ${hostname}`));
+          return;
+        }
+        storeAndResolve(fallbackAddress, fallbackFamily || 4, resolve);
+      });
     });
   });
 
@@ -64,9 +81,10 @@ function resolveIpv4Cached(hostname: string): Promise<string> {
 }
 
 /**
- * High-concurrency IPv4-only DNS lookup with in-memory TTL caching and in-flight deduplication.
- * Prevents 24+ concurrent Debrid/CDN probes from serializing on Node's 4-thread libuv DNS pool
- * and avoids ISP IPv6 blackholes.
+ * High-concurrency IPv4-preferred DNS lookup with in-memory TTL caching, in-flight
+ * deduplication, and automatic IPv6 fallback for IPv6-only CDNs.
+ * Prevents concurrent Debrid/CDN probes from serializing on Node's 4-thread libuv DNS pool
+ * and avoids ISP IPv6 blackholes when an IPv4 record exists.
  */
 export const cachedIpv4Lookup: LookupFunction = (hostname, options, callback) => {
   const wantsAll = typeof options === 'object' && options !== null && options.all === true;
@@ -94,8 +112,8 @@ export const cachedIpv4Lookup: LookupFunction = (hostname, options, callback) =>
     return;
   }
 
-  resolveIpv4Cached(hostname).then(
-    (address) => deliver(null, address, 4),
+  resolveIpv4PreferredCached(hostname).then(
+    ({ address, family }) => deliver(null, address, family),
     (err: NodeJS.ErrnoException) => deliver(err),
   );
 };

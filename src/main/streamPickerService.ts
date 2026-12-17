@@ -251,11 +251,11 @@ export class StreamPickerService {
    * Immediately cancels any background subtitle probes and redirect warmups
    * the instant the user starts playback or switches to a different episode.
    */
-  abortBackgroundProbes(): void {
+  abortBackgroundProbes(exceptRawUrl?: string): void {
     this.probeAbort.abort();
     this.probeAbort = new AbortController();
     this.urlResolver?.abortBackgroundWork();
-    this.localStreamProxy?.abortBackgroundPrewarms();
+    this.localStreamProxy?.abortBackgroundPrewarms(exceptRawUrl);
   }
 
   private loadProbeCache(): void {

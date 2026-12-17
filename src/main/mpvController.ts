@@ -260,13 +260,101 @@ export class SeekCoalescer {
   }
 }
 
+export interface MpvStartupOptionContext {
+  wid: string;
+  hardwareDecoding: boolean;
+  preferredSubLang: string;
+  fontsDir?: string | null;
+}
+
+/**
+ * Returns the battle-tested libmpv startup option pairs.
+ * Deliberately excludes `stream-lavf-o` (`multiple_requests=1`), `demuxer-lavf-o`
+ * (`fflags=+fastseek`), `vd-lavc-fast`, and tightened probesize/analyzeduration
+ * which break HTTP range seeking and 4K/HDR/multi-track MKV playback in FFmpeg/libmpv.
+ */
+export function getDefaultMpvStartupOptions(ctx: MpvStartupOptionContext): Array<[string, string]> {
+  const options: Array<[string, string]> = [
+    ['wid', ctx.wid],
+    ['vo', 'gpu-next,gpu'],
+    ['hwdec', ctx.hardwareDecoding ? 'd3d11va' : 'no'],
+    ['idle', 'yes'],
+    ['keep-open', 'no'],
+    ['osc', 'no'],
+    ['input-default-bindings', 'no'],
+    ['input-vo-keyboard', 'no'],
+    ['terminal', 'no'],
+    ['ytdl', 'no'],
+    ['network-timeout', '15'],
+    ['hr-seek', 'no'],
+    ['hr-seek-framedrop', 'yes'],
+    ['cache', 'yes'],
+    ['demuxer-max-bytes', '250MiB'],
+    ['demuxer-max-back-bytes', '120MiB'],
+    ['demuxer-readahead-secs', '60'],
+    ['sub-ass-scale-with-window', 'yes'],
+    ['sub-ass-override', 'no'],
+    ['sub-auto', 'no'],
+    ['slang', getMpvSlangList(ctx.preferredSubLang)],
+    ['force-window', 'no'],
+  ];
+  if (ctx.fontsDir) {
+    options.push(['sub-fonts-dir', ctx.fontsDir]);
+  }
+  return options;
+}
+
+export interface EndFileDecisionInput {
+  reason: string;
+  eventPlaylistEntryId: number | null;
+  activePlaylistEntryId: number | null;
+  hasActiveFile: boolean;
+  videoReadyEmitted: boolean;
+  streamMode: MpvRuntimeStatus['streamMode'];
+  retriedDirectFallback: boolean;
+  hasRawFallback: boolean;
+}
+
+export type EndFileAction = 'ignore' | 'retry-direct' | 'emit-ended';
+
+/**
+ * Pure state-transition decision for `MPV_EVENT_END_FILE` so redirects, stale
+ * replaced playlist entries, and redundant post-stop events never abort active playback,
+ * while proxy errors or 0-second early EOFs automatically retry the raw direct URL once.
+ */
+export function evaluateEndFileDecision(input: EndFileDecisionInput): EndFileAction {
+  if (input.reason === 'redirect') {
+    return 'ignore';
+  }
+  if (
+    input.activePlaylistEntryId !== null &&
+    input.eventPlaylistEntryId !== null &&
+    input.eventPlaylistEntryId !== 0 &&
+    input.eventPlaylistEntryId !== input.activePlaylistEntryId
+  ) {
+    return 'ignore';
+  }
+  if (input.reason === 'stop' && !input.hasActiveFile) {
+    return 'ignore';
+  }
+  if (
+    input.streamMode === 'direct-proxy' &&
+    !input.retriedDirectFallback &&
+    input.hasRawFallback &&
+    (input.reason === 'error' || (input.reason === 'eof' && !input.videoReadyEmitted))
+  ) {
+    return 'retry-direct';
+  }
+  return 'emit-ended';
+}
+
 export interface MpvControllerCallbacks {
   sendShellMessage(payloadJson: string): void;
   onPlaybackStateChanged(state: MpvPlaybackState): void;
   onWindowVisibilityRequest(payload: { fullscreen?: boolean }): void;
   onInterfaceScaleRequest(scale: number): void;
   onQuitRequest(): void;
-  onPlaybackStarting?: () => void;
+  onPlaybackStarting?: (rawUrl?: string) => void;
   onPlaybackStopped?: () => void;
   onEmbeddedTracksDiscovered?: (rawUrl: string, tracks: ProbedSubtitleTrack[]) => void;
   resolveCachedUrl?: (rawUrl: string) => string | null;
@@ -281,17 +369,23 @@ interface KoffiMpvBindings {
   mpv_set_property_string: (ctx: unknown, name: string, value: string) => number;
   mpv_get_property_string: (ctx: unknown, name: string) => string | null;
   mpv_command: (ctx: unknown, args: Array<string | null>) => number;
-  mpv_command_async: (ctx: unknown, replyUserdata: number, args: Array<string | null>) => number;
+  mpv_command_async: ((ctx: unknown, replyUserdata: number, args: Array<string | null>) => number) | null;
   mpv_wait_event: (ctx: unknown, timeout: number) => unknown;
   mpv_terminate_destroy: (ctx: unknown) => void;
   eventStruct: unknown;
+  startFileStruct: unknown;
   endFileStruct: unknown;
 }
 
-let cachedKoffiStructs: { eventStruct: unknown; endFileStruct: unknown } | null = null;
+let cachedKoffiStructs: {
+  eventStruct: unknown;
+  startFileStruct: unknown;
+  endFileStruct: unknown;
+} | null = null;
 
 function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
   eventStruct: unknown;
+  startFileStruct: unknown;
   endFileStruct: unknown;
 } {
   if (cachedKoffiStructs) return cachedKoffiStructs;
@@ -302,9 +396,13 @@ function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
       reply_userdata: 'uint64',
       data: 'void*',
     }),
+    startFileStruct: koffi.struct('mpv_event_start_file_se', {
+      playlist_entry_id: 'int64',
+    }),
     endFileStruct: koffi.struct('mpv_event_end_file_se', {
       reason: 'int',
       error: 'int',
+      playlist_entry_id: 'int64',
     }),
   };
   return cachedKoffiStructs;
@@ -349,6 +447,7 @@ export class MpvController {
   private activeMediaUrl: string | null = null;
   private activeRawUrl: string | null = null;
   private activeLoadArgs: string[] | null = null;
+  private activePlaylistEntryId: number | null = null;
   private activeExternalSubUrl: string | null = null;
   private retimedSubTrackId: number | null = null;
   private retriedDirectFallback = false;
@@ -451,7 +550,14 @@ export class MpvController {
 
       const mpv_free = lib.func('void mpv_free(void*)');
       const MpvDisposableStr = koffi.disposable('str', mpv_free);
-      const { eventStruct, endFileStruct } = getOrCreateKoffiStructs(koffi);
+      const { eventStruct, startFileStruct, endFileStruct } = getOrCreateKoffiStructs(koffi);
+
+      let mpvCommandAsync: KoffiMpvBindings['mpv_command_async'] = null;
+      try {
+        mpvCommandAsync = lib.func('int mpv_command_async(void*, uint64, const char**)');
+      } catch {
+        mpvCommandAsync = null;
+      }
 
       const bindings: KoffiMpvBindings = {
         koffi,
@@ -466,10 +572,11 @@ export class MpvController {
           'const char*',
         ]),
         mpv_command: lib.func('int mpv_command(void*, const char**)'),
-        mpv_command_async: lib.func('int mpv_command_async(void*, uint64, const char**)'),
+        mpv_command_async: mpvCommandAsync,
         mpv_wait_event: lib.func('void* mpv_wait_event(void*, double)'),
         mpv_terminate_destroy: lib.func('void mpv_terminate_destroy(void*)'),
         eventStruct,
+        startFileStruct,
         endFileStruct,
       };
 
@@ -517,61 +624,34 @@ export class MpvController {
         // Non-fatal fallback
       }
 
-      bindings.mpv_set_option_string(ctx, 'wid', hwnd.toString());
-      bindings.mpv_set_option_string(ctx, 'vo', 'gpu-next,gpu');
-      bindings.mpv_set_option_string(
-        ctx,
-        'hwdec',
-        this.hardwareDecoding ? 'd3d11va' : 'no',
-      );
-      bindings.mpv_set_option_string(ctx, 'idle', 'yes');
-      bindings.mpv_set_option_string(ctx, 'keep-open', 'no');
-      bindings.mpv_set_option_string(ctx, 'osc', 'no');
-      bindings.mpv_set_option_string(ctx, 'input-default-bindings', 'no');
-      bindings.mpv_set_option_string(ctx, 'input-vo-keyboard', 'no');
-      bindings.mpv_set_option_string(ctx, 'terminal', 'no');
-      bindings.mpv_set_option_string(ctx, 'ytdl', 'no');
-      bindings.mpv_set_option_string(ctx, 'network-timeout', '15');
-      bindings.mpv_set_option_string(ctx, 'hr-seek', 'no');
-      bindings.mpv_set_option_string(ctx, 'hr-seek-framedrop', 'yes');
-      bindings.mpv_set_option_string(ctx, 'cache', 'yes');
-      bindings.mpv_set_option_string(ctx, 'cache-pause-initial', 'no');
-      bindings.mpv_set_option_string(ctx, 'cache-pause-wait', '0.1');
-      bindings.mpv_set_option_string(ctx, 'demuxer-max-bytes', '250MiB');
-      bindings.mpv_set_option_string(ctx, 'demuxer-max-back-bytes', '120MiB');
-      bindings.mpv_set_option_string(ctx, 'demuxer-readahead-secs', '60');
-      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-probesize', '2000000');
-      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-analyzeduration', '1.5');
-      bindings.mpv_set_option_string(ctx, 'demuxer-lavf-o', 'fflags=+fastseek');
-      bindings.mpv_set_option_string(
-        ctx,
-        'stream-lavf-o',
-        'reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2,multiple_requests=1',
-      );
-      bindings.mpv_set_option_string(ctx, 'vd-lavc-fast', 'yes');
-      bindings.mpv_set_option_string(ctx, 'sub-ass-scale-with-window', 'yes');
-      bindings.mpv_set_option_string(ctx, 'sub-ass-override', 'no');
-      bindings.mpv_set_option_string(ctx, 'sub-auto', 'no');
-      bindings.mpv_set_option_string(ctx, 'slang', getMpvSlangList(this.preferredSubLang));
-      bindings.mpv_set_option_string(ctx, 'force-window', 'no');
       const fontsDir = resolveBundledResourceDir('fonts');
-      if (fontsDir) {
-        bindings.mpv_set_option_string(ctx, 'sub-fonts-dir', fontsDir);
-        if (process.platform === 'win32') {
-          try {
-            const gdi32 = bindings.koffi.load('gdi32.dll');
-            const AddFontResourceExW = gdi32.func(
-              'int __stdcall AddFontResourceExW(str16 lpszFilename, uint32 fl, void* pdv)',
-            );
-            for (const fileName of ['Cairo-Bold.ttf', 'Tajawal-Bold.ttf']) {
-              const fullFontPath = join(fontsDir, fileName);
-              if (existsSync(fullFontPath)) {
-                AddFontResourceExW(fullFontPath, 0x10, null); // FR_PRIVATE
-              }
+      const startupOptions = getDefaultMpvStartupOptions({
+        wid: hwnd.toString(),
+        hardwareDecoding: this.hardwareDecoding,
+        preferredSubLang: this.preferredSubLang,
+        fontsDir,
+      });
+      for (const [optName, optVal] of startupOptions) {
+        const optRc = bindings.mpv_set_option_string(ctx, optName, optVal);
+        if (optRc < 0) {
+          console.warn(`[StremioEnhanced] libmpv option "${optName}=${optVal}" returned ${optRc}`);
+        }
+      }
+
+      if (fontsDir && process.platform === 'win32') {
+        try {
+          const gdi32 = bindings.koffi.load('gdi32.dll');
+          const AddFontResourceExW = gdi32.func(
+            'int __stdcall AddFontResourceExW(str16 lpszFilename, uint32 fl, void* pdv)',
+          );
+          for (const fileName of ['Cairo-Bold.ttf', 'Tajawal-Bold.ttf']) {
+            const fullFontPath = join(fontsDir, fileName);
+            if (existsSync(fullFontPath)) {
+              AddFontResourceExW(fullFontPath, 0x10, null); // FR_PRIVATE
             }
-          } catch {
-            // Non-fatal: libass still loads via sub-fonts-dir
           }
+        } catch {
+          // Non-fatal: libass still loads via sub-fonts-dir
         }
       }
 
@@ -624,13 +704,20 @@ export class MpvController {
   }
 
   /**
-   * Non-blocking libmpv command dispatch (`mpv_command_async`) so `loadfile`, `seek`, and
-   * `sub-add` never stall the Node.js event loop where `LocalStreamProxy` serves HTTP chunks.
+   * Non-blocking libmpv command dispatch (`mpv_command_async`) for mid-playback `seek` and
+   * `sub-add`, falling back synchronously to `mpv_command` whenever unavailable or rejected.
    */
   private runCommandAsync(args: string[]): number {
     if (!this.bindings || !this.ctx || args.length === 0) return -1;
+    if (!this.bindings.mpv_command_async) {
+      return this.runCommand(args);
+    }
     try {
-      return this.bindings.mpv_command_async(this.ctx, 0, [...args, null]);
+      const rc = this.bindings.mpv_command_async(this.ctx, 0, [...args, null]);
+      if (rc < 0) {
+        return this.runCommand(args);
+      }
+      return rc;
     } catch {
       return this.runCommand(args);
     }
@@ -868,7 +955,8 @@ export class MpvController {
         }
 
         // Fast non-blocking keyframe scrub when Stremio Web drags/clicks the timeline (`time-pos`)
-        if (propName === 'time-pos') {
+        // during active playback; before the file finishes loading, let mpv set `time-pos` directly.
+        if (propName === 'time-pos' && this.hasActiveFile && this.videoReadyEmitted) {
           const target = Number(propVal);
           if (Number.isFinite(target) && target >= 0) {
             this.seekCoalescer.schedule(target);
@@ -914,21 +1002,25 @@ export class MpvController {
         const cmdName = cmdArgs[0];
 
         if (cmdName === 'loadfile') {
-          // Immediately abort any background subtitle probes / pre-warms so TorBox & bandwidth go 100% to playback
-          this.callbacks.onPlaybackStarting?.();
+          const rawUrl = cmdArgs[1] || undefined;
+          // Immediately abort OTHER background subtitle probes / pre-warms while keeping any
+          // in-flight prewarm for the exact URL that is about to play!
+          this.callbacks.onPlaybackStarting?.(rawUrl);
 
+          this.seekCoalescer.cancel();
+          this.stopFastSeekPolling();
           this.loadId++;
           this.loadStartedAt = Date.now();
           this.usedDirectCdnUrl = false;
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
+          this.activePlaylistEntryId = null;
           this.lastEmittedRaw.clear();
           this.resetCachedFileMeta();
 
           // Route remote HTTP(S) Debrid/TorBox streams through LocalStreamProxy (single-shot 302 resolve,
-          // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and 4-conn striped read-ahead)
-          if (cmdArgs[1]) {
-            const rawUrl = cmdArgs[1];
+          // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and striped read-ahead)
+          if (rawUrl) {
             this.activeRawUrl = rawUrl;
             this.activeLoadArgs = [...cmdArgs];
             this.activeExternalSubUrl = null;
@@ -984,6 +1076,7 @@ export class MpvController {
           this.activeMediaUrl = null;
           this.activeRawUrl = null;
           this.activeLoadArgs = null;
+          this.activePlaylistEntryId = null;
           this.activeExternalSubUrl = null;
           this.retimedSubTrackId = null;
           this.retriedDirectFallback = false;
@@ -1002,20 +1095,32 @@ export class MpvController {
           });
         }
 
-        // Use non-blocking mpv_command_async for I/O-heavy commands so LocalStreamProxy never stalls!
-        if (
-          cmdName === 'loadfile' ||
-          cmdName === 'seek' ||
-          cmdName === 'sub-add' ||
-          cmdName === 'stop'
-        ) {
-          if (cmdName === 'loadfile') {
-            this.seekCoalescer.cancel();
-            this.stopFastSeekPolling();
-          }
+        // `loadfile` and `stop` are already non-blocking in libmpv's playlist engine and MUST
+        // run synchronously so subsequent `mpv-set-prop` calls execute in exact order.
+        // Only mid-playback `seek` and `sub-add` use `mpv_command_async`.
+        if (cmdName === 'seek' || cmdName === 'sub-add') {
           this.runCommandAsync(cmdArgs);
         } else {
-          this.runCommand(cmdArgs);
+          const rc = this.runCommand(cmdArgs);
+          if (
+            cmdName === 'loadfile' &&
+            rc < 0 &&
+            this.streamMode === 'direct-proxy' &&
+            !this.retriedDirectFallback &&
+            this.activeRawUrl &&
+            this.activeLoadArgs
+          ) {
+            console.warn(
+              `[StremioEnhanced] libmpv loadfile failed via proxy (rc=${rc}); retrying direct URL`,
+            );
+            this.retriedDirectFallback = true;
+            this.streamMode = 'direct';
+            this.usedDirectCdnUrl = false;
+            const retryArgs = [...this.activeLoadArgs];
+            retryArgs[1] = this.activeRawUrl;
+            this.activeMediaUrl = this.activeRawUrl;
+            this.runCommand(retryArgs);
+          }
         }
         if (cmdName === 'loadfile' || cmdName === 'sub-add') {
           this.applyActiveSubtitlePresetProps();
@@ -1116,7 +1221,7 @@ export class MpvController {
 
   private drainEvents(): void {
     if (!this.bindings || !this.ctx) return;
-    const { koffi, mpv_wait_event, eventStruct, endFileStruct } = this.bindings;
+    const { koffi, mpv_wait_event, eventStruct, startFileStruct, endFileStruct } = this.bindings;
 
     for (let guard = 0; guard < 32; guard++) {
       const evPtr = mpv_wait_event(this.ctx, 0);
@@ -1130,6 +1235,19 @@ export class MpvController {
 
       if (ev.event_id === MPV_EVENT_START_FILE) {
         this.hasActiveFile = true;
+        if (ev.data) {
+          try {
+            const sf = koffi.decode(ev.data, startFileStruct as never) as {
+              playlist_entry_id: number | bigint;
+            };
+            const entryId = Number(sf.playlist_entry_id);
+            if (Number.isFinite(entryId) && entryId > 0) {
+              this.activePlaylistEntryId = entryId;
+            }
+          } catch {
+            // Ignore decode error
+          }
+        }
       } else if (
         ev.event_id === MPV_EVENT_FILE_LOADED ||
         ev.event_id === MPV_EVENT_VIDEO_RECONFIG ||
@@ -1142,41 +1260,69 @@ export class MpvController {
       } else if (ev.event_id === MPV_EVENT_END_FILE) {
         let reason = 'eof';
         let errorCode = 0;
+        let eventPlaylistEntryId: number | null = null;
         if (ev.data) {
           try {
             const ef = koffi.decode(ev.data, endFileStruct as never) as {
               reason: number;
               error: number;
+              playlist_entry_id?: number | bigint;
             };
             reason = END_FILE_REASONS[ef.reason] ?? 'other';
             errorCode = ef.error;
+            if (ef.playlist_entry_id !== undefined) {
+              const parsedId = Number(ef.playlist_entry_id);
+              if (Number.isFinite(parsedId) && parsedId > 0) {
+                eventPlaylistEntryId = parsedId;
+              }
+            }
           } catch {
             // Ignore decode error
           }
         }
-        // Automatic safety net: if LocalStreamProxy ever fails to open a stream,
-        // transparently retry once directly against the raw URL before reporting an error!
-        if (
-          reason === 'error' &&
-          this.streamMode === 'direct-proxy' &&
-          !this.retriedDirectFallback &&
-          this.activeRawUrl &&
-          this.activeLoadArgs
-        ) {
+
+        const action = evaluateEndFileDecision({
+          reason,
+          eventPlaylistEntryId,
+          activePlaylistEntryId: this.activePlaylistEntryId,
+          hasActiveFile: this.hasActiveFile,
+          videoReadyEmitted: this.videoReadyEmitted,
+          streamMode: this.streamMode,
+          retriedDirectFallback: this.retriedDirectFallback,
+          hasRawFallback: Boolean(this.activeRawUrl && this.activeLoadArgs),
+        });
+
+        if (action === 'ignore') {
+          continue;
+        }
+
+        if (action === 'retry-direct' && this.activeRawUrl && this.activeLoadArgs) {
+          console.warn(
+            `[StremioEnhanced] LocalStreamProxy playback ended early (reason=${reason}, err=${errorCode}); retrying direct URL`,
+          );
           this.retriedDirectFallback = true;
           this.streamMode = 'direct';
           this.usedDirectCdnUrl = false;
           const retryArgs = [...this.activeLoadArgs];
           retryArgs[1] = this.activeRawUrl;
           this.activeMediaUrl = this.activeRawUrl;
+          this.activePlaylistEntryId = null;
           this.videoReadyEmitted = false;
           this.hasActiveFile = true;
-          this.runCommandAsync(retryArgs);
+          this.runCommand(retryArgs);
+          this.startFastStartupPolling();
           continue;
+        }
+
+        if (reason === 'error') {
+          console.warn(
+            `[StremioEnhanced] libmpv playback ended with error (code=${errorCode}, mode=${this.streamMode ?? 'unknown'})`,
+          );
         }
 
         this.hasActiveFile = false;
         this.videoReadyEmitted = false;
+        this.activePlaylistEntryId = null;
         this.emitShellSignal('mpv-event-ended', {
           reason,
           error: errorCode < 0 ? `mpv error ${errorCode}` : null,
