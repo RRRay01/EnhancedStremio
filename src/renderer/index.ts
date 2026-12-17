@@ -1,3 +1,7 @@
+import {
+  buildMediaEpisodeKey,
+  shouldSkipAutoSyncForActiveTrack,
+} from '../shared/subtitleDelayPolicy';
 import { DebugCollector } from './debugCollector';
 import { EnhancedPanel } from './enhancedPanel';
 import { HomeBoardRows } from './homeBoardRows';
@@ -127,7 +131,12 @@ async function bootstrap(): Promise<void> {
   });
 
   subtitleFixer.setOnExternalSubtitleCaptured(() => {
-    if (currentSettings.subtitles.autoSyncExternalOnLoad && tracker.getSnapshot().isPlayerRoute) {
+    const activeKind = subtitleFixer.getActiveSelectedSubtitleInfo()?.kind ?? 'none';
+    if (
+      currentSettings.subtitles.autoSyncExternalOnLoad &&
+      tracker.getSnapshot().isPlayerRoute &&
+      !shouldSkipAutoSyncForActiveTrack(activeKind)
+    ) {
       void panel.runAutoSyncSubtitles().then((res) => {
         if (res.ok) {
           watchPartyUI.showToast(res.message);
@@ -144,12 +153,13 @@ async function bootstrap(): Promise<void> {
   tracker.on('state', onPlaybackTick);
   tracker.on('segment', onPlaybackTick);
 
-  let lastMediaRawId = '';
+  let lastMediaKey = '';
   tracker.on('media', (snap) => {
-    const nextId = snap.media?.rawId ?? '';
-    if (nextId !== lastMediaRawId) {
-      lastMediaRawId = nextId;
+    const nextKey = buildMediaEpisodeKey(snap.media);
+    if (nextKey !== lastMediaKey) {
+      lastMediaKey = nextKey;
       subtitleFixer.resetForNewMedia();
+      void bridge.mpvSetSubDelay(0);
     }
   });
 

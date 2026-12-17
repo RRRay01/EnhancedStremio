@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   evaluateEndFileDecision,
   getDefaultMpvStartupOptions,
+  shouldResetSubDelayOnSidChange,
 } from '../src/main/mpvController';
 
 describe('MpvController startup options & playback lifecycle', () => {
@@ -21,6 +22,7 @@ describe('MpvController startup options & playback lifecycle', () => {
     expect(map.get('hr-seek')).toBe('no');
     expect(map.get('hr-seek-framedrop')).toBe('yes');
     expect(map.get('cache')).toBe('yes');
+    expect(map.get('demuxer-mkv-subtitle-preroll')).toBe('yes');
     expect(map.get('sub-fonts-dir')).toBe('C:\\fonts');
 
     // Regression guard: none of the v1.6.0 playback-breaking flags may be present
@@ -136,5 +138,92 @@ describe('MpvController startup options & playback lifecycle', () => {
         hasRawFallback: true,
       }),
     ).toBe('emit-ended');
+  });
+
+  it('resets sub-delay when switching to an embedded subtitle track, while preserving manual delay on the same track', () => {
+    const trackList = [
+      { id: 1, type: 'video' },
+      { id: 1, type: 'audio', lang: 'eng' },
+      { id: 1, type: 'sub', lang: 'ara', external: false },
+      { id: 2, type: 'sub', lang: 'eng', external: false },
+      { id: 3, type: 'sub', lang: 'ara', external: true },
+    ];
+
+    // Switching from external sub #3 -> embedded sub #1 MUST reset stale sub-delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: 3,
+        nextSidRaw: '1',
+        trackList,
+        retimedSubTrackId: 3,
+        hasExternalSubLoadedInMpv: true,
+      }),
+    ).toBe(true);
+
+    // Switching from no subtitle -> embedded sub #2 MUST reset stale sub-delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: false,
+        nextSidRaw: '2',
+        trackList,
+        retimedSubTrackId: null,
+        hasExternalSubLoadedInMpv: false,
+      }),
+    ).toBe(true);
+
+    // Redundant re-selection of the exact same embedded track #1 preserves manual delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: 1,
+        nextSidRaw: '1',
+        trackList,
+        retimedSubTrackId: null,
+        hasExternalSubLoadedInMpv: false,
+      }),
+    ).toBe(false);
+
+    // Selecting external retimed track #3 does NOT reset delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: 1,
+        nextSidRaw: '3',
+        trackList,
+        retimedSubTrackId: 3,
+        hasExternalSubLoadedInMpv: true,
+      }),
+    ).toBe(false);
+
+    // Turning subtitles off ('no') does not trigger embedded reset
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: 1,
+        nextSidRaw: 'no',
+        trackList,
+        retimedSubTrackId: null,
+        hasExternalSubLoadedInMpv: false,
+      }),
+    ).toBe(false);
+
+    // Selecting 'auto' when embedded tracks exist resets stale delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: null,
+        nextSidRaw: 'auto',
+        trackList,
+        retimedSubTrackId: null,
+        hasExternalSubLoadedInMpv: false,
+      }),
+    ).toBe(true);
+
+    // Early startup before track-list arrives: numeric sid with no external sub in mpv resets delay
+    expect(
+      shouldResetSubDelayOnSidChange({
+        prevSid: null,
+        nextSidRaw: '1',
+        trackList: null,
+        retimedSubTrackId: null,
+        hasExternalSubLoadedInMpv: false,
+      }),
+    ).toBe(true);
   });
 });

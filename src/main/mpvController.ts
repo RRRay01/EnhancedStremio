@@ -296,6 +296,7 @@ export function getDefaultMpvStartupOptions(ctx: MpvStartupOptionContext): Array
     ['sub-ass-scale-with-window', 'yes'],
     ['sub-ass-override', 'no'],
     ['sub-auto', 'no'],
+    ['demuxer-mkv-subtitle-preroll', 'yes'],
     ['slang', getMpvSlangList(ctx.preferredSubLang)],
     ['force-window', 'no'],
   ];
@@ -303,6 +304,64 @@ export function getDefaultMpvStartupOptions(ctx: MpvStartupOptionContext): Array
     options.push(['sub-fonts-dir', ctx.fontsDir]);
   }
   return options;
+}
+
+export interface SidChangeResetInput {
+  prevSid: string | number | false | null;
+  nextSidRaw: string;
+  trackList: unknown;
+  retimedSubTrackId: number | null;
+  hasExternalSubLoadedInMpv: boolean;
+}
+
+/**
+ * Determines whether switching libmpv's `sid` property should automatically reset `sub-delay`
+ * back to `0` so an embedded subtitle never inherits a stale offset from an external track.
+ */
+export function shouldResetSubDelayOnSidChange(input: SidChangeResetInput): boolean {
+  const raw = input.nextSidRaw.trim().toLowerCase();
+  if (!raw || raw === 'no' || raw === 'false') {
+    return false;
+  }
+
+  const parsedNum = Number(raw);
+  const nextSid: string | number = Number.isFinite(parsedNum) && parsedNum > 0 ? Math.round(parsedNum) : raw;
+
+  // Redundant re-selection of the exact same track must preserve any manual delay the user set on it
+  if (input.prevSid !== null && input.prevSid !== false && String(input.prevSid) === String(nextSid)) {
+    return false;
+  }
+
+  // Never wipe delay when selecting our retimed external track
+  if (
+    typeof nextSid === 'number' &&
+    input.retimedSubTrackId !== null &&
+    nextSid === input.retimedSubTrackId
+  ) {
+    return false;
+  }
+
+  if (Array.isArray(input.trackList) && input.trackList.length > 0) {
+    if (typeof nextSid === 'number') {
+      const match = input.trackList.find((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const t = entry as Record<string, unknown>;
+        return t.type === 'sub' && Number(t.id) === nextSid;
+      }) as Record<string, unknown> | undefined;
+      if (match) {
+        return match.external !== true;
+      }
+    } else if (raw === 'auto') {
+      return input.trackList.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const t = entry as Record<string, unknown>;
+        return t.type === 'sub' && t.external !== true;
+      });
+    }
+  }
+
+  // Fallback when track-list hasn't populated yet: numeric sid with no external sub in mpv is embedded
+  return typeof nextSid === 'number' && !input.hasExternalSubLoadedInMpv;
 }
 
 export interface EndFileDecisionInput {
@@ -467,6 +526,7 @@ export class MpvController {
   private activePlaylistEntryId: number | null = null;
   private activeExternalSubUrl: string | null = null;
   private retimedSubTrackId: number | null = null;
+  private lastSelectedSid: string | number | false | null = null;
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
@@ -577,6 +637,8 @@ export class MpvController {
       'eof-reached',
       'cache-buffering-state',
       'demuxer-cache-duration',
+      'sid',
+      'sub-delay',
       'path',
     ];
     const out: Record<string, string | null> = {};
@@ -871,11 +933,36 @@ export class MpvController {
   setSubDelay(seconds: number): void {
     if (!this.ctx || !Number.isFinite(seconds)) return;
     const clamped = Math.max(-60, Math.min(60, seconds));
-    this.setPropString('sub-delay', clamped.toFixed(3));
+    const normalized = Object.is(clamped, -0) ? 0 : clamped;
+    const formatted = normalized === 0 ? '0' : normalized.toFixed(3);
+    this.setPropString('sub-delay', formatted);
+    this.lastEmittedRaw.set('sub-delay', formatted);
+    this.diag('shell', 'debug', `setSubDelay ${formatted}s`);
     this.emitShellSignal('mpv-prop-change', {
       name: 'sub-delay',
-      data: clamped,
+      data: normalized,
     });
+  }
+
+  private resetSubDelayToZero(reason: string): void {
+    if (!this.ctx || !this.bindings) return;
+    this.setPropString('sub-delay', '0');
+    this.lastEmittedRaw.set('sub-delay', '0');
+    this.diag('shell', 'debug', `Reset sub-delay=0 (${reason})`);
+    this.emitShellSignal('mpv-prop-change', {
+      name: 'sub-delay',
+      data: 0,
+    });
+  }
+
+  private getParsedTrackList(): unknown {
+    const rawTracks = this.getPropString('track-list') ?? this.lastEmittedRaw.get('track-list');
+    if (!rawTracks) return null;
+    try {
+      return JSON.parse(rawTracks);
+    } catch {
+      return null;
+    }
   }
 
   getActiveMediaInfo(): {
@@ -1072,6 +1159,7 @@ export class MpvController {
           break;
         }
 
+        const formattedVal = formatMpvPropertyArg(propVal);
         // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
         let setRc = 0;
         if (
@@ -1083,13 +1171,32 @@ export class MpvController {
           // Preserve user's ASS font scaling slider when Stremio resets sub-scale to 1 for ASS
           setRc = this.setPropString('sub-scale', (this.assFontSizePercent / 100).toFixed(2));
         } else {
-          setRc = this.setPropString(propName, formatMpvPropertyArg(propVal));
+          setRc = this.setPropString(propName, formattedVal);
+        }
+
+        if (propName === 'sid' && setRc >= 0) {
+          const shouldResetDelay = shouldResetSubDelayOnSidChange({
+            prevSid: this.lastSelectedSid,
+            nextSidRaw: formattedVal,
+            trackList: this.getParsedTrackList(),
+            retimedSubTrackId: this.retimedSubTrackId,
+            hasExternalSubLoadedInMpv: Boolean(this.activeExternalSubUrl || this.retimedSubTrackId !== null),
+          });
+          const parsedSid = parseMpvPropertyValue('sid', formattedVal);
+          this.lastSelectedSid =
+            typeof parsedSid === 'number' || typeof parsedSid === 'string' || parsedSid === false
+              ? parsedSid
+              : null;
+          if (shouldResetDelay) {
+            this.resetSubDelayToZero(`sid=${formattedVal}`);
+          }
         }
 
         if (
           setRc < 0 ||
           propName === 'pause' ||
           propName === 'sid' ||
+          propName === 'sub-delay' ||
           propName === 'aid' ||
           propName === 'vid' ||
           propName === 'hwdec' ||
@@ -1098,7 +1205,7 @@ export class MpvController {
           this.diag(
             'shell',
             setRc < 0 ? 'warn' : 'debug',
-            `mpv-set-prop ${propName}=${formatMpvPropertyArg(propVal)} (rc=${setRc})`,
+            `mpv-set-prop ${propName}=${formattedVal} (rc=${setRc})`,
           );
         }
 
@@ -1136,7 +1243,9 @@ export class MpvController {
           this.hasActiveFile = true;
           this.activePlaylistEntryId = null;
           this.lastEmittedRaw.clear();
+          this.lastSelectedSid = null;
           this.resetCachedFileMeta();
+          this.resetSubDelayToZero('loadfile');
 
           // Route remote HTTP(S) Debrid/TorBox streams through LocalStreamProxy (single-shot 302 resolve,
           // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and striped read-ahead)
@@ -1209,11 +1318,13 @@ export class MpvController {
           this.activePlaylistEntryId = null;
           this.activeExternalSubUrl = null;
           this.retimedSubTrackId = null;
+          this.lastSelectedSid = null;
           this.retriedDirectFallback = false;
           this.hasActiveFile = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();
           this.resetCachedFileMeta();
+          this.resetSubDelayToZero('stop');
           this.publishPlaybackState({
             active: false,
             playing: false,
@@ -1794,6 +1905,8 @@ export class MpvController {
     const rc = this.setPropString('sid', String(sid));
     if (rc < 0) return { ok: false };
 
+    this.lastSelectedSid = sid;
+    this.resetSubDelayToZero(`selectEmbeddedSubtitleTrack:${sid}`);
     this.lastEmittedRaw.set('sid', String(sid));
     this.emitShellSignal('mpv-prop-change', {
       name: 'sid',
@@ -1813,7 +1926,9 @@ export class MpvController {
     this.hasActiveFile = true;
     this.videoReadyEmitted = false;
     this.lastLoadMs = 0;
+    this.lastSelectedSid = null;
     this.streamMode = undefined;
+    this.resetSubDelayToZero('playLocalFile');
     this.setPropString('pause', 'no');
     const rc = this.runCommand(['loadfile', filePath, 'replace']);
     if (rc < 0) {
@@ -1832,6 +1947,8 @@ export class MpvController {
     this.runCommand(['stop']);
     this.hasActiveFile = false;
     this.retimedSubTrackId = null;
+    this.lastSelectedSid = null;
+    this.resetSubDelayToZero('stopLocalFile');
   }
 
   loadRetimedSubtitle(vttUrl: string, title = 'Enhanced Synced Sub'): { ok: boolean } {

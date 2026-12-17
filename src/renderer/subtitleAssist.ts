@@ -1,4 +1,8 @@
 import {
+  buildMediaEpisodeKey,
+  resolveSubtitleDelayAction,
+} from '../shared/subtitleDelayPolicy';
+import {
   rankSubtitleTracks,
   type RankedSubtitleTrack,
 } from '../shared/subtitleRanker';
@@ -107,6 +111,7 @@ export class SubtitleAssist {
   private cachedBatchResult: SubtitleBatchVerifyResponse | null = null;
   private popoverOpen = false;
   private activeVerifiedTrackId = '';
+  private hasRetimedMpvSub = false;
 
   private quickSyncOpen = false;
   private currentDelaySec = 0;
@@ -557,12 +562,20 @@ export class SubtitleAssist {
       if (!snap.isPlayerRoute) {
         this.clearAutoPickPoll();
         this.currentMediaKey = '';
-        this.currentDelaySec = 0;
         this.closePopover();
         this.closeTapHud();
-        void this.bridge.mpvClearRetimedSub();
+        this.clearRetimedAndResetDelay();
       }
     });
+  }
+
+  private clearRetimedAndResetDelay(): void {
+    this.hasRetimedMpvSub = false;
+    this.currentDelaySec = 0;
+    this.lastSyncedCueStartSec = null;
+    this.subtitleFixer.setExternalSubtitleDelaySec(0);
+    void this.bridge.mpvClearRetimedSub();
+    void this.bridge.mpvSetSubDelay(0);
   }
 
   private readonly handleNativeSubMenuClick = (e: MouseEvent): void => {
@@ -576,6 +589,14 @@ export class SubtitleAssist {
     if (subOption) {
       this.userManuallySelectedSub = true;
       this.clearAutoPickPoll();
+      const clickedMediaKey = this.currentMediaKey;
+      window.setTimeout(() => {
+        if (this.currentMediaKey !== clickedMediaKey) return;
+        const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+        if (active?.kind === 'embedded') {
+          this.clearRetimedAndResetDelay();
+        }
+      }, 90);
     }
   };
 
@@ -613,8 +634,8 @@ export class SubtitleAssist {
       return;
     }
 
-    const key = `${media.rawId}:${media.season ?? 0}:${media.episode ?? 0}`;
-    if (key === this.currentMediaKey) return;
+    const key = buildMediaEpisodeKey(media);
+    if (!key || key === this.currentMediaKey) return;
     this.currentMediaKey = key;
     this.autoPickedEmbeddedForMedia = false;
     this.autoPickedExternalForMedia = false;
@@ -623,15 +644,13 @@ export class SubtitleAssist {
     this.cachedBatchMediaKey = '';
     this.cachedBatchResult = null;
     this.activeVerifiedTrackId = '';
-    this.currentDelaySec = 0;
     this.linePickerCues = [];
     this.linePickerSourceKey = '';
     this.linePickerWindowOffset = 0;
     this.visibleLinePickerCues = [];
-    this.lastSyncedCueStartSec = null;
     this.closePopover();
     this.closeTapHud();
-    void this.bridge.mpvClearRetimedSub();
+    this.clearRetimedAndResetDelay();
     this.refreshReleaseTextCache();
 
     void this.syncAnimeUpscaleForMedia(media);
@@ -705,7 +724,7 @@ export class SubtitleAssist {
               }
               const winner = res?.verified[0];
               if (winner && winner.confidence >= 0.25) {
-                void this.applyVerifiedCandidate(winner);
+                void this.applyVerifiedCandidate(winner, false);
               } else if (this.settings.subtitles.smartAutoPick) {
                 const fallback = ranked[0];
                 if (this.subtitleFixer.getActiveSelectedSubtitleId() !== fallback.track.id) {
@@ -736,7 +755,7 @@ export class SubtitleAssist {
   ): void {
     const selectNow = () => {
       if (this.currentMediaKey !== mediaKey || this.userManuallySelectedSub) return;
-      void this.bridge.mpvClearRetimedSub();
+      this.clearRetimedAndResetDelay();
       const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
       if (active?.kind === 'embedded' && active.id === best.track.id) return;
       const ok = this.subtitleFixer.selectSubtitleTrack('embedded', best.track.id);
@@ -844,7 +863,17 @@ export class SubtitleAssist {
     }
   }
 
-  async applyVerifiedCandidate(candidate: VerifiedSubtitleCandidate): Promise<void> {
+  async applyVerifiedCandidate(
+    candidate: VerifiedSubtitleCandidate,
+    isManualSelection = false,
+  ): Promise<void> {
+    const mediaKeyAtStart = this.currentMediaKey;
+    const isStaleAutoApply = () =>
+      this.currentMediaKey !== mediaKeyAtStart ||
+      (!isManualSelection && (this.autoPickedEmbeddedForMedia || this.userManuallySelectedSub));
+
+    if (isStaleAutoApply()) return;
+
     this.activeVerifiedTrackId = candidate.trackId;
     this.linePickerSourceKey = '';
 
@@ -862,17 +891,30 @@ export class SubtitleAssist {
         subTargetUrl,
         `${candidate.origin} (Enhanced)`,
       );
+      if (isStaleAutoApply()) {
+        if (res.ok) {
+          void this.bridge.mpvClearRetimedSub();
+          void this.bridge.mpvSetSubDelay(0);
+        }
+        return;
+      }
       if (res.ok) {
+        this.hasRetimedMpvSub = true;
         this.subtitleFixer.disableExternalStremioSubtitle();
       }
       if (!candidate.retimedVttUrl && candidate.offsetSec !== 0) {
         void this.bridge.mpvSetSubDelay(candidate.offsetSec);
         this.currentDelaySec = candidate.offsetSec;
       } else {
+        void this.bridge.mpvSetSubDelay(0);
         this.currentDelaySec = 0;
       }
     } else {
       await this.bridge.mpvClearRetimedSub();
+      this.hasRetimedMpvSub = false;
+      if (isStaleAutoApply()) return;
+      // Keep libmpv sub-delay clean at 0 when Stremio's external overlay handles delay
+      void this.bridge.mpvSetSubDelay(0);
       this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
       const applied = this.subtitleFixer.setExternalSubtitleDelaySec(candidate.offsetSec);
       if (!applied) {
@@ -1015,7 +1057,7 @@ export class SubtitleAssist {
         if (cand) {
           this.userManuallySelectedSub = true;
           this.clearAutoPickPoll();
-          void this.applyVerifiedCandidate(cand);
+          void this.applyVerifiedCandidate(cand, true);
         }
       });
     }
@@ -1110,12 +1152,21 @@ export class SubtitleAssist {
   }
 
   private applyLiveDelaySec(nextDelaySec: number, showToastFeedback = false): void {
-    const clean = Math.max(-120, Math.min(120, Math.round(nextDelaySec * 100) / 100));
-    this.currentDelaySec = Object.is(clean, -0) ? 0 : clean;
-    void this.bridge.mpvClearRetimedSub();
-    const applied = this.subtitleFixer.setExternalSubtitleDelaySec(this.currentDelaySec);
-    if (!applied || this.settings.player.useLibmpv) {
-      void this.bridge.mpvSetSubDelay(this.currentDelaySec);
+    const activeInfo = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+    const action = resolveSubtitleDelayAction({
+      activeSubKind: activeInfo?.kind ?? 'none',
+      hasRetimedMpvSub: this.hasRetimedMpvSub,
+      requestedDelaySec: nextDelaySec,
+      isReset: nextDelaySec === 0,
+    });
+    this.currentDelaySec = action.delaySec;
+
+    let appliedExternal = false;
+    if (action.applyExternalDelay) {
+      appliedExternal = this.subtitleFixer.setExternalSubtitleDelaySec(action.delaySec);
+    }
+    if (action.applyMpvSubDelay || (action.fallbackToMpvIfExternalUnapplied && !appliedExternal)) {
+      void this.bridge.mpvSetSubDelay(action.delaySec);
     }
     if (this.quickSyncOpen) {
       this.renderQuickSyncHud();
@@ -1309,7 +1360,7 @@ export class SubtitleAssist {
   cycleNextSubtitle(): void {
     this.userManuallySelectedSub = true;
     this.clearAutoPickPoll();
-    void this.bridge.mpvClearRetimedSub();
+    this.clearRetimedAndResetDelay();
     const currentId = this.subtitleFixer.getActiveSelectedSubtitleId();
     if (currentId) {
       this.triedTrackIds.add(currentId);

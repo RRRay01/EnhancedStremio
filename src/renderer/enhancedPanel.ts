@@ -1,6 +1,11 @@
 import { formatDiagnosticReport } from '../shared/debugFormat';
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
+import {
+  buildMediaEpisodeKey,
+  resolveSubtitleDelayAction,
+  shouldSkipAutoSyncForActiveTrack,
+} from '../shared/subtitleDelayPolicy';
 import { SUBTITLE_PRESET_LIST } from '../shared/subtitlePresets';
 import type {
   AnimeUpscalePreset,
@@ -87,6 +92,8 @@ export class EnhancedPanel {
   private debugCopyFeedback = '';
   private debugBusy = false;
   private debugPollTimer: number | null = null;
+  private embeddedNudgeDelaySec = 0;
+  private lastNudgeMediaKey = '';
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -1312,8 +1319,24 @@ export class EnhancedPanel {
       );
     }
 
+    const activeSubAtStart = this.subtitleFixer?.getActiveSelectedSubtitleInfo();
+    if (shouldSkipAutoSyncForActiveTrack(activeSubAtStart?.kind ?? 'none')) {
+      const res: SubtitleSyncResult = {
+        ok: false,
+        offsetSec: 0,
+        confidence: 0,
+        method: 'none',
+        matchedCues: 0,
+        message: 'Active subtitle is embedded in the video (already synced).',
+      };
+      this.lastSubSyncResult = res;
+      if (this.isOpen && this.activeTab === 'now') this.renderTab();
+      return res;
+    }
+
     const subtitleText = this.subtitleFixer?.getCapturedSubtitleText() ?? '';
     const subtitleUrl = this.subtitleFixer?.getActiveExternalSubtitleUrl() ?? undefined;
+    const mediaKeyAtStart = buildMediaEpisodeKey(this.tracker.getSnapshot().media);
 
     this.subSyncRunning = true;
     if (this.isOpen && this.activeTab === 'now') this.renderTab();
@@ -1325,6 +1348,23 @@ export class EnhancedPanel {
         currentTimeSec: snap.currentTime,
         durationSec: snap.duration > 0 ? snap.duration : undefined,
       });
+
+      const currentMediaKey = buildMediaEpisodeKey(this.tracker.getSnapshot().media);
+      const activeSubAfter = this.subtitleFixer?.getActiveSelectedSubtitleInfo();
+      if (
+        currentMediaKey !== mediaKeyAtStart ||
+        shouldSkipAutoSyncForActiveTrack(activeSubAfter?.kind ?? 'none')
+      ) {
+        return {
+          ok: false,
+          offsetSec: 0,
+          confidence: 0,
+          method: 'none',
+          matchedCues: 0,
+          message: 'Embedded subtitle is active; skipped applying external sync offset.',
+        };
+      }
+
       this.lastSubSyncResult = res;
       if (res.ok) {
         if (res.retimedVttUrl) {
@@ -1334,6 +1374,7 @@ export class EnhancedPanel {
           }
         } else {
           void this.bridge.mpvClearRetimedSub();
+          void this.bridge.mpvSetSubDelay(0);
           const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
           if (!appliedViaStremio) {
             void this.bridge.mpvSetSubDelay(res.offsetSec);
@@ -1958,7 +1999,11 @@ export class EnhancedPanel {
         <div class="row-wrap">
           <button class="btn compact se-mono" data-sub-nudge="-0.5">-0.5s</button>
           <button class="btn compact se-mono" data-sub-nudge="-0.1">-0.1s</button>
-          <button class="btn compact se-mono" data-sub-reset>Reset (${(this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0).toFixed(2)}s)</button>
+          <button class="btn compact se-mono" data-sub-reset>Reset (${(
+            (this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind === 'embedded'
+              ? this.embeddedNudgeDelaySec
+              : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0))
+          ).toFixed(2)}s)</button>
           <button class="btn compact se-mono" data-sub-nudge="0.1">+0.1s</button>
           <button class="btn compact se-mono" data-sub-nudge="0.5">+0.5s</button>
         </div>
@@ -1989,26 +2034,46 @@ export class EnhancedPanel {
       </div>
     `;
 
+    const liveMediaKey = buildMediaEpisodeKey(snap.media);
+    if (liveMediaKey !== this.lastNudgeMediaKey) {
+      this.lastNudgeMediaKey = liveMediaKey;
+      this.embeddedNudgeDelaySec = 0;
+    }
+
     this.bodyEl.querySelector('[data-action="auto-sync-subs"]')?.addEventListener('click', () => {
       void this.runAutoSyncSubtitles();
     });
     for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-sub-nudge]'))) {
       btn.addEventListener('click', () => {
         const delta = Number(btn.dataset.subNudge || 0);
-        const cur = this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0;
-        const next = Math.round((cur + delta) * 100) / 100;
-        const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(next);
-        if (!appliedViaStremio) {
-          void this.bridge.mpvSetSubDelay(next);
+        const activeKind = this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind ?? 'none';
+        const cur =
+          activeKind === 'embedded'
+            ? this.embeddedNudgeDelaySec
+            : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
+        const action = resolveSubtitleDelayAction({
+          activeSubKind: activeKind,
+          hasRetimedMpvSub: false,
+          requestedDelaySec: cur + delta,
+          isReset: false,
+        });
+        let appliedViaStremio = false;
+        if (action.applyExternalDelay) {
+          appliedViaStremio = Boolean(this.subtitleFixer?.setExternalSubtitleDelaySec(action.delaySec));
+        }
+        if (action.applyMpvSubDelay || (action.fallbackToMpvIfExternalUnapplied && !appliedViaStremio)) {
+          if (activeKind === 'embedded') {
+            this.embeddedNudgeDelaySec = action.delaySec;
+          }
+          void this.bridge.mpvSetSubDelay(action.delaySec);
         }
         this.renderTab();
       });
     }
     this.bodyEl.querySelector('[data-sub-reset]')?.addEventListener('click', () => {
-      const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(0);
-      if (!appliedViaStremio) {
-        void this.bridge.mpvSetSubDelay(0);
-      }
+      this.embeddedNudgeDelaySec = 0;
+      this.subtitleFixer?.setExternalSubtitleDelaySec(0);
+      void this.bridge.mpvSetSubDelay(0);
       this.lastSubSyncResult = null;
       this.renderTab();
     });

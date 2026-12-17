@@ -877,6 +877,7 @@ export class SubtitleFixer {
     this.capturedAddonSubtitles.clear();
     this.capturedSubUrlById.clear();
     this.externalSubDelaySec = 0;
+    this.applyDelayToStremioVideo(0);
     this.activeAssWorker = null;
     this.lastRawAssContent = null;
     this.lastSyncStatusLabel = '';
@@ -1250,14 +1251,8 @@ export class SubtitleFixer {
         // Try next handle
       }
     }
-    if (ctrl.setSubtitlesDelay) {
-      try {
-        ctrl.setSubtitlesDelay(delayMs);
-        return true;
-      } catch {
-        // Try next handle
-      }
-    }
+    // Note: deliberately do NOT fall back to `ctrl.setSubtitlesDelay`, which controls
+    // Stremio's EMBEDDED subtitle delay (mpv `sub-delay`), not external subtitles.
     if (ctrl.dispatch) {
       try {
         ctrl.dispatch({
