@@ -82,14 +82,66 @@ const MULTI_SUB_PATTERNS = [
   /\bmtbb\b/i,
   /\bkaleido\b/i,
   /\bcrunchyroll\b/i,
+  /\btsundere[\s.-]?raws\b/i,
+  /\byameii\b/i,
   /🇬🇧.*🇸🇦|🇸🇦.*🇬🇧/,
 ];
 
 const LIKELY_STREAMING_SUB_REGEX =
-  /\b(?:nf|netflix|atvp|apple\s*tv\+?|dsnp|disney\+?|amzn|amazon|hmax|max\.web|flux|ntb|tepes|cmrg|successfulcrab|playweb|smurf|ggwp|multi)\b/i;
+  /\b(?:nf|nflx|netflix|atvp|apple[\s.-]*tv\+?|dsnp|dsny|disney[\s.-]*(?:\+|plus)|amzn|amazon|prime[\s.-]*video|crunchyroll|hmax|max\.web|flux|ntb|tepes|cmrg|successfulcrab|playweb|smurf|ggwp|peculate|kogi|naisu|ethel|edith|syncopy|hone|truffle|multi)\b/i;
 
 const TRUSTED_WEB_GROUPS =
-  /\b(?:flux|ntb|amzn|atvp|dsnp|hmax|nf|tepes|cmrg|successfulcrab|playweb|ggwp|subsplease|erai[\s.-]?raws|varyg|toons?hub)\b/i;
+  /\b(?:flux|ntb|amzn|amazon|atvp|apple[\s.-]*tv\+?|dsnp|dsny|disney[\s.-]*(?:\+|plus)|hmax|nf|nflx|netflix|crunchyroll|tepes|cmrg|successfulcrab|playweb|ggwp|peculate|kogi|naisu|ethel|edith|syncopy|hone|truffle|subsplease|erai[\s.-]?raws|varyg|toons?hub)\b/i;
+
+const WEB_DL_REGEX = /(?:^|[^a-z0-9])web[\s.-]?dl(?=$|[^a-z0-9])/i;
+
+const MAJOR_STREAMING_PLATFORM_PATTERNS: Array<{ platform: string; regex: RegExp }> = [
+  {
+    platform: 'Netflix',
+    regex:
+      /(?:^|[^a-z0-9])(?:netflix|nflx)(?=$|[^a-z0-9])|(?:^|[^a-z0-9])nf(?=[\s.-]+(?:web[\s.-]?dl|webrip|web|2160p|1080p|720p|ddp|eac3|ac3|h\.?26[45]|x26[45]|hevc|avc|hdr|dv|dovi)\b)|(?:\b(?:2160p|1080p|720p|4k|uhd)[\s.-]+nf(?=$|[^a-z0-9]))|\[nf\]/i,
+  },
+  {
+    platform: 'Amazon',
+    regex:
+      /(?:^|[^a-z0-9])(?:amzn|amazon|prime[\s.-]?video)(?=$|[^a-z0-9])|(?:^|[^a-z0-9])apv(?=[\s.-]+(?:web[\s.-]?dl|webrip|web)\b)/i,
+  },
+  {
+    platform: 'Apple TV+',
+    regex:
+      /(?:^|[^a-z0-9])(?:atvp|apple[\s.-]?tv\+?|appletv\+?)(?=$|[^a-z0-9])|(?:^|[^a-z0-9])apt(?=[\s.-]+(?:web[\s.-]?dl|webrip)\b)/i,
+  },
+  {
+    platform: 'Disney+',
+    regex: /(?:^|[^a-z0-9])(?:dsnp|dsny|disney[\s.-]?plus|disney\+|disneyplus)(?=$|[^a-z0-9])/i,
+  },
+  {
+    platform: 'Crunchyroll',
+    regex:
+      /(?:^|[^a-z0-9])crunchyroll(?=$|[^a-z0-9])|(?:^|[^a-z0-9])cr(?=[\s.-]+(?:web[\s.-]?dl|webrip|web)\b)|(?:\b(?:2160p|1080p|720p)[\s.-]+cr(?=$|[^a-z0-9]))|\[cr\]|\(cr\)/i,
+  },
+];
+
+/**
+ * Detects major global streaming platforms (Netflix, Amazon, Apple TV+, Disney+, Crunchyroll)
+ * whose WEB-DL releases almost always include embedded multi-language (including Arabic)
+ * subtitle packs without putting "AR" or "Arabic" in the filename.
+ */
+export function detectMajorStreamingWebDlPlatform(
+  combinedText: string,
+): { platform: string; isWebDl: boolean } | null {
+  // Normalize underscores to spaces so `_NF_WEB-DL_` or `_CR_WEB-DL_` matches cleanly
+  const norm = combinedText.replace(/_/g, ' ');
+  for (const entry of MAJOR_STREAMING_PLATFORM_PATTERNS) {
+    if (entry.regex.test(norm)) {
+      return {
+        platform: entry.platform,
+        isWebDl: WEB_DL_REGEX.test(norm),
+      };
+    }
+  }
+  return null;
+}
 
 const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
   { provider: 'RD+', regex: /\[?\bRD\+\]?/i },
@@ -447,16 +499,25 @@ export function classifySubtitleHintTier(
   stream: StremioStreamRaw,
   combinedText: string,
   preferredSubLang: string,
-): { tier: RankedStream['subHintTier']; reason?: string; hasPreferredSubHint: boolean; hasMultiSubHint: boolean } {
+): {
+  tier: RankedStream['subHintTier'];
+  reason?: string;
+  hasPreferredSubHint: boolean;
+  hasMultiSubHint: boolean;
+  isMajorStreamingWebDl: boolean;
+} {
   const langSpec = getLanguageSpec(preferredSubLang);
+  const normText = combinedText.replace(/_/g, ' ');
   const addonSubHint =
     Array.isArray(stream.subtitles) &&
     stream.subtitles.some((sub) =>
       matchesPreferredLanguage({ language: sub?.lang ?? '', title: sub?.id ?? '' }, langSpec.code),
     );
-  const textLangHint = langSpec.textPatterns.some((re) => re.test(combinedText));
+  const textLangHint = langSpec.textPatterns.some((re) => re.test(normText));
   const hasPreferredSubHint = addonSubHint || textLangHint;
-  const hasMultiSubHint = MULTI_SUB_PATTERNS.some((re) => re.test(combinedText));
+  const hasMultiSubHint = MULTI_SUB_PATTERNS.some((re) => re.test(normText));
+  const majorStreaming = detectMajorStreamingWebDlPlatform(normText);
+  const isMajorStreamingWebDl = Boolean(majorStreaming?.isWebDl);
 
   if (hasPreferredSubHint) {
     return {
@@ -464,6 +525,18 @@ export function classifySubtitleHintTier(
       reason: addonSubHint ? 'Addon Sub Metadata' : `${langSpec.label.split(' ')[0]} Hint`,
       hasPreferredSubHint,
       hasMultiSubHint,
+      isMajorStreamingWebDl,
+    };
+  }
+  if (majorStreaming) {
+    return {
+      tier: 'likely',
+      reason: majorStreaming.isWebDl
+        ? `${majorStreaming.platform} WEB-DL`
+        : `${majorStreaming.platform} Multi-Sub`,
+      hasPreferredSubHint,
+      hasMultiSubHint: hasMultiSubHint || majorStreaming.isWebDl,
+      isMajorStreamingWebDl,
     };
   }
   if (hasMultiSubHint) {
@@ -472,20 +545,23 @@ export function classifySubtitleHintTier(
       reason: 'Multi-Sub Release',
       hasPreferredSubHint,
       hasMultiSubHint,
+      isMajorStreamingWebDl,
     };
   }
-  if (LIKELY_STREAMING_SUB_REGEX.test(combinedText)) {
+  if (LIKELY_STREAMING_SUB_REGEX.test(normText)) {
     return {
       tier: 'likely',
       reason: 'Streaming WEB-DL / Multi-Lang',
       hasPreferredSubHint,
       hasMultiSubHint,
+      isMajorStreamingWebDl,
     };
   }
   return {
     tier: 'none',
     hasPreferredSubHint,
     hasMultiSubHint,
+    isMajorStreamingWebDl,
   };
 }
 
@@ -561,11 +637,17 @@ export function rankStreams(
       // Confirmed by EBML/MP4 header probe NOT to contain preferred embedded subtitles:
       // simply strip any unverified hint bonus without penalizing healthy streams below unprobed torrents.
     } else if (isHealthy && hasPreferredSubHint) {
-      score += 75;
+      score += 95;
       reasons.push(`${langSpec.label.split(' ')[0]} Hint`);
+    } else if (isHealthy && hintInfo.isMajorStreamingWebDl) {
+      score += 60;
+      reasons.push(hintInfo.reason ?? 'Streaming WEB-DL');
     } else if (isHealthy && hasMultiSubHint) {
       score += 45;
       reasons.push('Multi-Sub Release');
+    } else if (isHealthy && hintInfo.tier === 'likely') {
+      score += 35;
+      reasons.push(hintInfo.reason ?? 'Likely Multi-Sub');
     }
 
     // 2. Stream health: Cached debrid / instant HTTP > strong-seeder P2P >> dead/low-seeder/uncached

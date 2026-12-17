@@ -5,6 +5,7 @@ import {
   classifyStreamProbePolicy,
   classifySubtitleHintTier,
   detectCachedDebrid,
+  detectMajorStreamingWebDlPlatform,
   encodeZlibStoredBytes,
   getStreamUniqueId,
   isDebridResolverUrl,
@@ -467,4 +468,68 @@ describe('streamScorer', () => {
     expect(classifySubtitleHintTier(likelySubsPlease, `${likelySubsPlease.name} ${likelySubsPlease.title}`, 'ara').tier).toBe('likely');
     expect(classifySubtitleHintTier(noHint, `${noHint.name} ${noHint.title}`, 'ara').tier).toBe('none');
   });
+
+  it('recognizes Netflix, Amazon, Apple TV+, Disney+, and Crunchyroll WEB-DL releases without Arabic in the filename and boosts them in Pass-1 ranking', () => {
+    const samples: Array<{ title: string; expectedPlatform: string; expectedWebDl: boolean }> = [
+      { title: 'Show.S01E01.2160p.NF.WEB-DL.DDP5.1.Atmos.H.265.mkv', expectedPlatform: 'Netflix', expectedWebDl: true },
+      { title: 'Movie_2025_1080p_AMZN_WEB-DL_DDP5.1.mkv', expectedPlatform: 'Amazon', expectedWebDl: true },
+      { title: 'Series.S02E03.2160p.ATVP.WEB-DL.HDR10.mkv', expectedPlatform: 'Apple TV+', expectedWebDl: true },
+      { title: 'Series.S01E05.1080p.Apple.TV.WEB-DL.mkv', expectedPlatform: 'Apple TV+', expectedWebDl: true },
+      { title: 'Movie.2025.2160p.DSNP.WEB-DL.DV.HDR.mkv', expectedPlatform: 'Disney+', expectedWebDl: true },
+      { title: 'Movie.2025.1080p.Disney+.WEB-DL.mkv', expectedPlatform: 'Disney+', expectedWebDl: true },
+      { title: 'Anime.S01E04.1080p.CR.WEB-DL.AAC2.0.H.264.mkv', expectedPlatform: 'Crunchyroll', expectedWebDl: true },
+      { title: 'Anime_S01E04_1080p_CR_WEB-DL_AAC.mkv', expectedPlatform: 'Crunchyroll', expectedWebDl: true },
+      { title: 'Show.S01E01.1080p.Prime.Video.WEB-DL.mkv', expectedPlatform: 'Amazon', expectedWebDl: true },
+      { title: 'Show.S01E01.1080p.NFLX.WEBRip.x265.mkv', expectedPlatform: 'Netflix', expectedWebDl: false },
+    ];
+
+    for (const s of samples) {
+      const detected = detectMajorStreamingWebDlPlatform(s.title);
+      expect(detected).toEqual({ platform: s.expectedPlatform, isWebDl: s.expectedWebDl });
+
+      const hint = classifySubtitleHintTier({ name: '[TB+] Torrentio', title: s.title }, s.title, 'ara');
+      expect(hint.tier).toBe('likely');
+      expect(hint.isMajorStreamingWebDl).toBe(s.expectedWebDl);
+      expect(hint.reason).toContain(s.expectedPlatform);
+    }
+
+    // Must NOT false-positive on generic BluRay filenames with unrelated "CR" or "NF" substrings
+    expect(detectMajorStreamingWebDlPlatform('The.Craft.2020.1080p.BluRay.x264-SCENE.mkv')).toBeNull();
+    expect(detectMajorStreamingWebDlPlatform('Infamous.2020.1080p.BluRay.x265-SCENE.mkv')).toBeNull();
+    expect(detectMajorStreamingWebDlPlatform('CR7.Documentary.2024.1080p.BluRay.mkv')).toBeNull();
+
+    // Pass-1 ranking: Explicit Arabic > Streaming WEB-DL (Crunchyroll / ATVP / NF) > Plain BluRay
+    const blurayPlain: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.BluRay.x265-SCENE.mkv\n💾 3.0 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h1/0/bluray.mkv',
+    };
+    const crWebDl: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.CR.WEB-DL.AAC2.0.H.264.mkv\n💾 2.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h2/0/cr.mkv',
+    };
+    const atvpWebDl: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.ATVP.WEB-DL.DDP5.1.H.264.mkv\n💾 2.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h3/0/atvp.mkv',
+    };
+    const explicitAr: StremioStreamRaw = {
+      name: '[TB+] Torrentio 1080p',
+      title: 'Movie.2025.1080p.WEB-DL.Arabic.H.264.mkv\n💾 2.8 GB',
+      url: 'https://torrentio.strem.fun/resolve/torbox/key/h4/0/ar.mkv',
+    };
+
+    const ranked = rankStreams([blurayPlain, crWebDl, atvpWebDl, explicitAr], {
+      preferredSubLang: 'ara',
+      preferCachedDebrid: true,
+      usingLibmpv: true,
+    });
+
+    expect(ranked[0].stream.url).toBe(explicitAr.url);
+    expect(ranked[ranked.length - 1].stream.url).toBe(blurayPlain.url);
+    expect(ranked.find((r) => r.stream.url === crWebDl.url)?.subHintReason).toBe('Crunchyroll WEB-DL');
+    expect(ranked.find((r) => r.stream.url === atvpWebDl.url)?.subHintReason).toBe('Apple TV+ WEB-DL');
+  });
 });
+

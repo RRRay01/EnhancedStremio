@@ -452,6 +452,8 @@ export class StreamPickerUI {
       parts.push(`<span class="meta-ok">Verified ${lang} (${tag})</span>`);
     } else if (!item.probedSubtitles && item.hasPreferredSubHint) {
       parts.push(`<span class="meta-ok">${lang} Sub Hint</span>`);
+    } else if (!item.probedSubtitles && item.subHintTier === 'likely' && item.subHintReason) {
+      parts.push(`<span>${escapeHtml(item.subHintReason)}</span>`);
     } else if (!item.probedSubtitles && item.hasMultiSubHint) {
       parts.push(`<span>Multi-Sub</span>`);
     } else if (!item.probedSubtitles && item.subHintTier === 'likely') {
