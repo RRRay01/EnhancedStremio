@@ -1216,9 +1216,23 @@ function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): vo
     // and ensure WS_POPUP (0x80000000) is set so the transparent overlay has no native frame.
     const currentStyle = cachedOverlayWin32Bindings.getWindowLongW(hwnd, -16) >>> 0;
     const needsStyleFix = (currentStyle & 0x80000000) === 0 || (currentStyle & 0x00cf0000) !== 0;
+
+    // GWL_EXSTYLE (-20): set WS_EX_TOOLWINDOW (0x00000080) and strip WS_EX_APPWINDOW (0x00040000)
+    // so screen-share pickers (Discord, OBS, WebRTC) and Alt+Tab show only the single main
+    // `Stremio Enhanced` window instead of listing a duplicate UI-only overlay window.
+    const currentExStyle = cachedOverlayWin32Bindings.getWindowLongW(hwnd, -20) >>> 0;
+    const needsExStyleFix =
+      (currentExStyle & 0x00000080) === 0 || (currentExStyle & 0x00040000) !== 0;
+
     if (needsStyleFix) {
       const nextStyle = ((currentStyle & ~0x00cf0000) | 0x80000000) | 0;
       cachedOverlayWin32Bindings.setWindowLongW(hwnd, -16, nextStyle);
+    }
+    if (needsExStyleFix) {
+      const nextExStyle = ((currentExStyle & ~0x00040000) | 0x00000080) | 0;
+      cachedOverlayWin32Bindings.setWindowLongW(hwnd, -20, nextExStyle);
+    }
+    if (needsStyleFix || needsExStyleFix) {
       // SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED
       cachedOverlayWin32Bindings.setWindowPos(hwnd, 0n, 0, 0, 0, 0, 0x0037);
     }

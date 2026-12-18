@@ -240,6 +240,7 @@ export class EnhancedPanel {
           gap: 12px;
           padding: 18px 20px 14px;
           border-bottom: 1px solid var(--se-border);
+          flex-shrink: 0;
         }
         .title-group {
           min-width: 0;
@@ -323,12 +324,16 @@ export class EnhancedPanel {
 
         .body {
           flex: 1;
+          min-height: 0;
           overflow-y: auto;
           overflow-x: hidden;
           padding: 18px 20px 28px;
           display: flex;
           flex-direction: column;
           gap: 18px;
+        }
+        .body > * {
+          flex-shrink: 0;
         }
 
         .section {
@@ -337,6 +342,7 @@ export class EnhancedPanel {
           border-radius: var(--se-radius-lg);
           padding: 16px;
           min-width: 0;
+          flex-shrink: 0;
           overflow: hidden;
         }
         .section-head {
@@ -842,6 +848,9 @@ export class EnhancedPanel {
           display: flex;
           flex-direction: column;
           gap: 6px;
+        }
+        .chat-scroll > * {
+          flex-shrink: 0;
         }
         .chat-msg {
           font-size: 12.5px;
