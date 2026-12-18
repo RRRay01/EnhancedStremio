@@ -184,7 +184,12 @@ export class UpdaterService {
       return this.getStatus();
     }
 
-    if (this.status.phase === 'downloading' || this.status.phase !== 'available') {
+    const canRetryAfterError =
+      this.status.phase === 'error' && Boolean(this.status.availableVersion);
+    if (
+      this.status.phase === 'downloading' ||
+      (this.status.phase !== 'available' && !canRetryAfterError)
+    ) {
       return this.getStatus();
     }
 

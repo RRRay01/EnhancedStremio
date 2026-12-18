@@ -356,6 +356,30 @@ const STANDARD_FPS_RATIOS: ReadonlyArray<{ ratio: number; label: string }> = [
 ];
 
 /**
+ * Snaps an observed linear time-scale ratio to a standard cinema/broadcast FPS ratio.
+ * Returns null when `rawScale` is effectively 1.0 (no real drift) or outside a tight
+ * per-candidate tolerance so `rawScale === 1.0` never falsely snaps to 23.976/24 (0.999).
+ */
+export function snapToStandardFpsRatio(
+  rawScale: number,
+): { ratio: number; label: string } | null {
+  if (!Number.isFinite(rawScale) || Math.abs(rawScale - 1) < 0.0005) {
+    return null;
+  }
+  let snapped: { ratio: number; label: string } | null = null;
+  let bestSnapDiff = Number.POSITIVE_INFINITY;
+  for (const cand of STANDARD_FPS_RATIOS) {
+    const maxTol = Math.min(0.003, Math.abs(1 - cand.ratio) * 0.45);
+    const diff = Math.abs(rawScale - cand.ratio);
+    if (diff < maxTol && diff < bestSnapDiff) {
+      bestSnapDiff = diff;
+      snapped = cand;
+    }
+  }
+  return snapped;
+}
+
+/**
  * Evaluates correlation across 1 or 2 windows separated in time to detect:
  * - In-sync (`|offset| < 0.15s`)
  * - Constant delay shift
@@ -447,18 +471,12 @@ export function computeTwoWindowSync(
   const t2Ref = win2!.centerSec;
   const t1Sub = win1.centerSec - r1.offsetSec;
   const t2Sub = win2!.centerSec - r2.offsetSec;
-  const rawScale = t2Sub > t1Sub + 10 ? (t2Ref - t1Ref) / (t2Sub - t1Sub) : 1;
+  const rawScale =
+    t2Ref - t1Ref >= 120 && t2Sub > t1Sub + 10 ? (t2Ref - t1Ref) / (t2Sub - t1Sub) : 1;
 
-  // Snap to standard FPS conversion ratio if within 0.003
-  let snapped: { ratio: number; label: string } | null = null;
-  let bestSnapDiff = 0.003;
-  for (const cand of STANDARD_FPS_RATIOS) {
-    const diff = Math.abs(rawScale - cand.ratio);
-    if (diff < bestSnapDiff) {
-      bestSnapDiff = diff;
-      snapped = cand;
-    }
-  }
+  // Snap to standard FPS conversion ratio only when rawScale actually deviates from 1.0
+  // (tight tolerance prevents rawScale === 1.0 from snapping to 23.976/24 = 0.999)
+  const snapped = snapToStandardFpsRatio(rawScale);
 
   if (snapped) {
     const offsetSec = Math.round((t1Ref - t1Sub * snapped.ratio) * 100) / 100;
@@ -1076,19 +1094,15 @@ export function computeMultiWindowSync(
 
   const t1Ref = first.win.centerSec;
   const t2Ref = last.win.centerSec;
+  if (t2Ref - t1Ref < 120) {
+    const primary = [...strongWindows].sort((a, b) => b.out.confidence - a.out.confidence)[0];
+    return evaluateSingleWinnerSafely(primary);
+  }
   const t1Sub = t1Ref - first.out.offsetSec;
   const t2Sub = t2Ref - last.out.offsetSec;
   const rawScale = t2Sub > t1Sub + 10 ? (t2Ref - t1Ref) / (t2Sub - t1Sub) : 1;
 
-  let snapped: { ratio: number; label: string } | null = null;
-  let bestSnapDiff = 0.003;
-  for (const cand of STANDARD_FPS_RATIOS) {
-    const diff = Math.abs(rawScale - cand.ratio);
-    if (diff < bestSnapDiff) {
-      bestSnapDiff = diff;
-      snapped = cand;
-    }
-  }
+  const snapped = snapToStandardFpsRatio(rawScale);
 
   if (snapped) {
     const offsetSec = Math.round((t1Ref - t1Sub * snapped.ratio) * 100) / 100;

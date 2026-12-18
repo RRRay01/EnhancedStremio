@@ -110,6 +110,7 @@ export class WatchPartyService {
   private lastLocalPlayback: WatchPartyPlaybackState | null = null;
   private lastPublishedAt = 0;
   private suppressBroadcastUntil = 0;
+  private sessionGen = 0;
   private disposed = false;
 
   constructor(private readonly callbacks: WatchPartyCallbacks) {}
@@ -215,6 +216,7 @@ export class WatchPartyService {
   }
 
   async leaveRoom(): Promise<WatchPartyState> {
+    this.sessionGen++;
     if (this.roomCode && this.topicId && this.status === 'connected') {
       void this.publishWire({
         kind: 'leave',
@@ -349,6 +351,7 @@ export class WatchPartyService {
 
   dispose(): void {
     this.disposed = true;
+    this.sessionGen++;
     this.cleanupConnection();
     this.httpsAgent.destroy();
     this.httpAgent.destroy();
@@ -401,10 +404,10 @@ export class WatchPartyService {
     return `${MQTT_TOPIC_PREFIX}/${this.topicId ?? ''}`;
   }
 
-  private async connectRelay(): Promise<void> {
-    if (!this.topicId || !this.roomCode || this.disposed) return;
+  private async connectRelay(expectedGen = this.sessionGen): Promise<void> {
+    if (!this.topicId || !this.roomCode || this.disposed || expectedGen !== this.sessionGen) return;
     if (this.activeTransport === 'ntfy') {
-      await this.connectNtfyRelay();
+      await this.connectNtfyRelay(expectedGen);
       return;
     }
 
@@ -413,24 +416,32 @@ export class WatchPartyService {
       : [...DEFAULT_MQTT_BROKERS];
 
     for (let attempt = 0; attempt < brokers.length; attempt++) {
-      if (!this.roomCode || this.disposed) return;
+      if (!this.roomCode || this.disposed || expectedGen !== this.sessionGen) return;
       const idx = (this.mqttBrokerIndex + attempt) % brokers.length;
-      const ok = await this.connectMqttBroker(brokers[idx]);
+      const ok = await this.connectMqttBroker(brokers[idx], expectedGen);
+      if (expectedGen !== this.sessionGen) return;
       if (ok) {
         this.mqttBrokerIndex = idx;
         return;
       }
     }
 
-    if (this.roomCode && !this.disposed && this.status !== 'connected') {
+    if (
+      expectedGen === this.sessionGen &&
+      this.roomCode &&
+      !this.disposed &&
+      this.status !== 'connected'
+    ) {
       this.status = 'error';
       this.error = 'Could not reach Watch Party relay.';
       this.emitState();
     }
   }
 
-  private async connectMqttBroker(brokerUrl: string): Promise<boolean> {
-    if (!this.topicId || !this.roomCode || this.disposed) return false;
+  private async connectMqttBroker(brokerUrl: string, expectedGen: number): Promise<boolean> {
+    if (!this.topicId || !this.roomCode || this.disposed || expectedGen !== this.sessionGen) {
+      return false;
+    }
     this.cleanupConnection();
 
     this.status = 'connecting';
@@ -468,7 +479,7 @@ export class WatchPartyService {
         this.ws = ws;
 
         ws.addEventListener('open', () => {
-          if (this.ws !== ws || this.disposed) return;
+          if (this.ws !== ws || this.disposed || expectedGen !== this.sessionGen) return;
           try {
             ws.send(encodeMqttConnect(mqttClientId, MQTT_KEEPALIVE_SEC));
           } catch {
@@ -478,9 +489,9 @@ export class WatchPartyService {
         });
 
         ws.addEventListener('message', (event) => {
-          if (this.ws !== ws || this.disposed) return;
+          if (this.ws !== ws || this.disposed || expectedGen !== this.sessionGen) return;
           const handleBytes = (bytes: Uint8Array) => {
-            if (this.ws !== ws || this.disposed) return;
+            if (this.ws !== ws || this.disposed || expectedGen !== this.sessionGen) return;
             const packets = this.mqttDecoder.push(bytes);
             for (const pkt of packets) {
               if (pkt.type === 'connack') {
@@ -518,7 +529,11 @@ export class WatchPartyService {
                   this.latencyMs = Math.max(1, Math.min(5000, Date.now() - this.lastPingSentAt));
                 }
               } else if (pkt.type === 'publish' && pkt.payload) {
-                this.handleEncryptedEnvelope(pkt.payload);
+                try {
+                  this.handleEncryptedEnvelope(pkt.payload);
+                } catch {
+                  // Ignore malformed decrypted frames
+                }
               }
             }
           };
@@ -549,12 +564,17 @@ export class WatchPartyService {
             this.mqttReady = false;
           }
           done(false);
-          if (wasReady && this.roomCode && !this.disposed) {
+          if (
+            wasReady &&
+            expectedGen === this.sessionGen &&
+            this.roomCode &&
+            !this.disposed
+          ) {
             this.status = 'connecting';
             this.emitState();
             this.reconnectTimer = setTimeout(() => {
-              if (this.roomCode && !this.disposed) {
-                void this.connectRelay();
+              if (expectedGen === this.sessionGen && this.roomCode && !this.disposed) {
+                void this.connectRelay(expectedGen);
               }
             }, 2500);
           }
@@ -566,8 +586,8 @@ export class WatchPartyService {
     });
   }
 
-  private async connectNtfyRelay(): Promise<void> {
-    if (!this.topicId || !this.roomCode || this.disposed) return;
+  private async connectNtfyRelay(expectedGen: number): Promise<void> {
+    if (!this.topicId || !this.roomCode || this.disposed || expectedGen !== this.sessionGen) return;
     this.cleanupConnection();
 
     this.status = 'connecting';
@@ -587,7 +607,7 @@ export class WatchPartyService {
       };
 
       const timeout = setTimeout(() => {
-        if (this.status === 'connecting') {
+        if (expectedGen === this.sessionGen && this.status === 'connecting') {
           this.status = 'error';
           this.error = 'Could not reach Watch Party relay.';
           this.emitState();
@@ -600,7 +620,7 @@ export class WatchPartyService {
         this.ws = ws;
 
         ws.addEventListener('message', (event) => {
-          if (this.ws !== ws || this.disposed) return;
+          if (this.ws !== ws || this.disposed || expectedGen !== this.sessionGen) return;
           try {
             const frame = JSON.parse(String(event.data)) as {
               event?: string;
@@ -631,7 +651,12 @@ export class WatchPartyService {
 
         ws.addEventListener('error', () => {
           clearTimeout(timeout);
-          if (this.ws === ws && this.roomCode && !this.disposed) {
+          if (
+            this.ws === ws &&
+            expectedGen === this.sessionGen &&
+            this.roomCode &&
+            !this.disposed
+          ) {
             this.status = 'error';
             this.error = 'Watch Party relay connection interrupted.';
             this.emitState();
@@ -642,11 +667,16 @@ export class WatchPartyService {
         ws.addEventListener('close', () => {
           clearTimeout(timeout);
           done();
-          if (this.roomCode && !this.disposed && this.ws === ws) {
+          if (
+            expectedGen === this.sessionGen &&
+            this.roomCode &&
+            !this.disposed &&
+            this.ws === ws
+          ) {
             this.ws = null;
             this.reconnectTimer = setTimeout(() => {
-              if (this.roomCode && !this.disposed) {
-                void this.connectRelay();
+              if (expectedGen === this.sessionGen && this.roomCode && !this.disposed) {
+                void this.connectRelay(expectedGen);
               }
             }, 3000);
           }
@@ -715,36 +745,50 @@ export class WatchPartyService {
       }
     }
 
-    const url = new URL(`${this.customRelayUrl}/${this.topicId}`);
+    let url: URL;
+    try {
+      url = new URL(`${this.customRelayUrl}/${this.topicId}`);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        return Promise.resolve(false);
+      }
+    } catch {
+      return Promise.resolve(false);
+    }
     const isHttps = url.protocol === 'https:';
     const mod = isHttps ? https : http;
 
     return new Promise((resolve) => {
-      const req = mod.request(
-        {
-          protocol: url.protocol,
-          hostname: url.hostname,
-          port: url.port || undefined,
-          path: url.pathname + url.search,
-          method: 'POST',
-          agent: isHttps ? this.httpsAgent : this.httpAgent,
-          headers: {
-            'Content-Type': 'text/plain; charset=utf-8',
-            'Content-Length': Buffer.byteLength(envelope, 'utf8'),
-            'X-Priority': '3',
+      let req: http.ClientRequest;
+      try {
+        req = mod.request(
+          {
+            protocol: url.protocol,
+            hostname: url.hostname,
+            port: url.port || undefined,
+            path: url.pathname + url.search,
+            method: 'POST',
+            agent: isHttps ? this.httpsAgent : this.httpAgent,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Content-Length': Buffer.byteLength(envelope, 'utf8'),
+              'X-Priority': '3',
+            },
+            timeout: 6000,
           },
-          timeout: 6000,
-        },
-        (res) => {
-          res.resume();
-          const code = res.statusCode ?? 500;
-          if (code === 429 && !this.error) {
-            this.error = 'Custom relay rate limit reached (HTTP 429).';
-            this.emitState();
-          }
-          resolve(code < 300);
-        },
-      );
+          (res) => {
+            res.resume();
+            const code = res.statusCode ?? 500;
+            if (code === 429 && !this.error) {
+              this.error = 'Custom relay rate limit reached (HTTP 429).';
+              this.emitState();
+            }
+            resolve(code < 300);
+          },
+        );
+      } catch {
+        resolve(false);
+        return;
+      }
       req.on('error', () => resolve(false));
       req.on('timeout', () => {
         req.destroy();
@@ -832,29 +876,40 @@ export class WatchPartyService {
     }
 
     if (msg.kind === 'policy') {
-      if (msg.clientId === this.clientId) return;
+      if (typeof msg.clientId !== 'string' || msg.clientId === this.clientId) return;
+      // Only the verified room host may change hostOnlyControl policy (never accept from guests)
+      const senderMember = this.members.get(msg.clientId);
+      if (this.isHost || !senderMember?.isHost) return;
+      const safeName =
+        typeof msg.nickname === 'string' && msg.nickname.trim()
+          ? msg.nickname.trim().slice(0, 24)
+          : senderMember.nickname;
       this.hostOnlyControl = Boolean(msg.hostOnlyControl);
       this.pushSystemChat(
         this.hostOnlyControl
-          ? `${msg.nickname} set control to Host-Only.`
-          : `${msg.nickname} enabled Shared Control.`,
+          ? `${safeName} set control to Host-Only.`
+          : `${safeName} enabled Shared Control.`,
       );
       this.emitState();
       return;
     }
 
     if (msg.kind === 'chat') {
-      if (msg.clientId === this.clientId) return;
+      if (typeof msg.clientId !== 'string' || msg.clientId === this.clientId) return;
+      if (typeof msg.text !== 'string' || typeof msg.nickname !== 'string') return;
+      const safeText = msg.text.trim().slice(0, 280);
+      const safeNick = msg.nickname.trim().slice(0, 24) || 'Viewer';
+      if (!safeText) return;
       this.appendChat({
-        id: msg.id,
+        id: typeof msg.id === 'string' && msg.id ? msg.id : randomBytes(6).toString('hex'),
         clientId: msg.clientId,
-        nickname: msg.nickname,
-        text: msg.text,
-        sentAt: msg.sentAt,
+        nickname: safeNick,
+        text: safeText,
+        sentAt: typeof msg.sentAt === 'number' && Number.isFinite(msg.sentAt) ? msg.sentAt : now,
       });
       this.callbacks.onRemoteAction({
         kind: 'toast',
-        message: `${msg.nickname}: ${msg.text.slice(0, 80)}`,
+        message: `${safeNick}: ${safeText.slice(0, 80)}`,
       });
       this.emitState();
       return;
@@ -862,11 +917,13 @@ export class WatchPartyService {
 
     if (msg.kind === 'playback') {
       const pb = msg.playback;
-      if (!pb || pb.senderId === this.clientId) return;
+      if (!pb || typeof pb !== 'object' || typeof pb.senderId !== 'string' || pb.senderId === this.clientId) {
+        return;
+      }
 
-      // Ignore guest playback commands if Host-Only Control is active (enforced for both Host and Guests)
+      // Ignore guest or unknown/unauthenticated playback commands when Host-Only Control is active
       const senderMember = this.members.get(pb.senderId);
-      if (this.hostOnlyControl && (this.isHost || (senderMember && !senderMember.isHost))) {
+      if (this.hostOnlyControl && (this.isHost || !senderMember?.isHost)) {
         return;
       }
 

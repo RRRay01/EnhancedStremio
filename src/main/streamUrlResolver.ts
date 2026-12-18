@@ -1,3 +1,5 @@
+import { validateOutboundHttpUrl } from './safeNet';
+
 export interface ResolvedStreamEntry {
   rawUrl: string;
   finalUrl: string;
@@ -8,18 +10,12 @@ export interface ResolvedStreamEntry {
 const DEFAULT_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutes (TorBox CDN links stay valid up to ~3h)
 const DEFAULT_WARM_BYTES = 128 * 1024; // 128 KiB: enough to resolve 302s, warm TLS + MKV header
 const MAX_CACHE_ENTRIES = 64;
+const MAX_REDIRECTS = 6;
 
-function isHttpUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url);
-}
-
-function isLocalhostUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
-  } catch {
-    return false;
-  }
+interface SharedResolveTask {
+  promise: Promise<ResolvedStreamEntry | null>;
+  controller: AbortController;
+  activeCallers: number;
 }
 
 /**
@@ -31,7 +27,7 @@ function isLocalhostUrl(url: string): boolean {
  */
 export class StreamUrlResolver {
   private readonly cache = new Map<string, ResolvedStreamEntry>();
-  private readonly inFlight = new Map<string, Promise<ResolvedStreamEntry | null>>();
+  private readonly inFlight = new Map<string, SharedResolveTask>();
   private backgroundAbort = new AbortController();
 
   constructor(private readonly ttlMs = DEFAULT_CACHE_TTL_MS) {}
@@ -40,7 +36,7 @@ export class StreamUrlResolver {
    * Synchronous O(1) lookup used by MpvController right before `loadfile`.
    */
   getCachedFinalUrl(rawUrl: string): string | null {
-    if (!rawUrl || !isHttpUrl(rawUrl) || isLocalhostUrl(rawUrl)) return null;
+    if (!rawUrl || !validateOutboundHttpUrl(rawUrl)) return null;
     const entry = this.cache.get(rawUrl);
     if (!entry) return null;
     if (Date.now() - entry.resolvedAt > this.ttlMs) {
@@ -55,8 +51,8 @@ export class StreamUrlResolver {
    * header probing) so subsequent playback skips the Debrid 302 redirect round-trip.
    */
   seedResolvedUrl(rawUrl: string, finalUrl: string, bytesWarmed = 0): void {
-    if (!rawUrl || !finalUrl || !isHttpUrl(rawUrl) || !isHttpUrl(finalUrl)) return;
-    if (isLocalhostUrl(rawUrl) || isLocalhostUrl(finalUrl)) return;
+    if (!rawUrl || !finalUrl) return;
+    if (!validateOutboundHttpUrl(rawUrl) || !validateOutboundHttpUrl(finalUrl)) return;
     this.putCache({
       rawUrl,
       finalUrl,
@@ -72,12 +68,113 @@ export class StreamUrlResolver {
   abortBackgroundWork(): void {
     this.backgroundAbort.abort();
     this.backgroundAbort = new AbortController();
+    for (const entry of this.inFlight.values()) {
+      entry.controller.abort();
+    }
     this.inFlight.clear();
   }
 
+  dispose(): void {
+    this.abortBackgroundWork();
+  }
+
+  private async warmOnceSafe(
+    urlStr: string,
+    maxBytes: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<{ finalUrl: string; bytesWarmed: number } | null> {
+    if (signal.aborted) return null;
+
+    const reqController = new AbortController();
+    const onAbort = () => reqController.abort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => reqController.abort(), timeoutMs);
+
+    try {
+      let currentUrl = urlStr;
+      for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        if (reqController.signal.aborted) return null;
+        const parsed = validateOutboundHttpUrl(currentUrl);
+        if (!parsed) return null;
+
+        const res = await fetch(parsed.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: reqController.signal,
+          headers: {
+            Range: `bytes=0-${maxBytes - 1}`,
+            'User-Agent': 'StremioEnhanced/1.6',
+            Accept: '*/*',
+          },
+        });
+
+        const status = res.status;
+        if (
+          status === 301 ||
+          status === 302 ||
+          status === 303 ||
+          status === 307 ||
+          status === 308
+        ) {
+          const location = res.headers.get('location');
+          await res.body?.cancel().catch(() => {});
+          if (!location || hop === MAX_REDIRECTS) return null;
+          try {
+            currentUrl = new URL(location, parsed).toString();
+          } catch {
+            return null;
+          }
+          continue;
+        }
+
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
+
+        const candidateFinal = res.url ? res.url : parsed.toString();
+        const validatedFinal = validateOutboundHttpUrl(candidateFinal);
+        if (!validatedFinal) {
+          await res.body?.cancel().catch(() => {});
+          return null;
+        }
+
+        let bytesWarmed = 0;
+        if (res.body) {
+          const reader = res.body.getReader();
+          try {
+            while (bytesWarmed < maxBytes) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                bytesWarmed += value.byteLength;
+              }
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+        }
+
+        return {
+          finalUrl: validatedFinal.toString(),
+          bytesWarmed: Math.min(bytesWarmed, maxBytes),
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   /**
-   * Follows HTTP redirects for a remote stream URL and reads a small opening byte range
-   * so TorBox/Debrid generates the CDN link and warms the edge server before Play is clicked.
+   * Follows HTTP redirects for a remote stream URL (re-validating every redirect hop)
+   * and reads a small opening byte range so TorBox/Debrid generates the CDN link and
+   * warms the edge server before Play is clicked.
+   * Ref-counts concurrent callers so one caller aborting never aborts another active caller.
    */
   async resolveAndWarm(
     rawUrl: string,
@@ -87,95 +184,91 @@ export class StreamUrlResolver {
       signal?: AbortSignal;
     },
   ): Promise<ResolvedStreamEntry | null> {
-    if (!rawUrl || !isHttpUrl(rawUrl) || isLocalhostUrl(rawUrl)) return null;
+    if (!rawUrl || !validateOutboundHttpUrl(rawUrl)) return null;
 
     const cachedFinal = this.getCachedFinalUrl(rawUrl);
     if (cachedFinal) {
       return this.cache.get(rawUrl) ?? null;
     }
 
+    const bgSignal = this.backgroundAbort.signal;
+    if (bgSignal.aborted || options?.signal?.aborted) {
+      return null;
+    }
+
+    const attachCaller = (shared: SharedResolveTask): Promise<ResolvedStreamEntry | null> => {
+      shared.activeCallers++;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val: ResolvedStreamEntry | null) => {
+          if (settled) return;
+          settled = true;
+          options?.signal?.removeEventListener('abort', onCallerAbort);
+          resolve(val);
+        };
+        const onCallerAbort = () => {
+          shared.activeCallers = Math.max(0, shared.activeCallers - 1);
+          if (shared.activeCallers === 0) {
+            if (this.inFlight.get(rawUrl) === shared) {
+              this.inFlight.delete(rawUrl);
+            }
+            shared.controller.abort();
+          }
+          finish(null);
+        };
+        if (options?.signal?.aborted) {
+          onCallerAbort();
+          return;
+        }
+        options?.signal?.addEventListener('abort', onCallerAbort, { once: true });
+        void shared.promise.then(finish, () => finish(null));
+      });
+    };
+
     const existing = this.inFlight.get(rawUrl);
-    if (existing) return existing;
+    if (existing) {
+      return attachCaller(existing);
+    }
 
     const maxBytes = Math.max(4096, options?.maxBytes ?? DEFAULT_WARM_BYTES);
     const timeoutMs = options?.timeoutMs ?? 6000;
-    const bgSignal = this.backgroundAbort.signal;
+    const sharedController = new AbortController();
+    const onBgAbort = () => sharedController.abort();
+    bgSignal.addEventListener('abort', onBgAbort, { once: true });
 
-    let task!: Promise<ResolvedStreamEntry | null>;
-    task = (async (): Promise<ResolvedStreamEntry | null> => {
-      if (bgSignal.aborted || options?.signal?.aborted) {
-        return null;
-      }
-      const controller = new AbortController();
-      const onExternalAbort = () => controller.abort();
-      bgSignal.addEventListener('abort', onExternalAbort, { once: true });
-      options?.signal?.addEventListener('abort', onExternalAbort, { once: true });
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-
+    const work = (async (): Promise<ResolvedStreamEntry | null> => {
       try {
-        const res = await fetch(rawUrl, {
-          method: 'GET',
-          redirect: 'follow',
-          headers: {
-            Range: `bytes=0-${maxBytes - 1}`,
-          },
-          signal: controller.signal,
-        });
-
-        if (!res.ok && res.status !== 206) {
-          try {
-            await res.body?.cancel();
-          } catch {
-            // Ignore cancel error
-          }
-          return null;
-        }
-
-        const finalUrl = res.url && isHttpUrl(res.url) ? res.url : rawUrl;
-        let bytesWarmed = 0;
-
-        if (res.body) {
-          const reader = res.body.getReader();
-          try {
-            while (bytesWarmed < maxBytes) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              bytesWarmed += value?.byteLength ?? 0;
-            }
-          } finally {
-            try {
-              await reader.cancel();
-            } catch {
-              // Ignore cancel error
-            }
-          }
-        }
-
+        const result = await this.warmOnceSafe(rawUrl, maxBytes, timeoutMs, sharedController.signal);
+        if (!result || sharedController.signal.aborted) return null;
         const entry: ResolvedStreamEntry = {
           rawUrl,
-          finalUrl,
+          finalUrl: result.finalUrl,
           resolvedAt: Date.now(),
-          bytesWarmed,
+          bytesWarmed: result.bytesWarmed,
         };
         this.putCache(entry);
         return entry;
       } catch {
         return null;
       } finally {
-        clearTimeout(timer);
-        bgSignal.removeEventListener('abort', onExternalAbort);
-        options?.signal?.removeEventListener('abort', onExternalAbort);
-        if (this.inFlight.get(rawUrl) === task) {
+        bgSignal.removeEventListener('abort', onBgAbort);
+        if (this.inFlight.get(rawUrl)?.controller === sharedController) {
           this.inFlight.delete(rawUrl);
         }
       }
     })();
 
-    this.inFlight.set(rawUrl, task);
-    return task;
+    const shared: SharedResolveTask = {
+      promise: work,
+      controller: sharedController,
+      activeCallers: 0,
+    };
+    this.inFlight.set(rawUrl, shared);
+    return attachCaller(shared);
   }
 
   private putCache(entry: ResolvedStreamEntry): void {
+    this.cache.delete(entry.rawUrl);
     if (this.cache.size >= MAX_CACHE_ENTRIES) {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey) this.cache.delete(oldestKey);

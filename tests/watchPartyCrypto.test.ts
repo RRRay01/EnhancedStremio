@@ -96,6 +96,18 @@ describe('watchPartyCrypto', () => {
       senderName: 'Guest',
     };
 
+    // Register host-1 in the room before host-only playback updates arrive
+    const hostHelloEnv = encryptPartyMessage('K7M-4NP', {
+      kind: 'hello',
+      clientId: 'host-1',
+      nickname: 'Host',
+      isHost: true,
+      hostOnlyControl: true,
+      sentAt: Date.now(),
+    });
+    internals.handleEncryptedEnvelope(hostHelloEnv);
+    actions.length = 0;
+
     // Host PC clock is 15 seconds behind Guest PC clock!
     const hostSkewedSentAt = Date.now() - 15_000;
     const resumeEnv = encryptPartyMessage('K7M-4NP', {

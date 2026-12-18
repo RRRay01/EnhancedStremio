@@ -235,6 +235,9 @@ function readVarint(buf: Buffer, offset: number): { value: number; next: number 
   let shift = 0;
   let pos = offset;
   while (pos < buf.length) {
+    if (shift > 56) {
+      return { value: 0, next: pos };
+    }
     const b = buf[pos++];
     result += (b & 0x7f) * Math.pow(2, shift);
     if ((b & 0x80) === 0) return { value: result, next: pos };

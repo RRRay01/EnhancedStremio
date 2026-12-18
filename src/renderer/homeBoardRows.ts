@@ -92,10 +92,22 @@ export class HomeBoardRows {
         this.setObserverActive(false);
         return;
       }
-      // Ignore self-mutations inside our own injected rows
+      // Ignore self-mutations inside or inserting/removing our own injected rows
       const relevant = mutations.some((m) => {
         const t = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
-        return !t?.closest('[data-se-home-row]');
+        if (t?.closest('[data-se-home-row]')) return false;
+        if (m.type === 'childList') {
+          const changedNodes = [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)];
+          if (
+            changedNodes.length > 0 &&
+            changedNodes.every(
+              (n) => n instanceof HTMLElement && n.hasAttribute('data-se-home-row'),
+            )
+          ) {
+            return false;
+          }
+        }
+        return true;
       });
       if (relevant) this.scheduleEnsure();
     });
@@ -244,6 +256,7 @@ export class HomeBoardRows {
   private findAnchorPoint(): {
     board: HTMLElement;
     afterNode: Element | null;
+    beforeNode: Element | null;
   } | null {
     // Anchor directly off the real scrollable board rows container (parent of native `.board-row-*`),
     // NEVER our own injected rows and NEVER the outer `board-content-container-*` nav shell.
@@ -265,13 +278,14 @@ export class HomeBoardRows {
     });
 
     if (continueRow) {
-      return { board, afterNode: continueRow };
+      return { board, afterNode: continueRow, beforeNode: null };
     }
 
-    const firstCatalogRow = children.find((row) => /board-row-/i.test(row.className));
+    const firstCatalogRow = children.find((row) => /board-row-/i.test(row.className)) ?? children[0];
     return {
       board,
-      afterNode: firstCatalogRow?.previousElementSibling ?? null,
+      afterNode: null,
+      beforeNode: firstCatalogRow ?? null,
     };
   }
 
@@ -286,7 +300,7 @@ export class HomeBoardRows {
     const anchor = this.findAnchorPoint();
     if (!anchor) return;
 
-    const { board, afterNode } = anchor;
+    const { board, afterNode, beforeNode } = anchor;
     let tpl: NativeRowClasses | null;
     if (this.cachedBoardEl === board && this.cachedClasses) {
       tpl = this.cachedClasses;
@@ -299,8 +313,13 @@ export class HomeBoardRows {
     }
     if (!tpl) return;
 
-    // 1. Watchlist Row
-    if (this.settings.home.showWatchlistRow && this.library.watchlist.length > 0) {
+    const showWatchlist = this.settings.home.showWatchlistRow && this.library.watchlist.length > 0;
+    const recItems = this.recs?.items ?? [];
+    const showRecs = this.settings.home.showRecommendedRow && recItems.length > 0;
+
+    const activeHosts: HTMLDivElement[] = [];
+
+    if (showWatchlist) {
       if (!this.watchlistHost) {
         this.watchlistHost = document.createElement('div');
         this.watchlistHost.id = 'se-home-watchlist-row';
@@ -309,24 +328,12 @@ export class HomeBoardRows {
       if (this.watchlistHost.className !== tpl.rowClass) {
         this.watchlistHost.className = tpl.rowClass;
       }
-      const needsMove =
-        this.watchlistHost.parentElement !== board ||
-        (afterNode ? this.watchlistHost.previousElementSibling !== afterNode : false);
-      if (needsMove) {
-        if (afterNode) {
-          afterNode.insertAdjacentElement('afterend', this.watchlistHost);
-        } else {
-          board.insertAdjacentElement('afterbegin', this.watchlistHost);
-        }
-      }
-      this.renderWatchlist(tpl);
+      activeHosts.push(this.watchlistHost);
     } else {
       this.watchlistHost?.remove();
     }
 
-    // 2. Recommended For You Row (right under Watchlist, or under Continue Watching if Watchlist hidden)
-    const recItems = this.recs?.items ?? [];
-    if (this.settings.home.showRecommendedRow && recItems.length > 0) {
+    if (showRecs) {
       if (!this.recsHost) {
         this.recsHost = document.createElement('div');
         this.recsHost.id = 'se-home-recommended-row';
@@ -335,23 +342,50 @@ export class HomeBoardRows {
       if (this.recsHost.className !== tpl.rowClass) {
         this.recsHost.className = tpl.rowClass;
       }
-      const prevSibling =
-        this.watchlistHost && this.watchlistHost.parentElement === board
-          ? this.watchlistHost
-          : afterNode;
-      const needsRecMove =
-        this.recsHost.parentElement !== board ||
-        (prevSibling ? this.recsHost.previousElementSibling !== prevSibling : false);
-      if (needsRecMove) {
-        if (prevSibling) {
-          prevSibling.insertAdjacentElement('afterend', this.recsHost);
-        } else {
-          board.insertAdjacentElement('afterbegin', this.recsHost);
-        }
-      }
-      this.renderRecommended(tpl, recItems);
+      activeHosts.push(this.recsHost);
     } else {
       this.recsHost?.remove();
+    }
+
+    // Position active hosts deterministically relative to the native anchor without swapping
+    if (activeHosts.length > 0) {
+      if (afterNode) {
+        let prev: Element = afterNode;
+        for (const host of activeHosts) {
+          if (host.parentElement !== board || host.previousElementSibling !== prev) {
+            prev.insertAdjacentElement('afterend', host);
+          }
+          prev = host;
+        }
+      } else if (beforeNode) {
+        let next: Element = beforeNode;
+        for (let i = activeHosts.length - 1; i >= 0; i--) {
+          const host = activeHosts[i];
+          if (host.parentElement !== board || host.nextElementSibling !== next) {
+            next.insertAdjacentElement('beforebegin', host);
+          }
+          next = host;
+        }
+      } else {
+        let prev: Element | null = null;
+        for (const host of activeHosts) {
+          if (!prev) {
+            if (host.parentElement !== board || board.firstElementChild !== host) {
+              board.insertAdjacentElement('afterbegin', host);
+            }
+          } else if (host.parentElement !== board || host.previousElementSibling !== prev) {
+            prev.insertAdjacentElement('afterend', host);
+          }
+          prev = host;
+        }
+      }
+    }
+
+    if (showWatchlist) {
+      this.renderWatchlist(tpl);
+    }
+    if (showRecs) {
+      this.renderRecommended(tpl, recItems);
     }
   }
 

@@ -11,6 +11,54 @@ import type {
   ProbedSubtitleTrack,
   SubtitleStylePresetId,
 } from '../shared/types';
+import { validateOutboundHttpUrl } from './safeNet';
+
+const ALLOWED_SHELL_OBSERVE_PROPS = new Set<string>([
+  // Core playback & timeline
+  'time-pos',
+  'duration',
+  'percent-pos',
+  'pause',
+  'paused-for-cache',
+  'cache-buffering-state',
+  'demuxer-cache-duration',
+  'seeking',
+  'eof-reached',
+  'core-idle',
+  'idle-active',
+  'speed',
+  'loop-file',
+  'loop-playlist',
+  // Media metadata & tracks
+  'video-params',
+  'track-list',
+  'chapter-list',
+  'path',
+  'file-format',
+  'video-codec',
+  'audio-codec-name',
+  'hwdec',
+  'hwdec-current',
+  'vo-configured',
+  // Audio / Video / Subtitle state
+  'vid',
+  'aid',
+  'sid',
+  'secondary-sid',
+  'volume',
+  'mute',
+  'audio-delay',
+  'sub-delay',
+  'sub-visibility',
+  'sub-scale',
+  'sub-pos',
+  'sub-font-size',
+  'sub-ass-override',
+  'sub-text',
+  // Version strings
+  'mpv-version',
+  'ffmpeg-version',
+]);
 
 const ALLOWED_SHELL_MPV_PROPS = new Set<string>([
   // Playback
@@ -119,20 +167,63 @@ const ALLOWED_LOADFILE_OPTIONS = new Set<string>([
   'user-agent',
   'referrer',
   'force-media-title',
-  'tls-verify',
   'network-timeout',
 ]);
 
 const ALLOWED_LOCAL_MEDIA_EXTS = new Set(['.mkv', '.mp4', '.webm', '.avi', '.mov', '.m4v']);
 const ALLOWED_LOCAL_SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa', '.sub']);
+const PROXY_PATH_TOKEN_RE = /^(http:\/\/127\.0\.0\.1:\d+\/s\/)[a-f0-9]+(\/s\d+(?:[/?#].*)?)$/i;
 
 export function isAllowedShellMpvProperty(propName: string): boolean {
   return ALLOWED_SHELL_MPV_PROPS.has(propName);
 }
 
+export function isAllowedShellObserveProperty(propName: string): boolean {
+  return ALLOWED_SHELL_OBSERVE_PROPS.has(propName) || ALLOWED_SHELL_MPV_PROPS.has(propName);
+}
+
+function splitUnquotedOptionEntries(raw: string): string[] | null {
+  const entries: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < raw.length) {
+        current += ch + raw[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ',') {
+      entries.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (quote !== null) return null;
+  entries.push(current);
+  return entries;
+}
+
 export function validateShellMpvCommand(cmdArgs: string[]): { ok: boolean; reason?: string } {
   if (!Array.isArray(cmdArgs) || cmdArgs.length === 0) {
     return { ok: false, reason: 'Empty command' };
+  }
+  for (const arg of cmdArgs) {
+    if (typeof arg !== 'string' || /[\r\n\0]/.test(arg)) {
+      return { ok: false, reason: 'Control characters not allowed in mpv command arguments' };
+    }
   }
   const cmdName = cmdArgs[0];
   if (!ALLOWED_SHELL_MPV_COMMANDS.has(cmdName)) {
@@ -144,13 +235,8 @@ export function validateShellMpvCommand(cmdArgs: string[]): { ok: boolean; reaso
     if (!target || target.startsWith('-') || !/^https?:\/\//i.test(target)) {
       return { ok: false, reason: 'loadfile requires an http(s) URL' };
     }
-    try {
-      const parsed = new URL(target);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { ok: false, reason: 'loadfile URL protocol not allowed' };
-      }
-    } catch {
-      return { ok: false, reason: 'Invalid loadfile URL' };
+    if (!validateOutboundHttpUrl(target, { allowLocalStreamingServer: true })) {
+      return { ok: false, reason: 'loadfile URL not allowed' };
     }
     if (cmdArgs[2] && !ALLOWED_LOADFILE_MODES.has(cmdArgs[2])) {
       return { ok: false, reason: `Unsupported loadfile mode: ${cmdArgs[2]}` };
@@ -161,7 +247,10 @@ export function validateShellMpvCommand(cmdArgs: string[]): { ok: boolean; reaso
       if (!arg) continue;
       // mpv 0.38+ loadfile signature can have an integer insert index as arg[3]
       if (i === 3 && /^-?\d+$/.test(arg)) continue;
-      const entries = arg.split(',');
+      const entries = splitUnquotedOptionEntries(arg);
+      if (!entries) {
+        return { ok: false, reason: 'Unterminated quote in loadfile options' };
+      }
       for (const entry of entries) {
         const eqIdx = entry.indexOf('=');
         if (eqIdx <= 0) {
@@ -181,13 +270,8 @@ export function validateShellMpvCommand(cmdArgs: string[]): { ok: boolean; reaso
     if (!target || target.startsWith('-') || !/^https?:\/\//i.test(target)) {
       return { ok: false, reason: 'sub-add requires an http(s) URL' };
     }
-    try {
-      const parsed = new URL(target);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { ok: false, reason: 'sub-add URL protocol not allowed' };
-      }
-    } catch {
-      return { ok: false, reason: 'Invalid sub-add URL' };
+    if (!validateOutboundHttpUrl(target, { allowLocalStreamingServer: true })) {
+      return { ok: false, reason: 'sub-add URL not allowed' };
     }
     return { ok: true };
   }
@@ -784,6 +868,8 @@ export class MpvController {
   private activeExternalSubUrl: string | null = null;
   private retimedSubTrackId: number | null = null;
   private lastSelectedSid: string | number | false | null = null;
+  private pendingLocalSubtitlePaths: string[] = [];
+  private appliedUpscalePreset: AnimeUpscalePreset | null = null;
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
@@ -1370,6 +1456,10 @@ export class MpvController {
     switch (method) {
       case 'mpv-observe-prop': {
         if (typeof payload === 'string' && payload.length > 0) {
+          if (!isAllowedShellObserveProperty(payload)) {
+            this.diag('shell', 'warn', `Blocked disallowed mpv-observe-prop: ${payload}`);
+            break;
+          }
           this.observedProps.add(payload);
           if (payload === 'mpv-version' && this.mpvVersion) {
             this.lastEmittedRaw.set(payload, this.mpvVersion);
@@ -1381,10 +1471,11 @@ export class MpvController {
           }
           const raw = this.getPropString(payload);
           if (raw !== null) {
-            this.lastEmittedRaw.set(payload, raw);
+            const safeRaw = this.sanitizeObservedPropertyRaw(payload, raw);
+            this.lastEmittedRaw.set(payload, safeRaw);
             this.emitShellSignal('mpv-prop-change', {
               name: payload,
-              data: parseMpvPropertyValue(payload, raw),
+              data: parseMpvPropertyValue(payload, safeRaw),
             });
           }
         }
@@ -1615,26 +1706,26 @@ export class MpvController {
             this.diag('mpv', 'warn', `mpv_command_async(${cmdName}) returned rc=${rc}`);
           }
         } else {
-          const rc = this.runCommand(cmdArgs);
+          let finalLoadRc = this.runCommand(cmdArgs);
           if (cmdName === 'loadfile') {
             this.diag(
               'mpv',
-              rc < 0 ? 'error' : 'info',
-              `mpv_command(loadfile) returned rc=${rc} (mode=${this.streamMode ?? 'unknown'})`,
+              finalLoadRc < 0 ? 'error' : 'info',
+              `mpv_command(loadfile) returned rc=${finalLoadRc} (mode=${this.streamMode ?? 'unknown'})`,
             );
-          } else if (rc < 0) {
-            this.diag('mpv', 'warn', `mpv_command(${cmdName}) returned rc=${rc}`);
+          } else if (finalLoadRc < 0) {
+            this.diag('mpv', 'warn', `mpv_command(${cmdName}) returned rc=${finalLoadRc}`);
           }
           if (
             cmdName === 'loadfile' &&
-            rc < 0 &&
+            finalLoadRc < 0 &&
             this.streamMode === 'direct-proxy' &&
             !this.retriedDirectFallback &&
             this.activeRawUrl &&
             this.activeLoadArgs
           ) {
             console.warn(
-              `[StremioEnhanced] libmpv loadfile failed via proxy (rc=${rc}); retrying direct URL`,
+              `[StremioEnhanced] libmpv loadfile failed via proxy (rc=${finalLoadRc}); retrying direct URL`,
             );
             this.retriedDirectFallback = true;
             this.streamMode = 'direct';
@@ -1642,13 +1733,16 @@ export class MpvController {
             const retryArgs = [...this.activeLoadArgs];
             retryArgs[1] = this.activeRawUrl;
             this.activeMediaUrl = this.activeRawUrl;
-            const retryRc = this.runCommand(retryArgs);
+            finalLoadRc = this.runCommand(retryArgs);
             this.diag(
               'mpv',
-              retryRc < 0 ? 'error' : 'warn',
-              `Direct URL fallback loadfile returned rc=${retryRc}`,
+              finalLoadRc < 0 ? 'error' : 'warn',
+              `Direct URL fallback loadfile returned rc=${finalLoadRc}`,
               this.activeRawUrl,
             );
+          }
+          if (cmdName === 'loadfile' && finalLoadRc < 0) {
+            this.handleImmediateLoadFailure(finalLoadRc);
           }
         }
         if (cmdName === 'loadfile' || cmdName === 'sub-add') {
@@ -1748,12 +1842,47 @@ export class MpvController {
     }, 125);
   }
 
+  private sanitizeObservedPropertyRaw(prop: string, raw: string): string {
+    if (prop === 'path' && PROXY_PATH_TOKEN_RE.test(raw)) {
+      return this.activeRawUrl ?? raw.replace(PROXY_PATH_TOKEN_RE, '$1[redacted]$2');
+    }
+    return raw;
+  }
+
+  private handleImmediateLoadFailure(errorCode: number): void {
+    this.stopFastStartupPolling();
+    this.stopFastSeekPolling();
+    this.hasActiveFile = false;
+    this.videoReadyEmitted = false;
+    this.activePlaylistEntryId = null;
+    this.pendingLocalSubtitlePaths = [];
+    this.callbacks.onPlaybackStopped?.();
+    this.emitShellSignal('mpv-event-ended', {
+      reason: 'error',
+      error: `mpv error ${errorCode}`,
+    });
+    this.publishPlaybackState(
+      {
+        active: false,
+        playing: false,
+        paused: true,
+        buffering: false,
+        currentTime: 0,
+        duration: 0,
+        chapters: [],
+      },
+      true,
+    );
+  }
+
   private drainEvents(): void {
     if (!this.bindings || !this.ctx) return;
     const { koffi, mpv_wait_event, eventStruct, startFileStruct, endFileStruct, logMessageStruct } =
       this.bindings;
 
-    for (let guard = 0; guard < 128; guard++) {
+    let nonLogEvents = 0;
+    let logEvents = 0;
+    while (nonLogEvents < 128 && logEvents < 512) {
       const evPtr = mpv_wait_event(this.ctx, 0);
       if (!evPtr) break;
       const ev = koffi.decode(evPtr, eventStruct as never) as {
@@ -1764,7 +1893,8 @@ export class MpvController {
       if (!ev || ev.event_id === 0) break;
 
       if (ev.event_id === MPV_EVENT_LOG_MESSAGE) {
-        if (ev.data) {
+        logEvents++;
+        if (ev.data && logEvents <= 256) {
           try {
             const lm = koffi.decode(ev.data, logMessageStruct as never) as {
               prefix?: string | null;
@@ -1798,6 +1928,8 @@ export class MpvController {
         continue;
       }
 
+      nonLogEvents++;
+
       if (ev.event_id === MPV_EVENT_START_FILE) {
         this.hasActiveFile = true;
         if (ev.data) {
@@ -1825,6 +1957,12 @@ export class MpvController {
       ) {
         if (ev.event_id === MPV_EVENT_FILE_LOADED) {
           this.applyActiveSubtitlePresetProps();
+          if (this.pendingLocalSubtitlePaths.length > 0) {
+            const queuedSubs = this.pendingLocalSubtitlePaths.splice(0);
+            for (const subPath of queuedSubs) {
+              this.runCommand(['sub-add', subPath, 'select']);
+            }
+          }
           this.diag(
             'mpv',
             'info',
@@ -1899,7 +2037,11 @@ export class MpvController {
             `Retrying raw direct URL after proxy early end (rc=${retryRc})`,
             this.activeRawUrl,
           );
-          this.startFastStartupPolling();
+          if (retryRc < 0) {
+            this.handleImmediateLoadFailure(retryRc);
+          } else {
+            this.startFastStartupPolling();
+          }
           continue;
         }
 
@@ -1982,13 +2124,21 @@ export class MpvController {
     for (const prop of this.observedProps) {
       if (prop === 'mpv-version' || prop === 'ffmpeg-version') continue;
       const raw = this.getPropString(prop);
+      const safeRaw = raw !== null ? this.sanitizeObservedPropertyRaw(prop, raw) : null;
       const prev = this.lastEmittedRaw.get(prop);
-      if (raw !== prev) {
-        this.lastEmittedRaw.set(prop, raw);
-        if (raw !== null) {
+      if (safeRaw !== prev) {
+        this.lastEmittedRaw.set(prop, safeRaw);
+        if (safeRaw !== null) {
+          const parsedVal = parseMpvPropertyValue(prop, safeRaw);
+          if (prop === 'sid') {
+            this.lastSelectedSid =
+              typeof parsedVal === 'number' || typeof parsedVal === 'string' || parsedVal === false
+                ? parsedVal
+                : null;
+          }
           this.emitShellSignal('mpv-prop-change', {
             name: prop,
-            data: parseMpvPropertyValue(prop, raw),
+            data: parsedVal,
           });
         }
       }
@@ -2108,9 +2258,13 @@ export class MpvController {
     if (!this.ctx || !this.bindings) {
       return { ok: false, preset };
     }
+    if (this.appliedUpscalePreset === preset) {
+      return { ok: true, preset };
+    }
     const files = ANIME4K_SHADER_CHAINS[preset] ?? [];
     if (files.length === 0) {
       this.runCommand(['change-list', 'glsl-shaders', 'clr', '']);
+      this.appliedUpscalePreset = 'off';
       return { ok: true, preset: 'off' };
     }
     const shadersDir = resolveBundledResourceDir('shaders');
@@ -2125,6 +2279,9 @@ export class MpvController {
     }
     const sep = process.platform === 'win32' ? ';' : ':';
     const rc = this.runCommand(['change-list', 'glsl-shaders', 'set', resolvedPaths.join(sep)]);
+    if (rc >= 0) {
+      this.appliedUpscalePreset = preset;
+    }
     return { ok: rc >= 0, preset };
   }
 
@@ -2219,35 +2376,75 @@ export class MpvController {
     if (!validatedMedia) {
       return { ok: false, error: 'Downloaded file not found or outside downloads directory.' };
     }
+    const validatedSubs: string[] = [];
+    for (const subPath of subtitlePaths) {
+      const validatedSub = validateLocalFileInDir(subPath, allowedDir, ALLOWED_LOCAL_SUB_EXTS);
+      if (validatedSub) {
+        validatedSubs.push(validatedSub);
+      }
+    }
+
+    this.seekCoalescer.cancel();
+    this.stopFastStartupPolling();
+    this.stopFastSeekPolling();
     this.hideHostOccluders();
     this.hasActiveFile = true;
     this.videoReadyEmitted = false;
     this.lastLoadMs = 0;
+    this.activeRawUrl = null;
+    this.activeLoadArgs = null;
+    this.activeExternalSubUrl = null;
+    this.retimedSubTrackId = null;
+    this.activePlaylistEntryId = null;
     this.lastSelectedSid = null;
+    this.retriedDirectFallback = false;
     this.streamMode = undefined;
+    this.lastEmittedRaw.clear();
+    this.resetCachedFileMeta();
+    this.pendingLocalSubtitlePaths = validatedSubs;
     this.resetSubDelayToZero('playLocalFile');
     this.setPropString('pause', 'no');
     const rc = this.runCommand(['loadfile', validatedMedia, 'replace']);
     if (rc < 0) {
+      this.hasActiveFile = false;
+      this.pendingLocalSubtitlePaths = [];
       return { ok: false, error: `libmpv loadfile failed (${rc}).` };
     }
     this.activeMediaUrl = validatedMedia;
-    for (const subPath of subtitlePaths) {
-      const validatedSub = validateLocalFileInDir(subPath, allowedDir, ALLOWED_LOCAL_SUB_EXTS);
-      if (validatedSub) {
-        this.runCommand(['sub-add', validatedSub, 'select']);
-      }
-    }
     return { ok: true };
   }
 
   stopLocalFile(): void {
     if (!this.ctx || !this.bindings) return;
+    this.seekCoalescer.cancel();
+    this.stopFastStartupPolling();
+    this.stopFastSeekPolling();
     this.runCommand(['stop']);
     this.hasActiveFile = false;
+    this.videoReadyEmitted = false;
+    this.activeMediaUrl = null;
+    this.activeRawUrl = null;
+    this.activeLoadArgs = null;
+    this.activePlaylistEntryId = null;
+    this.activeExternalSubUrl = null;
     this.retimedSubTrackId = null;
     this.lastSelectedSid = null;
+    this.pendingLocalSubtitlePaths = [];
+    this.lastEmittedRaw.clear();
+    this.resetCachedFileMeta();
     this.resetSubDelayToZero('stopLocalFile');
+    this.publishPlaybackState(
+      {
+        active: false,
+        playing: false,
+        paused: true,
+        buffering: false,
+        currentTime: 0,
+        duration: 0,
+        chapters: [],
+      },
+      true,
+    );
   }
 
   loadRetimedSubtitle(
@@ -2301,6 +2498,7 @@ export class MpvController {
           );
           if (added && typeof added.id === 'number') {
             this.retimedSubTrackId = added.id;
+            this.lastSelectedSid = added.id;
           }
         }
       } catch {

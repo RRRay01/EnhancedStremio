@@ -1,4 +1,5 @@
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { formatDiagnosticReport, redactUrlForLogs } from '../shared/debugFormat';
 import type { DebugLogEntry, DebugLogLevel, DebugLogSource } from '../shared/types';
@@ -8,6 +9,8 @@ export { formatDiagnosticReport, redactUrlForLogs };
 const MAX_IN_MEMORY_ENTRIES = 500;
 const MAX_MESSAGE_LEN = 600;
 const MAX_DETAILS_LEN = 1200;
+const FLUSH_INTERVAL_MS = 250;
+const FLUSH_BATCH_THRESHOLD = 32;
 
 function truncateText(text: string, maxLen: number): string {
   const clean = text.replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
@@ -18,6 +21,9 @@ function truncateText(text: string, maxLen: number): string {
 export class PlaybackDiagnostics {
   private readonly logFilePath: string | null;
   private readonly entries: DebugLogEntry[] = [];
+  private readonly pendingLines: string[] = [];
+  private flushTimer: NodeJS.Timeout | null = null;
+  private flushInFlight = false;
   private readonly startedAt = Date.now();
   private nextId = 1;
   private bypassLocalProxy = false;
@@ -71,6 +77,58 @@ export class PlaybackDiagnostics {
     );
   }
 
+  private scheduleFlush(): void {
+    if (!this.logFilePath || this.pendingLines.length === 0) return;
+    if (this.pendingLines.length >= FLUSH_BATCH_THRESHOLD) {
+      if (this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
+      void this.flushAsync();
+      return;
+    }
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => {
+        this.flushTimer = null;
+        void this.flushAsync();
+      }, FLUSH_INTERVAL_MS);
+      this.flushTimer.unref?.();
+    }
+  }
+
+  private async flushAsync(): Promise<void> {
+    if (!this.logFilePath || this.flushInFlight || this.pendingLines.length === 0) return;
+    this.flushInFlight = true;
+    try {
+      while (this.pendingLines.length > 0) {
+        const chunk = this.pendingLines.splice(0).join('');
+        await appendFile(this.logFilePath, chunk, 'utf8');
+      }
+    } catch {
+      // Ignore disk write errors
+    } finally {
+      this.flushInFlight = false;
+    }
+  }
+
+  flushSync(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    if (!this.logFilePath || this.pendingLines.length === 0) return;
+    const chunk = this.pendingLines.splice(0).join('');
+    try {
+      appendFileSync(this.logFilePath, chunk, 'utf8');
+    } catch {
+      // Ignore disk write errors
+    }
+  }
+
+  dispose(): void {
+    this.flushSync();
+  }
+
   log(source: DebugLogSource, level: DebugLogLevel, message: string, details?: string): DebugLogEntry {
     const safeMsg = truncateText(redactUrlForLogs(message), MAX_MESSAGE_LEN);
     const safeDetails = details
@@ -92,11 +150,12 @@ export class PlaybackDiagnostics {
     }
 
     if (this.logFilePath) {
-      try {
-        const line = `[${new Date(entry.ts).toISOString()}] [${entry.source.toUpperCase()}][${entry.level.toUpperCase()}] ${entry.message}${entry.details ? ` | ${entry.details}` : ''}\n`;
-        appendFileSync(this.logFilePath, line, 'utf8');
-      } catch {
-        // Ignore disk write errors
+      const line = `[${new Date(entry.ts).toISOString()}] [${entry.source.toUpperCase()}][${entry.level.toUpperCase()}] ${entry.message}${entry.details ? ` | ${entry.details}` : ''}\n`;
+      this.pendingLines.push(line);
+      if (level === 'error') {
+        this.flushSync();
+      } else {
+        this.scheduleFlush();
       }
     }
 
@@ -105,6 +164,11 @@ export class PlaybackDiagnostics {
 
   clear(): void {
     this.entries.length = 0;
+    this.pendingLines.length = 0;
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
     if (this.logFilePath) {
       try {
         writeFileSync(

@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   watch as fsWatch,
@@ -166,7 +167,8 @@ export function assertSafeExtensionFilename(kind: ExtensionKind, id: string): st
     id.includes('/') ||
     id.includes('\\') ||
     id.includes('..') ||
-    id.includes('\0') ||
+    id.includes(':') ||
+    /[\x00-\x1f]/.test(id) ||
     basename(id) !== id ||
     !id.toLowerCase().endsWith(expectedExt)
   ) {
@@ -228,6 +230,27 @@ export class ExtensionManager {
     return target;
   }
 
+  private assertCanonicalExistingFile(kind: ExtensionKind, id: string): string {
+    const target = this.resolveSafePath(kind, id);
+    if (!existsSync(target)) {
+      throw new Error(`Extension file does not exist: "${id}"`);
+    }
+    const canonicalDir = realpathSync(resolve(this.getDirectoryForKind(kind)));
+    const canonicalTarget = realpathSync(target);
+    const isWin = process.platform === 'win32';
+    const normDir = isWin ? canonicalDir.toLowerCase() : canonicalDir;
+    const normTarget = isWin ? canonicalTarget.toLowerCase() : canonicalTarget;
+    const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
+    if (!normTarget.startsWith(prefix)) {
+      throw new Error(`Symlink traversal rejected for "${id}"`);
+    }
+    const stats = statSync(canonicalTarget);
+    if (!stats.isFile()) {
+      throw new Error(`Not a file: ${id}`);
+    }
+    return canonicalTarget;
+  }
+
   private scanKind(kind: ExtensionKind, enabledIds: Set<string>): ExtensionMetadata[] {
     const dir = this.getDirectoryForKind(kind);
     const ext = kind === 'plugin' ? '.js' : '.css';
@@ -272,11 +295,8 @@ export class ExtensionManager {
   }
 
   readSource(kind: ExtensionKind, id: string): string {
-    const target = this.resolveSafePath(kind, id);
+    const target = this.assertCanonicalExistingFile(kind, id);
     const stats = statSync(target);
-    if (!stats.isFile()) {
-      throw new Error(`Not a file: ${id}`);
-    }
     if (stats.size > MAX_EXTENSION_BYTES) {
       throw new Error(`Extension exceeds 1 MB limit: ${id}`);
     }
@@ -314,8 +334,12 @@ export class ExtensionManager {
   }
 
   toggleExtension(kind: ExtensionKind, id: string, enabled: boolean): ExtensionListResponse {
-    // Validate file exists and filename is safe
-    this.resolveSafePath(kind, id);
+    // Always validate filename safety; when enabling, also verify file exists & realpath stays confined
+    if (enabled) {
+      this.assertCanonicalExistingFile(kind, id);
+    } else {
+      this.resolveSafePath(kind, id);
+    }
     const settings = this.settingsStore.get();
     const listKey = kind === 'plugin' ? 'enabledPlugins' : 'enabledThemes';
     const current = new Set(settings[listKey]);

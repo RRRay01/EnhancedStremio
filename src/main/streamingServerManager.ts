@@ -163,6 +163,8 @@ export function computeOptimalServerSettingsPatch(
 
 export class StreamingServerManager {
   private child: ChildProcess | null = null;
+  private startPromise: Promise<StreamingServerStatus> | null = null;
+  private defaultsSyncedTag: number | 'external' | null = null;
   private installPaths: ServerInstallPaths | null = null;
   private activeTranscodeProfile: string | null = null;
   private keyframeSeekFixActive = false;
@@ -237,11 +239,29 @@ export class StreamingServerManager {
   }
 
   async ensureRunning(maxWaitMs = 7000): Promise<StreamingServerStatus> {
+    if (this.startPromise) {
+      return this.startPromise;
+    }
+    const run = this.ensureRunningInternal(maxWaitMs).finally(() => {
+      if (this.startPromise === run) {
+        this.startPromise = null;
+      }
+    });
+    this.startPromise = run;
+    return run;
+  }
+
+  private async ensureRunningInternal(maxWaitMs: number): Promise<StreamingServerStatus> {
     // 1. If a streaming server is already running (e.g. external Stremio Service), reuse it
     const initial = await probeStreamingServer();
     if (initial.online) {
-      const profile = await this.syncSafeTranscodeProfile();
       const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
+      const syncTag: number | 'external' = managed && this.child?.pid ? this.child.pid : 'external';
+      const profile =
+        this.defaultsSyncedTag === syncTag
+          ? this.activeTranscodeProfile
+          : await this.syncSafeTranscodeProfile();
+      this.defaultsSyncedTag = syncTag;
       this.diag(
         'info',
         `Streaming server online (${managed ? 'managed' : 'reused external'})`,
@@ -367,8 +387,10 @@ export class StreamingServerManager {
       }
       const status = await probeStreamingServer('http://127.0.0.1:11470', 600);
       if (status.online) {
-        const profile = await this.syncSafeTranscodeProfile();
         const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
+        const syncTag: number | 'external' = managed && this.child?.pid ? this.child.pid : 'external';
+        const profile = await this.syncSafeTranscodeProfile();
+        this.defaultsSyncedTag = syncTag;
         this.diag(
           'info',
           `Streaming server ready on 127.0.0.1:11470`,
@@ -399,10 +421,16 @@ export class StreamingServerManager {
 
   async getStatus(): Promise<StreamingServerStatus> {
     const status = await probeStreamingServer();
-    if (status.online) {
-      await this.syncSafeTranscodeProfile();
-    }
     const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
+    if (status.online) {
+      const syncTag: number | 'external' = managed && this.child?.pid ? this.child.pid : 'external';
+      if (this.defaultsSyncedTag !== syncTag) {
+        await this.syncSafeTranscodeProfile();
+        this.defaultsSyncedTag = syncTag;
+      }
+    } else {
+      this.defaultsSyncedTag = null;
+    }
     return {
       ...status,
       managedByApp: managed,
@@ -417,7 +445,26 @@ export class StreamingServerManager {
     const proc = this.child;
     this.child = null;
     this.keyframeSeekFixActive = false;
+    this.defaultsSyncedTag = null;
     if (!proc || proc.killed || proc.exitCode !== null) return;
+    if (process.platform === 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+      try {
+        const killer = spawn('taskkill', ['/pid', String(proc.pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        });
+        killer.on('error', () => {
+          try {
+            proc.kill();
+          } catch {
+            // Ignore
+          }
+        });
+        return;
+      } catch {
+        // Fall through to proc.kill()
+      }
+    }
     try {
       proc.kill();
     } catch {

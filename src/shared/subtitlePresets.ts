@@ -257,7 +257,7 @@ export const SUBTITLE_PRESET_LIST: SubtitlePresetDefinition[] = [
 ];
 
 export function getSubtitlePreset(id: SubtitleStylePresetId | string | undefined): SubtitlePresetDefinition {
-  if (id && id in SUBTITLE_PRESETS) {
+  if (id && Object.prototype.hasOwnProperty.call(SUBTITLE_PRESETS, id)) {
     return SUBTITLE_PRESETS[id as SubtitleStylePresetId];
   }
   return SUBTITLE_PRESETS.arabic_cinema;

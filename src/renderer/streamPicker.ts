@@ -14,7 +14,7 @@ interface ParsedDetailRoute {
 }
 
 function parseDetailRouteFromHash(hash: string): ParsedDetailRoute | null {
-  const clean = hash.replace(/^#\/?/, '');
+  const clean = (hash.replace(/^#\/?/, '').split('?')[0] ?? '').replace(/\/+$/, '');
   const parts = clean.split('/').map((p) => {
     try {
       return decodeURIComponent(p);

@@ -109,12 +109,20 @@ export class NextEpisodePreloader {
       return cached.meta ?? null;
     }
 
+    const timeoutController = new AbortController();
+    const onAbort = () => timeoutController.abort();
+    if (signal.aborted) return null;
+    signal.addEventListener('abort', onAbort, { once: true });
+    const timer = setTimeout(() => timeoutController.abort(), 6000);
     try {
       const res = await fetch(`https://v3-cinemeta.strem.io/meta/series/${encodeURIComponent(imdbId)}.json`, {
-        signal,
+        signal: timeoutController.signal,
         headers: { Accept: 'application/json' },
       });
-      if (!res.ok) return null;
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
       const data = (await res.json()) as CinemetaMetaResponse;
       if (data.meta) {
         this.metaCache.delete(imdbId);
@@ -128,6 +136,9 @@ export class NextEpisodePreloader {
       return data.meta ?? null;
     } catch {
       return null;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
     }
   }
 

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import {
   DEFAULT_APP_SETTINGS,
   type AnimeUpscalePreset,
@@ -8,6 +8,8 @@ import {
   type SegmentType,
   type SubtitleStylePresetId,
 } from '../shared/types';
+
+const CURRENT_SCHEMA_VERSION = 2;
 
 const SEGMENT_TYPES: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
 const VALID_UPSCALE_PRESETS = new Set<AnimeUpscalePreset>(['off', 'mode_a', 'mode_aa', 'mode_b', 'mode_ca']);
@@ -51,6 +53,39 @@ function sanitizeStringList(value: unknown, fallback: string[]): string[] {
     }
   }
   return clean;
+}
+
+/**
+ * Validates `downloads.directory`: empty string is allowed (uses default Videos folder),
+ * otherwise must be a concrete local absolute subdirectory (never relative, UNC share,
+ * or drive/filesystem root like `C:\` or `/`) so local-file playback & FFmpeg stay confined.
+ */
+export function sanitizeDownloadDirectory(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim();
+  if (trimmed.length === 0) return '';
+  if (trimmed.includes('\0') || /^\\\\|^\/\//.test(trimmed)) {
+    return fallback;
+  }
+  // Reject bare Windows drive-root forms (e.g. `C:`, `C:\`, `C:/`) across all OSes
+  if (/^[a-z]:[\\/]*$/i.test(trimmed)) {
+    return fallback;
+  }
+  const looksWindowsAbs = /^[a-z]:[\\/]/i.test(trimmed);
+  if (!isAbsolute(trimmed) && !looksWindowsAbs) {
+    return fallback;
+  }
+  if (looksWindowsAbs && process.platform !== 'win32') {
+    const normalized = trimmed.replace(/[\\/]+$/, '');
+    if (/^[a-z]:$/i.test(normalized)) return fallback;
+    return normalized;
+  }
+  const resolved = resolve(trimmed);
+  const parsedRoot = parse(resolved).root;
+  if (resolved === parsedRoot || resolved === '/' || /^[a-z]:[\\/]?$/i.test(resolved)) {
+    return fallback;
+  }
+  return resolved;
 }
 
 function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefined): AppSettings {
@@ -182,10 +217,7 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
           : base.streamPicker.probeCachedTorBox,
     },
     downloads: {
-      directory:
-        typeof patch.downloads?.directory === 'string'
-          ? patch.downloads.directory.trim()
-          : base.downloads.directory,
+      directory: sanitizeDownloadDirectory(patch.downloads?.directory, base.downloads.directory),
       autoDownloadSubtitles:
         typeof patch.downloads?.autoDownloadSubtitles === 'boolean'
           ? patch.downloads.autoDownloadSubtitles
@@ -246,13 +278,20 @@ export class SettingsStore {
         return structuredClone(DEFAULT_APP_SETTINGS);
       }
       const raw = readFileSync(this.filePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<AppSettings>;
+      const parsed = JSON.parse(raw) as Partial<AppSettings> & { schemaVersion?: number };
+      const diskSchema =
+        typeof parsed?.schemaVersion === 'number' && Number.isFinite(parsed.schemaVersion)
+          ? parsed.schemaVersion
+          : 0;
       const hadLegacyHighProbeCap =
-        parsed?.streamPicker?.maxProbeLookups === 50 ||
-        parsed?.streamPicker?.maxProbeLookups === 12;
+        diskSchema < CURRENT_SCHEMA_VERSION &&
+        (parsed?.streamPicker?.maxProbeLookups === 50 ||
+          parsed?.streamPicker?.maxProbeLookups === 12);
       const merged = mergeSettings(DEFAULT_APP_SETTINGS, parsed);
-      if (hadLegacyHighProbeCap) {
-        merged.streamPicker.maxProbeLookups = DEFAULT_APP_SETTINGS.streamPicker.maxProbeLookups;
+      if (hadLegacyHighProbeCap || diskSchema < CURRENT_SCHEMA_VERSION) {
+        if (hadLegacyHighProbeCap) {
+          merged.streamPicker.maxProbeLookups = DEFAULT_APP_SETTINGS.streamPicker.maxProbeLookups;
+        }
         this.settings = merged;
         this.saveToDisk();
       }
@@ -264,7 +303,11 @@ export class SettingsStore {
 
   private saveToDisk(): void {
     mkdirSync(dirname(this.filePath), { recursive: true });
-    const serialized = JSON.stringify(this.settings, null, 2);
+    const serialized = JSON.stringify(
+      { schemaVersion: CURRENT_SCHEMA_VERSION, ...this.settings },
+      null,
+      2,
+    );
     const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
     try {
       writeFileSync(tmpPath, serialized, 'utf8');

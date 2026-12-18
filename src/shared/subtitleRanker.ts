@@ -151,7 +151,19 @@ export function extractSubtitleMetadataTags(track: SubtitleTrackCandidate): stri
     }
   }
 
-  if (/\b(?:sdh|hearing.?impaired|cc)\b/i.test(lower) || /\[hi\]|\(hi\)/i.test(lower)) {
+  let urlPathForFlags = '';
+  if (track.url) {
+    try {
+      const parsedUrl = new URL(track.url);
+      urlPathForFlags = `${parsedUrl.pathname} ${parsedUrl.search}`;
+    } catch {
+      urlPathForFlags = track.url.replace(/^https?:\/\/[^/\s]+/i, '');
+    }
+  }
+  const flagText = decodeSafe(`${track.label ?? ''} ${track.origin ?? ''} ${urlPathForFlags}`)
+    .toLowerCase()
+    .replace(/\b[a-z0-9-]+\.cc\b/g, ' ');
+  if (/\b(?:sdh|hearing.?impaired|cc)\b/i.test(flagText) || /\[hi\]|\(hi\)/i.test(flagText)) {
     tags.push('HI');
   }
   if (/\b(?:forced|signs|songs)\b/i.test(lower)) {

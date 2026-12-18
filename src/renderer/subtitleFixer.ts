@@ -74,6 +74,8 @@ export class SubtitleFixer {
   private sizeMenuRafId: number | null = null;
   private subMenuObserver: MutationObserver | null = null;
   private subMenuObserverActive = false;
+  private cachedVideoController: ReturnType<SubtitleFixer['scanStremioVideoController']> | null = null;
+  private cachedVideoControllerAt = 0;
 
   constructor(
     initialSettings: AppSettings,
@@ -364,6 +366,12 @@ export class SubtitleFixer {
    */
   private installNativeSizeMenuPatcher(): void {
     const scheduleImmediateSync = () => {
+      if (
+        !window.location.hash.startsWith('#/player/') &&
+        !document.getElementById('se-inline-sub-toolbar')
+      ) {
+        return;
+      }
       if (this.sizeMenuRafId === null) {
         this.sizeMenuRafId = window.requestAnimationFrame(() => {
           this.sizeMenuRafId = null;
@@ -377,6 +385,11 @@ export class SubtitleFixer {
         this.sizeMenuSyncTimer = null;
         this.syncNativeSizeMenuOverlay();
       }, 110);
+    };
+
+    const onHashChange = () => {
+      this.invalidateVideoControllerCache();
+      scheduleImmediateSync();
     };
 
     this.subMenuObserver = new MutationObserver(() => {
@@ -394,7 +407,7 @@ export class SubtitleFixer {
     window.addEventListener('keydown', scheduleImmediateSync, true);
     window.addEventListener('keyup', scheduleImmediateSync, true);
     window.addEventListener('resize', scheduleImmediateSync);
-    window.addEventListener('hashchange', scheduleImmediateSync);
+    window.addEventListener('hashchange', onHashChange);
     document.addEventListener('fullscreenchange', scheduleImmediateSync);
   }
 
@@ -878,6 +891,7 @@ export class SubtitleFixer {
   }
 
   resetForNewMedia(): void {
+    this.invalidateVideoControllerCache();
     this.lastCapturedExternalSubText = null;
     this.lastCapturedExternalSubUrl = null;
     this.capturedAddonSubtitles.clear();
@@ -1158,6 +1172,9 @@ export class SubtitleFixer {
         // Non-fatal
       }
     }
+    if (applied) {
+      this.invalidateVideoControllerCache();
+    }
     return applied;
   }
 
@@ -1170,6 +1187,7 @@ export class SubtitleFixer {
           propName: 'selectedExtraSubtitlesTrackId',
           propValue: null,
         });
+        this.invalidateVideoControllerCache();
         return true;
       } catch {
         // Fallback below
@@ -1178,6 +1196,7 @@ export class SubtitleFixer {
     if (ctrl.setSelectedExtraSubtitlesTrack) {
       try {
         ctrl.setSelectedExtraSubtitlesTrack(null);
+        this.invalidateVideoControllerCache();
         return true;
       } catch {
         return false;
@@ -1349,7 +1368,23 @@ export class SubtitleFixer {
     return false;
   }
 
-  private findStremioVideoController(): {
+  private invalidateVideoControllerCache(): void {
+    this.cachedVideoController = null;
+    this.cachedVideoControllerAt = 0;
+  }
+
+  private findStremioVideoController() {
+    const now = Date.now();
+    if (this.cachedVideoController && now - this.cachedVideoControllerAt < 60) {
+      return this.cachedVideoController;
+    }
+    const scanned = this.scanStremioVideoController();
+    this.cachedVideoController = scanned;
+    this.cachedVideoControllerAt = now;
+    return scanned;
+  }
+
+  private scanStremioVideoController(): {
     onExtraSubtitlesDelayChanged?: (ms: number) => void;
     onSubtitlesTrackSelected?: (id: string | null) => void;
     onExtraSubtitlesTrackSelected?: (id: string | null) => void;

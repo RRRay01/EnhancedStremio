@@ -118,7 +118,7 @@ export class PluginRuntime {
           }
         };
 
-        // Per-plugin API wrapper that auto-tracks playback & library subscriptions for guaranteed cleanup
+        // Per-plugin API wrapper that auto-tracks playback & library subscriptions and isolates storage
         const scopedApi: PublicStremioEnhancedAPI = Object.freeze({
           ...publicApi,
           playback: Object.freeze({
@@ -137,12 +137,48 @@ export class PluginRuntime {
               return unsub;
             },
           }),
+          storage: Object.freeze({
+            get: (_pluginId: string, key: string) => bridge.pluginStorageGet(id, key),
+            set: (_pluginId: string, key: string, value: unknown) =>
+              bridge.pluginStorageSet(id, key, value),
+          }),
         });
 
         try {
           const maybeCleanup = factory(scopedApi, onCleanup);
           if (typeof maybeCleanup === 'function') {
             pluginCleanups.push(maybeCleanup as () => void);
+          } else if (
+            maybeCleanup &&
+            typeof (maybeCleanup as PromiseLike<unknown>).then === 'function'
+          ) {
+            void Promise.resolve(maybeCleanup).then(
+              (resolved) => {
+                if (!this.activeIds.has(id)) {
+                  if (typeof resolved === 'function') {
+                    try {
+                      (resolved as () => void)();
+                    } catch {
+                      // Ignore late cleanup error
+                    }
+                  }
+                  return;
+                }
+                if (typeof resolved === 'function') {
+                  pluginCleanups.push(resolved as () => void);
+                  this.cleanups.set(id, runCleanups);
+                }
+              },
+              (err) => {
+                runCleanups();
+                this.cleanups.delete(id);
+                this.activeIds.delete(id);
+                const message = err instanceof Error ? err.message : String(err);
+                this.errors.set(id, message);
+                console.error(`[StremioEnhanced] Async plugin "${id}" rejected:`, err);
+                this.notifyStatusChange();
+              },
+            );
           }
           if (pluginCleanups.length > 0) {
             this.cleanups.set(id, runCleanups);

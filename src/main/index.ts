@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, shell, type IpcMainInvokeEvent } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, screen, shell, type IpcMainInvokeEvent } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -48,8 +48,6 @@ const ALLOWED_NAVIGATION_HOSTS = new Set([
   'accounts.google.com',
   'www.facebook.com',
   'appleid.apple.com',
-  '127.0.0.1',
-  'localhost',
 ]);
 
 interface WindowBoundsState {
@@ -60,16 +58,42 @@ interface WindowBoundsState {
   isMaximized?: boolean;
 }
 
+function isRectVisibleOnAnyDisplay(x: number, y: number, width: number, height: number): boolean {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x <= -10000 || y <= -10000) {
+    return false;
+  }
+  try {
+    const displays = screen.getAllDisplays();
+    if (displays.length === 0) return true;
+    const minVisibleW = Math.min(100, Math.max(40, width * 0.25));
+    const minVisibleH = Math.min(80, Math.max(40, height * 0.25));
+    return displays.some((display) => {
+      const area = display.workArea;
+      const overlapW = Math.min(x + width, area.x + area.width) - Math.max(x, area.x);
+      const overlapH = Math.min(y + height, area.y + area.height) - Math.max(y, area.y);
+      return overlapW >= minVisibleW && overlapH >= minVisibleH;
+    });
+  } catch {
+    return x > -10000 && y > -10000;
+  }
+}
+
 function loadWindowState(userDataDir: string): WindowBoundsState {
   const filePath = join(userDataDir, 'window-state.json');
   try {
     if (existsSync(filePath)) {
       const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<WindowBoundsState>;
+      const width = typeof parsed.width === 'number' && parsed.width >= 800 ? parsed.width : 1360;
+      const height = typeof parsed.height === 'number' && parsed.height >= 600 ? parsed.height : 860;
+      const hasValidCoords =
+        typeof parsed.x === 'number' &&
+        typeof parsed.y === 'number' &&
+        isRectVisibleOnAnyDisplay(parsed.x, parsed.y, width, height);
       return {
-        width: typeof parsed.width === 'number' && parsed.width >= 800 ? parsed.width : 1360,
-        height: typeof parsed.height === 'number' && parsed.height >= 600 ? parsed.height : 860,
-        x: typeof parsed.x === 'number' ? parsed.x : undefined,
-        y: typeof parsed.y === 'number' ? parsed.y : undefined,
+        width,
+        height,
+        x: hasValidCoords ? parsed.x : undefined,
+        y: hasValidCoords ? parsed.y : undefined,
         isMaximized: Boolean(parsed.isMaximized),
       };
     }
@@ -83,7 +107,18 @@ function saveWindowState(userDataDir: string, win: BrowserWindow): void {
   const filePath = join(userDataDir, 'window-state.json');
   try {
     const isMaximized = win.isMaximized();
-    const bounds = isMaximized ? win.getNormalBounds() : win.getBounds();
+    const isMinimized = win.isMinimized();
+    const bounds = isMaximized || isMinimized ? win.getNormalBounds() : win.getBounds();
+    if (
+      !Number.isFinite(bounds.width) ||
+      !Number.isFinite(bounds.height) ||
+      bounds.width < 200 ||
+      bounds.height < 200 ||
+      bounds.x <= -10000 ||
+      bounds.y <= -10000
+    ) {
+      return;
+    }
     const state: WindowBoundsState = {
       width: bounds.width,
       height: bounds.height,
@@ -97,11 +132,20 @@ function saveWindowState(userDataDir: string, win: BrowserWindow): void {
   }
 }
 
+function isDevLoopbackHost(hostname: string): boolean {
+  return !app.isPackaged && (hostname === '127.0.0.1' || hostname === 'localhost');
+}
+
 function isAllowedAppUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
-    return ALLOWED_NAVIGATION_HOSTS.has(parsed.hostname);
+    if (ALLOWED_NAVIGATION_HOSTS.has(parsed.hostname)) {
+      return parsed.protocol === 'https:';
+    }
+    if (isDevLoopbackHost(parsed.hostname)) {
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+    return false;
   } catch {
     return false;
   }
@@ -110,11 +154,13 @@ function isAllowedAppUrl(rawUrl: string): boolean {
 function isStremioPageUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return (
-      parsed.hostname === 'web.stremio.com' ||
-      parsed.hostname === '127.0.0.1' ||
-      parsed.hostname === 'localhost'
-    );
+    if (parsed.hostname === 'web.stremio.com') {
+      return parsed.protocol === 'https:';
+    }
+    if (isDevLoopbackHost(parsed.hostname)) {
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    }
+    return false;
   } catch {
     return false;
   }
@@ -136,6 +182,7 @@ if (!gotLock) {
 let shellWindow: BrowserWindow | null = null;
 let mainWindow: BrowserWindow | null = null;
 const insertedThemeKeys = new Map<string, string>();
+let themeSyncChain: Promise<void> = Promise.resolve();
 const loadedPluginIds = new Set<string>();
 let stopWatchingExtensions: (() => void) | null = null;
 let streamingServerManager: StreamingServerManager | null = null;
@@ -424,29 +471,33 @@ async function syncInjectedThemes(
   win: BrowserWindow,
   extensionManager: ExtensionManager,
 ): Promise<void> {
-  if (win.isDestroyed()) return;
-  const wc = win.webContents;
-  if (!isStremioPageUrl(wc.getURL())) return;
+  const run = async () => {
+    if (win.isDestroyed()) return;
+    const wc = win.webContents;
+    if (!isStremioPageUrl(wc.getURL())) return;
 
-  // Remove previously injected CSS keys
-  for (const [, key] of insertedThemeKeys) {
-    try {
-      await wc.removeInsertedCSS(key);
-    } catch {
-      // Ignore if page navigated
+    // Remove previously injected CSS keys
+    for (const [, key] of insertedThemeKeys) {
+      try {
+        await wc.removeInsertedCSS(key);
+      } catch {
+        // Ignore if page navigated
+      }
     }
-  }
-  insertedThemeKeys.clear();
+    insertedThemeKeys.clear();
 
-  const themes = extensionManager.getEnabledThemeSources();
-  for (const theme of themes) {
-    try {
-      const key = await wc.insertCSS(theme.css, { cssOrigin: 'user' });
-      insertedThemeKeys.set(theme.id, key);
-    } catch (err) {
-      console.error(`[StremioEnhanced] Failed to inject theme ${theme.id}:`, err);
+    const themes = extensionManager.getEnabledThemeSources();
+    for (const theme of themes) {
+      try {
+        const key = await wc.insertCSS(theme.css, { cssOrigin: 'user' });
+        insertedThemeKeys.set(theme.id, key);
+      } catch (err) {
+        console.error(`[StremioEnhanced] Failed to inject theme ${theme.id}:`, err);
+      }
     }
-  }
+  };
+  themeSyncChain = themeSyncChain.then(run, run);
+  await themeSyncChain;
 }
 
 async function injectRendererRuntime(win: BrowserWindow): Promise<void> {
@@ -492,11 +543,22 @@ function registerIpcHandlers(
 
   ipcMain.handle('se:settings:update', (event, patch: Partial<AppSettings>) => {
     assertMainWindowSender(event);
+    const prev = settingsStore.get();
     const updated = settingsStore.update(patch);
-    mpvController?.setAssFontSizePercent(updated.subtitles.assFontSizePercent);
-    mpvController?.setSubtitleStylePreset(updated.subtitles.stylePreset);
-    mpvController?.setPreferredSubLang(updated.streamPicker.preferredSubLang);
-    if (!updated.player.animeUpscaleAutoForAnime) {
+    if (updated.subtitles.assFontSizePercent !== prev.subtitles.assFontSizePercent) {
+      mpvController?.setAssFontSizePercent(updated.subtitles.assFontSizePercent);
+    }
+    if (updated.subtitles.stylePreset !== prev.subtitles.stylePreset) {
+      mpvController?.setSubtitleStylePreset(updated.subtitles.stylePreset);
+    }
+    if (updated.streamPicker.preferredSubLang !== prev.streamPicker.preferredSubLang) {
+      mpvController?.setPreferredSubLang(updated.streamPicker.preferredSubLang);
+    }
+    if (
+      !updated.player.animeUpscaleAutoForAnime &&
+      (updated.player.animeUpscalePreset !== prev.player.animeUpscalePreset ||
+        updated.player.animeUpscaleAutoForAnime !== prev.player.animeUpscaleAutoForAnime)
+    ) {
       mpvController?.setAnimeUpscalePreset(updated.player.animeUpscalePreset);
     }
     mainWindow?.webContents.send('se:settings:changed', updated);
@@ -1184,8 +1246,8 @@ let cachedOverlayWin32Bindings: {
 
 function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): void {
   if (process.platform !== 'win32' || win.isDestroyed()) return;
-  try {
-    if (cachedOverlayWin32Bindings === undefined) {
+  if (cachedOverlayWin32Bindings === undefined) {
+    try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const koffi = require('koffi') as typeof import('koffi');
       const user32 = koffi.load('user32.dll');
@@ -1202,9 +1264,14 @@ function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): vo
           'int32 __stdcall DwmSetWindowAttribute(uintptr_t hWnd, uint32 dwAttribute, const uint32* pvAttribute, uint32 cbAttribute)',
         ),
       };
+    } catch {
+      cachedOverlayWin32Bindings = null;
+      return;
     }
-    if (!cachedOverlayWin32Bindings) return;
+  }
+  if (!cachedOverlayWin32Bindings) return;
 
+  try {
     const nativeHandle = win.getNativeWindowHandle();
     const hwnd =
       nativeHandle.length >= 8
@@ -1238,7 +1305,7 @@ function enforceBorderlessOverlayWin32(win: BrowserWindow, forceDwm = false): vo
     }
     void forceDwm;
   } catch {
-    cachedOverlayWin32Bindings = null;
+    // Transient Win32 handle/call error — keep bindings intact for subsequent calls
   }
 }
 
@@ -1509,6 +1576,11 @@ async function createMainWindow(
     win.on('close', () => {
       saveWindowState(userDataDir, win);
     });
+    win.on('closed', () => {
+      if (mainWindow === win) {
+        mainWindow = null;
+      }
+    });
   }
 
   // Ensure https://web.stremio.com can always reach local Stremio streaming server (127.0.0.1:11470)
@@ -1536,6 +1608,15 @@ async function createMainWindow(
   });
 
   win.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!isAllowedAppUrl(targetUrl)) {
+      event.preventDefault();
+      if (targetUrl.startsWith('https://')) {
+        void shell.openExternal(targetUrl);
+      }
+    }
+  });
+
+  win.webContents.on('will-redirect', (event, targetUrl) => {
     if (!isAllowedAppUrl(targetUrl)) {
       event.preventDefault();
       if (targetUrl.startsWith('https://')) {
@@ -1709,6 +1790,7 @@ app.whenReady().then(async () => {
       mpvController?.dispose();
       localStreamProxy?.dispose();
       streamingServerManager?.stop();
+      playbackDiagnostics?.dispose();
     },
   );
 
@@ -1768,6 +1850,7 @@ app.on('before-quit', () => {
   mpvController?.dispose();
   localStreamProxy?.dispose();
   streamingServerManager?.stop();
+  playbackDiagnostics?.dispose();
 });
 
 app.on('window-all-closed', () => {
@@ -1781,6 +1864,7 @@ app.on('window-all-closed', () => {
   mpvController?.dispose();
   localStreamProxy?.dispose();
   streamingServerManager?.stop();
+  playbackDiagnostics?.dispose();
   if (process.platform !== 'darwin') {
     app.quit();
   }

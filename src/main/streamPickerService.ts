@@ -50,6 +50,7 @@ const SERVER_BASE_URL = 'http://127.0.0.1:11470';
 const ADDON_TIMEOUT_MS = 2500;
 const FIRST_ADDON_COALESCE_MS = 140;
 const PROGRESSIVE_EMIT_THROTTLE_MS = 80;
+const VALID_INFO_HASH_RE = /^[a-f0-9]{40}$/i;
 
 export interface ProbePlanTask {
   item: RankedStream;
@@ -757,7 +758,9 @@ export class StreamPickerService {
     );
 
     const flat = results.flat();
-    this.putStreamListCache(cacheKey, flat, addons.length);
+    if (!signal?.aborted) {
+      this.putStreamListCache(cacheKey, flat, addons.length);
+    }
     return { streams: flat, queriedAddons: addons.length };
   }
 
@@ -817,7 +820,9 @@ export class StreamPickerService {
           clearTimeout(coalesceTimer);
           coalesceTimer = null;
         }
-        this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+        if (accumulated.length > 0) {
+          this.rememberRecentStreams(accumulated);
+        }
         resolve({ streams: [...accumulated], queriedAddons: addons.length });
       };
 
@@ -825,10 +830,13 @@ export class StreamPickerService {
         completed++;
         if (items.length > 0) {
           accumulated.push(...items);
+          this.rememberRecentStreams(items);
         }
 
         if (completed >= addons.length) {
-          this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+          if (!signal?.aborted) {
+            this.putStreamListCache(cacheKey, [...accumulated], addons.length);
+          }
           if (!resolvedInitial) {
             finishInitial();
           } else if (items.length > 0 && !signal?.aborted) {
@@ -838,10 +846,9 @@ export class StreamPickerService {
         }
 
         if (!resolvedInitial && accumulated.length > 0 && !coalesceTimer) {
-          // Wait a tiny 180ms grace window so peer fast addons coalesce into the initial card
+          // Wait a tiny 140ms grace window so peer fast addons coalesce into the initial card
           coalesceTimer = setTimeout(finishInitial, FIRST_ADDON_COALESCE_MS);
         } else if (resolvedInitial && items.length > 0 && !signal?.aborted) {
-          this.putStreamListCache(cacheKey, [...accumulated], addons.length);
           onMoreStreams([...accumulated], addons.length);
         }
       };
@@ -894,6 +901,9 @@ export class StreamPickerService {
         const onCallerAbort = () => {
           entry.activeCallers = Math.max(0, entry.activeCallers - 1);
           if (entry.activeCallers === 0) {
+            if (this.inFlightProbes.get(contentKey) === entry) {
+              this.inFlightProbes.delete(contentKey);
+            }
             entry.controller.abort();
           }
           finish({ tracks: null });
@@ -942,8 +952,12 @@ export class StreamPickerService {
           this.urlResolver?.getCachedFinalUrl(stream.url) ??
           stream.url;
       } else if (stream.infoHash && allowTorrentStart) {
-        const hash = stream.infoHash.toLowerCase();
-        const idx = typeof stream.fileIdx === 'number' ? stream.fileIdx : 0;
+        const hash = stream.infoHash.trim().toLowerCase();
+        if (!VALID_INFO_HASH_RE.test(hash)) return { tracks: null };
+        const idx =
+          typeof stream.fileIdx === 'number' && Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0
+            ? stream.fileIdx
+            : 0;
         await fetchJsonIpv4(`${SERVER_BASE_URL}/${hash}/create`, 2500, sharedSignal, 0, true);
         mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
       }
@@ -1031,8 +1045,14 @@ export class StreamPickerService {
       }
 
       if (stream.infoHash) {
-        const hash = stream.infoHash.toLowerCase();
-        const idx = typeof stream.fileIdx === 'number' ? stream.fileIdx : 0;
+        const hash = stream.infoHash.trim().toLowerCase();
+        if (!VALID_INFO_HASH_RE.test(hash)) {
+          return { ok: false, bytesPreloaded: 0 };
+        }
+        const idx =
+          typeof stream.fileIdx === 'number' && Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0
+            ? stream.fileIdx
+            : 0;
         const createRes = await fetch(`${SERVER_BASE_URL}/${hash}/create`, { signal });
         await createRes.body?.cancel().catch(() => {});
         if (!createRes.ok) return { ok: false, bytesPreloaded: 0 };
@@ -1075,6 +1095,9 @@ export class StreamPickerService {
             signal,
           });
           return { ok: Boolean(resolved), bytesPreloaded: resolved?.bytesWarmed ?? 0 };
+        }
+        if (!validateOutboundHttpUrl(stream.url)) {
+          return { ok: false, bytesPreloaded: 0 };
         }
         const capBytes = Math.min(maxBytes, 256 * 1024);
         const res = await fetch(stream.url, {
@@ -1380,7 +1403,7 @@ export class StreamPickerService {
       }
     };
 
-    if (extraRankHints?.skipBackgroundWarmup || !this.onStreamsUpdated) {
+    if (extraRankHints?.skipBackgroundWarmup || request.probeTop || !this.onStreamsUpdated) {
       const fetched = await this.fetchRawStreams(
         request.type,
         request.videoId,

@@ -141,7 +141,7 @@ export function parseSubtitleCues(rawText: string): SubtitleCueItem[] {
       const endSec = parseHms(fields[2]);
       const rawContent = fields.slice(9).join(',');
       if (/\\p[1-9]/.test(rawContent)) continue;
-      if (startSec !== null && endSec !== null && endSec > startSec && endSec - startSec <= 20) {
+      if (startSec !== null && endSec !== null && endSec > startSec && endSec - startSec <= 300) {
         const text = cleanCueText(rawContent, true);
         if (text) cues.push({ startSec, endSec, text });
       }
@@ -165,10 +165,15 @@ export function parseSubtitleCues(rawText: string): SubtitleCueItem[] {
     i++;
     const textLines: string[] = [];
     while (i < lines.length && lines[i].trim() !== '' && !rangeRegex.test(lines[i])) {
+      // Stop before the next SRT cue sequence number when a blank separator line is missing
+      if (/^\s*\d+\s*$/.test(lines[i]) && i + 1 < lines.length && rangeRegex.test(lines[i + 1])) {
+        i++;
+        break;
+      }
       textLines.push(lines[i]);
       i++;
     }
-    if (startSec !== null && endSec !== null && endSec > startSec && endSec - startSec <= 20) {
+    if (startSec !== null && endSec !== null && endSec > startSec && endSec - startSec <= 300) {
       const text = cleanCueText(textLines.join('\n'), false);
       if (text) {
         cues.push({ startSec, endSec, text });

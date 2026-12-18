@@ -264,7 +264,7 @@ function parseTrackEntry(buf: Buffer, start: number, end: number): ProbedSubtitl
       name = buf.toString('utf8', pos, elemEnd).replace(/\0+$/, '').trim();
     }
 
-    if (sizeRes.unknown || elemEnd <= pos) break;
+    if (sizeRes.unknown || elemEnd < pos) break;
     pos = elemEnd;
   }
 
@@ -303,7 +303,7 @@ function parseTracksContainer(buf: Buffer, start: number, end: number): ProbedSu
       if (sub) subs.push(sub);
     }
 
-    if (sizeRes.unknown || elemEnd <= pos) break;
+    if (sizeRes.unknown || elemEnd < pos) break;
     pos = elemEnd;
   }
   return subs;
@@ -345,7 +345,7 @@ function parseSeekHeadTargets(buf: Buffer, start: number, end: number): SeekHead
         } else if (sId.id === EBML_ID_SEEK_POSITION) {
           seekOffset = readUIntBE(buf, sPos, sEnd - sPos);
         }
-        if (sSize.unknown || sEnd <= sPos) break;
+        if (sSize.unknown || sEnd < sPos) break;
         sPos = sEnd;
       }
       if (seekOffset >= 0) {
@@ -357,7 +357,7 @@ function parseSeekHeadTargets(buf: Buffer, start: number, end: number): SeekHead
       }
     }
 
-    if (sizeRes.unknown || elemEnd <= pos) break;
+    if (sizeRes.unknown || elemEnd < pos) break;
     pos = elemEnd;
   }
   return { tracksRelOffset, nextSeekHeadRelOffset };
@@ -468,14 +468,14 @@ export function parseMatroskaSubtitleTracks(buf: Buffer): MatroskaProbeParseResu
           }
         }
 
-        if (cSize.unknown || cEnd <= childPos) break;
+        if (cSize.unknown || cEnd < childPos) break;
         childPos = cEnd;
       }
       break;
     }
 
     const nextPos = sizeRes.unknown ? buf.length : pos + sizeRes.value;
-    if (nextPos <= pos) break;
+    if (sizeRes.unknown || nextPos < pos) break;
     pos = nextPos;
   }
 
@@ -796,7 +796,7 @@ export class FastMediaProber {
               return;
             }
 
-          if (status !== 200 && status !== 206) {
+          if (status !== 206 && !(status === 200 && start === 0)) {
             if (statusOut) statusOut.httpStatus = status;
             res.resume();
             done(null);
@@ -826,8 +826,8 @@ export class FastMediaProber {
             if (settled) return;
             const remaining = maxLen - total;
             if (remaining <= 0) {
-              if (!preserveKeepAlive) res.destroy();
               done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl, totalSize });
+              if (!preserveKeepAlive) res.destroy();
               return;
             }
             const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
@@ -839,8 +839,8 @@ export class FastMediaProber {
                 // Wait for natural 'end' (fires on same tick or next micro-packet) so socket returns to pool
                 return;
               }
-              res.destroy();
               done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl, totalSize });
+              res.destroy();
               return;
             }
 
@@ -848,13 +848,19 @@ export class FastMediaProber {
               lastCheckAt = total;
               const current = Buffer.concat(chunks, total);
               if (shouldStopEarly(current)) {
-                res.destroy();
                 done({ buffer: current, finalUrl: rawUrl, totalSize });
+                res.destroy();
               }
             }
           });
           res.on('end', () => {
             done({ buffer: Buffer.concat(chunks, total), finalUrl: rawUrl, totalSize });
+          });
+          res.on('aborted', () => done(null));
+          res.on('close', () => {
+            if (!settled && !res.complete) {
+              done(null);
+            }
           });
           res.on('error', () => {
             if (total > 0 && shouldStopEarly) {
@@ -906,7 +912,8 @@ export class FastMediaProber {
     const parsed = parseMatroskaSubtitleTracks(first.buffer);
     if (!parsed.foundTracks) return null;
 
-    if (parsed.tracksComplete || signal?.aborted) {
+    if (signal?.aborted) return null;
+    if (parsed.tracksComplete) {
       return { tracks: parsed.tracks, bytesRead: first.buffer.length };
     }
 
@@ -923,10 +930,10 @@ export class FastMediaProber {
         timeoutMs,
         signal,
       );
-      if (more && more.buffer.length > 0) {
+      if (!signal?.aborted && more && more.buffer.length > 0) {
         const combined = Buffer.concat([first.buffer, more.buffer]);
         const reparsed = parseMatroskaSubtitleTracks(combined);
-        if (reparsed.foundTracks) {
+        if (reparsed.foundTracks && reparsed.tracksComplete) {
           return {
             tracks: reparsed.tracks,
             bytesRead: first.buffer.length + more.buffer.length,
@@ -935,7 +942,7 @@ export class FastMediaProber {
       }
     }
 
-    return { tracks: parsed.tracks, bytesRead: first.buffer.length };
+    return null;
   }
 
   /**
@@ -1016,7 +1023,8 @@ export class FastMediaProber {
     const mkv = parseMatroskaSubtitleTracks(head.buffer);
     if (mkv.isMatroska) {
       if (mkv.foundTracks) {
-        if (mkv.tracksComplete || signal?.aborted) {
+        if (signal?.aborted) return null;
+        if (mkv.tracksComplete) {
           return { tracks: mkv.tracks, finalUrl: head.finalUrl, bytesRead };
         }
         // Tracks started within the first 32 KiB but extended past it (very common on
@@ -1033,16 +1041,16 @@ export class FastMediaProber {
             timeoutMs,
             signal,
           );
-          if (more && more.buffer.length > 0) {
+          if (!signal?.aborted && more && more.buffer.length > 0) {
             bytesRead += more.buffer.length;
             const combined = Buffer.concat([head.buffer, more.buffer]);
             const fullMkv = parseMatroskaSubtitleTracks(combined);
-            if (fullMkv.foundTracks) {
+            if (fullMkv.foundTracks && fullMkv.tracksComplete) {
               return { tracks: fullMkv.tracks, finalUrl: head.finalUrl, bytesRead };
             }
           }
         }
-        return { tracks: mkv.tracks, finalUrl: head.finalUrl, bytesRead };
+        return null;
       }
 
       // Direct SeekHead jump to Tracks (e.g. anime with fonts/attachments before Tracks)
@@ -1104,7 +1112,8 @@ export class FastMediaProber {
     const mp4 = parseMp4SubtitleTracks(head.buffer);
     if (mp4.isMp4) {
       if (mp4.foundMoov) {
-        if (mp4.moovComplete || signal?.aborted) {
+        if (signal?.aborted) return null;
+        if (mp4.moovComplete) {
           return { tracks: mp4.tracks, finalUrl: head.finalUrl, bytesRead };
         }
         const contStart = head.buffer.length;
@@ -1119,16 +1128,16 @@ export class FastMediaProber {
             timeoutMs,
             signal,
           );
-          if (more && more.buffer.length > 0) {
+          if (!signal?.aborted && more && more.buffer.length > 0) {
             bytesRead += more.buffer.length;
             const combined = Buffer.concat([head.buffer, more.buffer]);
             const fullMp4 = parseMp4SubtitleTracks(combined);
-            if (fullMp4.foundMoov) {
+            if (fullMp4.foundMoov && fullMp4.moovComplete) {
               return { tracks: fullMp4.tracks, finalUrl: head.finalUrl, bytesRead };
             }
           }
         }
-        return { tracks: mp4.tracks, finalUrl: head.finalUrl, bytesRead };
+        return null;
       }
 
       // Non-faststart MP4/M4V: `moov` is at the end of the file after `mdat`!
@@ -1142,10 +1151,10 @@ export class FastMediaProber {
           timeoutMs,
           signal,
         );
-        if (tail && tail.buffer.length > 16) {
+        if (!signal?.aborted && tail && tail.buffer.length > 16) {
           bytesRead += tail.buffer.length;
           const tailMoov = parseMp4MoovFromTailBuffer(tail.buffer);
-          if (tailMoov.foundMoov) {
+          if (tailMoov.foundMoov && tailMoov.moovComplete) {
             return { tracks: tailMoov.tracks, finalUrl: head.finalUrl, bytesRead };
           }
         }

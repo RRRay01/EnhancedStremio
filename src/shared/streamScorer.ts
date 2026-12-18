@@ -156,7 +156,7 @@ const CACHED_DEBRID_PATTERNS: Array<{ provider: string; regex: RegExp }> = [
 ];
 
 const UNCACHED_DEBRID_REGEX =
-  /\[(?:RD|AD|TB|PM|DL|ED|OC)(?:\s*(?:download|dl|uncached|⏳|⬇️|-))?\]|\b(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|uncached|⏳|⬇️)|[⏳⬇️]|\btorbox\s*\(download\)|\buncached\b/i;
+  /\[(?:RD|AD|TB|PM|DL|ED|OC)(?:\s*(?:download|dl|uncached|⏳|⬇️|-))?\]|(?:^|[\s|•·([])(?:RD|AD|TB|PM|DL|ED|OC)\s*(?:download|uncached|⏳|⬇️)|⏳|\btorbox\s*\(download\)|\buncached\b/i;
 
 const TORBOX_URL_REGEX =
   /(?:^https?:\/\/[^/]*torbox\.app\b|\/(?:resolve|playback|stream|play)\/[^?]*\btorbox\b|\/torbox\/|[?&](?:service|debrid|provider)=torbox\b)/i;
@@ -383,8 +383,10 @@ export function parseResolution(text: string): {
 } {
   if (/\b(?:2160p|4k|uhd)\b/i.test(text)) return { label: '4K', px: 2160 };
   if (/\b(?:1080p|fhd|full\s*hd)\b/i.test(text)) return { label: '1080p', px: 1080 };
-  if (/\b(?:720p|hd)\b/i.test(text)) return { label: '720p', px: 720 };
+  if (/\b720p\b/i.test(text)) return { label: '720p', px: 720 };
   if (/\b(?:480p|576p|360p|dvdrip|sd)\b/i.test(text)) return { label: 'SD', px: 480 };
+  const withoutAudioHd = text.replace(/\b(?:dts[-.\s]?hd|hd[-.\s]?(?:audio|ma|hra)|truehd)\b/gi, ' ');
+  if (/\bhd\b/i.test(withoutAudioHd)) return { label: '720p', px: 720 };
   return { label: 'Unknown', px: 0 };
 }
 
@@ -597,7 +599,7 @@ export function rankStreams(
       stream.behaviorHints?.filename ??
       ''
     ).trim();
-    const combinedText = `${displayName}\n${displayTitle}\n${stream.behaviorHints?.filename ?? ''}`;
+    const combinedText = buildStreamCombinedText(stream);
 
     const res = parseResolution(combinedText);
     const seeders = parseSeeders(combinedText);

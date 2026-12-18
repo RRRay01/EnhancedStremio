@@ -8,7 +8,7 @@ import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 function parseDetailImdbFromHash(
   hash: string,
 ): { type: 'movie' | 'series'; imdbId: string } | null {
-  const clean = hash.replace(/^#\/?/, '');
+  const clean = (hash.replace(/^#\/?/, '').split('?')[0] ?? '').replace(/\/+$/, '');
   const parts = clean.split('/').map((p) => {
     try {
       return decodeURIComponent(p);

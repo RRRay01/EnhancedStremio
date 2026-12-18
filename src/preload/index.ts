@@ -192,12 +192,16 @@ const bridge: EnhancedBridgeAPI = {
   },
 };
 
-const ALLOWED_SHELL_HOSTS = new Set(['web.stremio.com', '127.0.0.1', 'localhost']);
 const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+const currentProtocol = typeof window !== 'undefined' ? window.location.protocol : '';
+const isAllowedOrigin =
+  (currentHost === 'web.stremio.com' && currentProtocol === 'https:') ||
+  ((currentHost === '127.0.0.1' || currentHost === 'localhost') &&
+    (currentProtocol === 'http:' || currentProtocol === 'https:'));
 const isAllowedTopFrame =
   typeof window !== 'undefined' &&
   window.self === window.top &&
-  ALLOWED_SHELL_HOSTS.has(currentHost);
+  isAllowedOrigin;
 
 if (isAllowedTopFrame) {
   contextBridge.exposeInMainWorld('__stremioEnhancedIPC', bridge);

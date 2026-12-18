@@ -1378,6 +1378,19 @@ export class EnhancedPanel {
       if (res.ok) {
         if (res.retimedVttUrl) {
           const loaded = await this.bridge.mpvLoadRetimedSub(res.retimedVttUrl, 'Enhanced Synced');
+          if (buildMediaEpisodeKey(this.tracker.getSnapshot().media) !== mediaKeyAtStart) {
+            if (loaded.ok) {
+              void this.bridge.mpvClearRetimedSub();
+            }
+            return {
+              ok: false,
+              offsetSec: 0,
+              confidence: 0,
+              method: 'none',
+              matchedCues: 0,
+              message: 'Media changed while loading synced subtitle.',
+            };
+          }
           if (loaded.ok) {
             this.embeddedNudgeDelaySec = 0;
             this.subtitleFixer?.setHasRetimedMpvSub(true);

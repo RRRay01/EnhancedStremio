@@ -121,7 +121,10 @@ async function postStremioApi(endpoint: string, body: Record<string, unknown>): 
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
     const json = (await response.json()) as { result?: unknown; error?: unknown };
     if (json && json.error) return null;
     return json?.result !== undefined ? json.result : json;
@@ -395,11 +398,7 @@ export class StremioDataService {
           this.subtitleAddonEndpoints = cloudSubEndpoints;
         }
         const user = normalizeUserSummary(cloudUserResp) ?? baseUser;
-
-        if (seq !== this.syncSeq) {
-      return this.getSnapshot();
-    }
-    this.snapshot = {
+        this.snapshot = {
           syncedAt: Date.now(),
           source: 'cloud',
           localStremioFound: this.localImport.found,
@@ -427,10 +426,7 @@ export class StremioDataService {
       if (seq !== this.syncSeq) {
         return this.getSnapshot();
       }
-      if (seq !== this.syncSeq) {
-      return this.getSnapshot();
-    }
-    this.snapshot = {
+      this.snapshot = {
         syncedAt: Date.now(),
         source: options?.activeSessionLibraryRecent ? 'web-session' : 'local-stremio',
         localStremioFound: this.localImport.found,

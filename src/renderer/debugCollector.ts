@@ -56,8 +56,8 @@ export class DebugCollector {
   private installed = false;
   private lastErrorToast = '';
   private lastErrorToastAt = 0;
-  private scanTimer: number | null = null;
   private observer: MutationObserver | null = null;
+  private observerActive = false;
 
   constructor(private readonly bridge: EnhancedBridgeAPI) {}
 
@@ -70,7 +70,9 @@ export class DebugCollector {
     // 1. Track route transitions (especially entering #/player/...)
     window.addEventListener('hashchange', () => {
       const route = sanitizeHashRoute(window.location.hash);
-      if (route.startsWith('#/player/')) {
+      const onPlayer = route.startsWith('#/player/');
+      this.setErrorObserverActive(onPlayer);
+      if (onPlayer) {
         this.send('info', 'Navigated to player route', describeShellEnv());
       }
     });
@@ -174,27 +176,49 @@ export class DebugCollector {
       };
     }
 
-    // 6. Watch DOM for Stremio Web's PLAYER_VIDEO_ERROR_* toast messages
+    // 6. Watch DOM for Stremio Web's PLAYER_VIDEO_ERROR_* toast messages (only on player route,
+    //    inspecting added/mutated nodes directly without forcing full-page innerText reflows)
     const startObserver = () => {
       if (!document.body || this.observer) return;
-      this.observer = new MutationObserver(() => {
-        if (this.scanTimer !== null) return;
-        this.scanTimer = window.setTimeout(() => {
-          this.scanTimer = null;
-          this.scanForPlayerErrorToast();
-        }, 250);
+      this.observer = new MutationObserver((mutations) => {
+        if (!window.location.hash.startsWith('#/player/')) {
+          this.setErrorObserverActive(false);
+          return;
+        }
+        for (const m of mutations) {
+          if (m.type === 'characterData') {
+            const txt = m.target.textContent;
+            if (txt && this.checkTextForPlayerErrorToast(txt)) return;
+          } else if (m.type === 'childList') {
+            for (const node of Array.from(m.addedNodes)) {
+              const txt = node.textContent;
+              if (txt && this.checkTextForPlayerErrorToast(txt)) return;
+            }
+          }
+        }
       });
-      this.observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-      });
+      this.setErrorObserverActive(window.location.hash.startsWith('#/player/'));
     };
 
     if (document.body) {
       startObserver();
     } else {
       document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+    }
+  }
+
+  private setErrorObserverActive(active: boolean): void {
+    if (!this.observer) return;
+    if (active && !this.observerActive && document.body) {
+      this.observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      this.observerActive = true;
+    } else if (!active && this.observerActive) {
+      this.observer.disconnect();
+      this.observerActive = false;
     }
   }
 
@@ -209,15 +233,14 @@ export class DebugCollector {
     );
   }
 
-  private scanForPlayerErrorToast(): void {
+  private checkTextForPlayerErrorToast(text: string): boolean {
     try {
-      const text = document.body?.innerText ?? '';
       const match = /PLAYER_VIDEO_ERROR_[A-Za-z0-9_]+|MEDIA_ERR_[A-Z_]+/.exec(text);
-      if (!match) return;
+      if (!match) return false;
       const token = match[0];
       const now = Date.now();
       if (token === this.lastErrorToast && now - this.lastErrorToastAt < 4000) {
-        return;
+        return true;
       }
       this.lastErrorToast = token;
       this.lastErrorToastAt = now;
@@ -233,8 +256,9 @@ export class DebugCollector {
         `Stremio Web toast detected: ${token}`,
         `${describeShellEnv()}${videoInfo ? ` ${videoInfo}` : ''}`,
       );
+      return true;
     } catch {
-      // Ignore DOM scan failures
+      return false;
     }
   }
 

@@ -39,6 +39,9 @@ describe('DownloadService', () => {
           completed = true;
         }
       },
+      undefined,
+      undefined,
+      { allowLocalhostForTest: true },
     );
 
     try {

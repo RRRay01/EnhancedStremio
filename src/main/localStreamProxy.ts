@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import https from 'node:https';
-import { cachedIpv4Lookup } from './fastMediaProber';
+import { cachedIpv4Lookup, safeCachedIpv4Lookup } from './fastMediaProber';
+import { validateOutboundHttpUrl } from './safeNet';
 
 export const PROXY_BLOCK_SIZE = 512 * 1024; // 512 KiB aligned blocks for half-latency TTFB & finer parallelism
 export const PROXY_TAIL_PREFETCH_BYTES = 1024 * 1024; // 1 MiB tail prefetch for large 4K MKV Cues / MP4 moov
@@ -180,20 +181,8 @@ function sliceInFlight(inFlight: InFlightBlock, startOffset: number, maxLen: num
  */
 export class LocalStreamProxy {
   private readonly sessionToken = randomBytes(24).toString('hex');
-  private readonly httpAgent = new http.Agent({
-    keepAlive: true,
-    keepAliveMsecs: 20_000,
-    maxSockets: 32,
-    maxFreeSockets: 16,
-    lookup: cachedIpv4Lookup,
-  });
-  private readonly httpsAgent = new https.Agent({
-    keepAlive: true,
-    keepAliveMsecs: 20_000,
-    maxSockets: 32,
-    maxFreeSockets: 16,
-    lookup: cachedIpv4Lookup,
-  });
+  private readonly httpAgent: http.Agent;
+  private readonly httpsAgent: https.Agent;
 
   private server: Server | null = null;
   private port = 0;
@@ -212,10 +201,38 @@ export class LocalStreamProxy {
         details?: string,
       ) => void;
     },
-  ) {}
+  ) {
+    const lookupFn = options?.allowLocalhostForTest ? cachedIpv4Lookup : safeCachedIpv4Lookup;
+    this.httpAgent = new http.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 20_000,
+      maxSockets: 32,
+      maxFreeSockets: 16,
+      lookup: lookupFn,
+    });
+    this.httpsAgent = new https.Agent({
+      keepAlive: true,
+      keepAliveMsecs: 20_000,
+      maxSockets: 32,
+      maxFreeSockets: 16,
+      lookup: lookupFn,
+    });
+  }
 
   private diag(level: 'error' | 'warn' | 'info' | 'debug', message: string, details?: string): void {
     this.options?.onDiagnosticLog?.(level, message, details);
+  }
+
+  private parseAllowedUpstreamUrl(rawUrl: string): URL | null {
+    if (this.options?.allowLocalhostForTest) {
+      try {
+        const parsed = new URL(rawUrl);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
+    return validateOutboundHttpUrl(rawUrl);
   }
 
   async start(): Promise<number> {
@@ -223,7 +240,20 @@ export class LocalStreamProxy {
 
     const srv = http.createServer((req, res) => {
       req.socket?.setNoDelay(true);
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.diag('error', `handleRequest threw: ${msg}`);
+        if (!res.headersSent && !res.destroyed) {
+          try {
+            res.writeHead(502, { 'Content-Type': 'text/plain' });
+            res.end('Proxy error');
+          } catch {
+            // Ignore write errors on closed socket
+          }
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
     });
     srv.keepAliveTimeout = 60_000;
     srv.headersTimeout = 65_000;
@@ -305,12 +335,13 @@ export class LocalStreamProxy {
   }
 
   canProxyUrl(rawUrl: string): boolean {
-    return (
-      Boolean(this.server && this.port > 0) &&
-      isHttpUrl(rawUrl) &&
-      (this.options?.allowLocalhostForTest || !isLocalhostUrl(rawUrl)) &&
-      !looksLikePlaylistUrl(rawUrl)
-    );
+    if (!this.server || this.port <= 0 || !isHttpUrl(rawUrl) || looksLikePlaylistUrl(rawUrl)) {
+      return false;
+    }
+    if (this.options?.allowLocalhostForTest) {
+      return this.parseAllowedUpstreamUrl(rawUrl) !== null;
+    }
+    return !isLocalhostUrl(rawUrl) && this.parseAllowedUpstreamUrl(rawUrl) !== null;
   }
 
   registerStream(rawUrl: string, markAsActive = true): string {
@@ -376,6 +407,10 @@ export class LocalStreamProxy {
       opts && typeof (opts as AbortSignal).aborted === 'boolean'
         ? { signal: opts as AbortSignal }
         : ((opts as PrewarmOptions | undefined) ?? {});
+
+    if (normalized.signal?.aborted) {
+      return { ok: false, bytesWarmed: 0 };
+    }
 
     // Avoid competing with active playback unless explicitly allowed (e.g. Next Episode during outro)
     if (this.activeStreamId && !normalized.allowDuringPlayback) {
@@ -543,12 +578,10 @@ export class LocalStreamProxy {
       };
 
       const attempt = () => {
-        let parsed: URL;
-        try {
-          parsed = new URL(currentUrl);
-        } catch (err) {
+        const parsed = this.parseAllowedUpstreamUrl(currentUrl);
+        if (!parsed) {
           cleanup();
-          reject(err);
+          reject(new Error(`Blocked or invalid upstream URL: ${currentUrl}`));
           return;
         }
 
@@ -562,35 +595,55 @@ export class LocalStreamProxy {
           headers.Range = rangeHeader;
         }
 
-        const req = mod.request(
-          {
-            protocol: parsed.protocol,
-            hostname: parsed.hostname,
-            port: parsed.port || undefined,
-            path: parsed.pathname + parsed.search,
-            method: 'GET',
-            agent: isHttps ? this.httpsAgent : this.httpAgent,
-            headers,
-            timeout: UPSTREAM_TIMEOUT_MS,
-          },
-          (res) => {
-            const status = res.statusCode ?? 0;
-            const loc = res.headers.location;
-            if (
-              (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
-              loc &&
-              redirects < MAX_REDIRECTS
-            ) {
-              res.resume();
-              redirects++;
-              currentUrl = new URL(loc, currentUrl).toString();
-              attempt();
-              return;
-            }
-            cleanup();
-            resolve({ res, finalUrl: currentUrl });
-          },
-        );
+        let req: http.ClientRequest;
+        try {
+          req = mod.request(
+            {
+              protocol: parsed.protocol,
+              hostname: parsed.hostname,
+              port: parsed.port || undefined,
+              path: parsed.pathname + parsed.search,
+              method: 'GET',
+              agent: isHttps ? this.httpsAgent : this.httpAgent,
+              headers,
+              timeout: UPSTREAM_TIMEOUT_MS,
+            },
+            (res) => {
+              const status = res.statusCode ?? 0;
+              const loc = res.headers.location;
+              if (
+                (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+                loc &&
+                redirects < MAX_REDIRECTS
+              ) {
+                res.resume();
+                let nextUrl: string;
+                try {
+                  nextUrl = new URL(loc, currentUrl).toString();
+                } catch {
+                  cleanup();
+                  reject(new Error('Invalid redirect Location header'));
+                  return;
+                }
+                if (!this.parseAllowedUpstreamUrl(nextUrl)) {
+                  cleanup();
+                  reject(new Error('Blocked redirect destination'));
+                  return;
+                }
+                redirects++;
+                currentUrl = nextUrl;
+                attempt();
+                return;
+              }
+              cleanup();
+              resolve({ res, finalUrl: currentUrl });
+            },
+          );
+        } catch (err) {
+          cleanup();
+          reject(err);
+          return;
+        }
 
         activeReq = req;
         req.setNoDelay(true);
@@ -613,23 +666,54 @@ export class LocalStreamProxy {
     let total = 0;
     const preserveKeepAlive = maxBytes !== undefined && canPreserveKeepAlive(res, maxBytes);
     return await new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      const doneOk = (buf: Buffer) => {
+        if (settled) return;
+        settled = true;
+        resolve(buf);
+      };
+      const doneErr = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
       res.on('data', (chunk: Buffer) => {
+        if (settled) return;
         chunks.push(chunk);
         total += chunk.byteLength;
         if (!preserveKeepAlive && maxBytes !== undefined && total >= maxBytes) {
           res.destroy();
-          resolve(Buffer.concat(chunks, total).subarray(0, maxBytes));
+          doneOk(Buffer.concat(chunks, total).subarray(0, maxBytes));
         }
       });
       res.on('end', () => {
         const full = Buffer.concat(chunks, total);
-        resolve(maxBytes !== undefined && full.byteLength > maxBytes ? full.subarray(0, maxBytes) : full);
+        doneOk(maxBytes !== undefined && full.byteLength > maxBytes ? full.subarray(0, maxBytes) : full);
+      });
+      res.on('aborted', () => {
+        if (maxBytes !== undefined && total >= maxBytes) {
+          doneOk(Buffer.concat(chunks, total).subarray(0, maxBytes));
+        } else {
+          doneErr(new Error('Upstream stream aborted prematurely'));
+        }
+      });
+      res.on('close', () => {
+        if (settled) return;
+        if (maxBytes !== undefined && total >= maxBytes) {
+          doneOk(Buffer.concat(chunks, total).subarray(0, maxBytes));
+        } else if (res.complete) {
+          const full = Buffer.concat(chunks, total);
+          doneOk(maxBytes !== undefined && full.byteLength > maxBytes ? full.subarray(0, maxBytes) : full);
+        } else {
+          doneErr(new Error('Upstream stream closed prematurely'));
+        }
       });
       res.on('error', (err) => {
         if (maxBytes !== undefined && total >= maxBytes) {
-          resolve(Buffer.concat(chunks, total).subarray(0, maxBytes));
+          doneOk(Buffer.concat(chunks, total).subarray(0, maxBytes));
         } else {
-          reject(err);
+          doneErr(err);
         }
       });
     });
@@ -740,6 +824,18 @@ export class LocalStreamProxy {
       }
     });
 
+    const onPrematureClose = () => {
+      if (!inFlight.done) {
+        if (inFlight.bytesReceived >= expectedLen) {
+          finishSuccess();
+        } else {
+          finishFail();
+        }
+      }
+    };
+    res.on('aborted', onPrematureClose);
+    res.on('close', onPrematureClose);
+
     return inFlight;
   }
 
@@ -753,19 +849,21 @@ export class LocalStreamProxy {
     const task = (async (): Promise<StreamMetadata | null> => {
       try {
         const seeded = this.getCachedFinalUrl(state.rawUrl);
-        let opened = await this.openUpstreamRange(
-          seeded ?? state.rawUrl,
-          `bytes=0-${BLOCK_SIZE - 1}`,
-          signal,
-        );
-        // If a previously seeded CDN URL expired, retry once from rawUrl
-        if (
-          seeded &&
-          seeded !== state.rawUrl &&
-          ((opened.res.statusCode ?? 0) < 200 || (opened.res.statusCode ?? 0) >= 300)
-        ) {
-          opened.res.resume();
-          this.seededFinalUrls.delete(state.rawUrl);
+        let opened: { res: IncomingMessage; finalUrl: string };
+        if (seeded && seeded !== state.rawUrl) {
+          try {
+            opened = await this.openUpstreamRange(seeded, `bytes=0-${BLOCK_SIZE - 1}`, signal);
+            if ((opened.res.statusCode ?? 0) < 200 || (opened.res.statusCode ?? 0) >= 300) {
+              opened.res.resume();
+              this.seededFinalUrls.delete(state.rawUrl);
+              opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
+            }
+          } catch (seededErr) {
+            if (signal.aborted) throw seededErr;
+            this.seededFinalUrls.delete(state.rawUrl);
+            opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
+          }
+        } else {
           opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
         }
         const { res, finalUrl } = opened;
@@ -903,6 +1001,9 @@ export class LocalStreamProxy {
           return null;
         }
         const buf = await this.readStreamToBuffer(res, TAIL_PREFETCH_BYTES);
+        if (buf.byteLength < TAIL_PREFETCH_BYTES) {
+          return null;
+        }
         state.tailStart = tailStart;
         state.tailBuffer = buf;
         return buf;
@@ -1072,6 +1173,15 @@ export class LocalStreamProxy {
               else scheduleRetryOrFail(undefined, err?.message);
             }
           });
+          const onPrematureClose = () => {
+            cleanupResAbort();
+            if (!inFlight.done) {
+              if (inFlight.bytesReceived >= expectedLen) finishSuccess();
+              else scheduleRetryOrFail(undefined, 'upstream closed prematurely');
+            }
+          };
+          res.on('aborted', onPrematureClose);
+          res.on('close', onPrematureClose);
         })
         .catch((err) => {
           scheduleRetryOrFail(undefined, err instanceof Error ? err.message : String(err));
@@ -1139,6 +1249,14 @@ export class LocalStreamProxy {
       return;
     }
 
+    let clientClosed = false;
+    const reqAbort = new AbortController();
+    req.on('close', () => {
+      clientClosed = true;
+      reqAbort.abort();
+    });
+    const isClosed = () => clientClosed || res.destroyed;
+
     if (state.abortController.signal.aborted) {
       state.abortController = new AbortController();
       state.inFlightBlocks.clear();
@@ -1147,6 +1265,7 @@ export class LocalStreamProxy {
     }
 
     const meta = await this.ensureMetadata(state);
+    if (isClosed()) return;
     if (!meta) {
       // Transparently redirect libmpv to the raw URL instead of failing with 502!
       this.diag('warn', `Proxy ${state.id} metadata unavailable -> 302 redirect to raw URL`);
@@ -1212,6 +1331,7 @@ export class LocalStreamProxy {
       start >= totalSize - TAIL_PREFETCH_BYTES
     ) {
       const tail = await state.tailPromise;
+      if (isClosed()) return;
       if (tail && state.tailStart >= 0 && start >= state.tailStart && end < state.tailStart + tail.byteLength) {
         const sliceStart = start - state.tailStart;
         res.end(tail.subarray(sliceStart, sliceStart + length));
@@ -1219,13 +1339,7 @@ export class LocalStreamProxy {
       }
     }
 
-    let clientClosed = false;
-    const reqAbort = new AbortController();
-    req.on('close', () => {
-      clientClosed = true;
-      reqAbort.abort();
-    });
-    const isClosed = () => clientClosed || res.destroyed;
+    if (isClosed()) return;
 
     const firstBlockIdx = Math.floor(start / BLOCK_SIZE);
     const isSeekJump =
@@ -1472,13 +1586,26 @@ export class LocalStreamProxy {
     res: ServerResponse,
   ): Promise<void> {
     const controller = new AbortController();
-    req.on('close', () => controller.abort());
+    let upResRef: IncomingMessage | null = null;
+    const abortUpstream = () => {
+      controller.abort();
+      if (upResRef && !upResRef.destroyed) {
+        upResRef.destroy();
+      }
+    };
+    req.on('close', abortUpstream);
+    res.on('close', abortUpstream);
     try {
       const { res: upRes } = await this.openUpstreamRange(
         finalUrl,
         typeof req.headers.range === 'string' ? req.headers.range : undefined,
         controller.signal,
       );
+      upResRef = upRes;
+      if (controller.signal.aborted || res.destroyed) {
+        upRes.destroy();
+        return;
+      }
       const passHeaders: Record<string, string | string[]> = {};
       for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
         const val = upRes.headers[h];
