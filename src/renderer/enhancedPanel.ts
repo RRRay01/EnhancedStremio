@@ -365,6 +365,9 @@ export class EnhancedPanel {
           transform: translateY(4px);
           transition: opacity 160ms var(--se-ease), transform 160ms var(--se-ease);
         }
+        .workspace-page.transparent-bg {
+          background: transparent;
+        }
         .workspace-page.full-bleed {
           top: 0;
           left: 0;
@@ -1165,6 +1168,7 @@ export class EnhancedPanel {
 
         .section {
           background: var(--se-bg-surface);
+          backdrop-filter: blur(10px);
           border: none;
           border-radius: var(--se-radius-lg);
           padding: 18px 22px;
@@ -2285,7 +2289,8 @@ export class EnhancedPanel {
     this.isOpen = false;
     this.capturingHotkey = false;
     this.syncDebugPolling();
-    this.workspaceEl.classList.remove('open');
+    this.themeSync.setWorkspaceOverlayActive(false);
+    this.workspaceEl.classList.remove('open', 'transparent-bg');
     this.backdropEl.classList.remove('open');
     this.quickDrawerEl.classList.remove('open');
     this.modalEl.classList.remove('open');
@@ -2424,6 +2429,15 @@ export class EnhancedPanel {
     const shouldFullBleed =
       !this.sidebarMounted || Boolean(this.activeOfflineFilePath) || snap.isPlayerRoute;
     this.workspaceEl.classList.toggle('full-bleed', shouldFullBleed);
+
+    const isFullPageOpen = this.isOpen && this.activeView !== 'quick';
+    if (isFullPageOpen && !shouldFullBleed) {
+      const passthrough = this.themeSync.setWorkspaceOverlayActive(true);
+      this.workspaceEl.classList.toggle('transparent-bg', passthrough);
+    } else {
+      this.themeSync.setWorkspaceOverlayActive(false);
+      this.workspaceEl.classList.remove('transparent-bg');
+    }
   }
 
   private syncDownloadBadge(): void {

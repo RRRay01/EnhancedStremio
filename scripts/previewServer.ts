@@ -39,30 +39,50 @@ function renderPreviewHtml(): string {
     <title>Stremio Enhanced — UI Preview</title>
     <link rel="icon" type="image/png" href="/icon.png" />
     <style>
-      :root {
-        --primary-background-color: #0c1f1c;
-        --primary-accent-color: #f3c969;
-        --secondary-accent-color: #e0434e;
-      }
-      :root[data-demo-theme="default"] {
-        --primary-background-color: #0c0b11;
-        --primary-accent-color: #7b5bf5;
-        --secondary-accent-color: #22b365;
-      }
       *, *::before, *::after { box-sizing: border-box; }
       html, body {
         margin: 0;
         padding: 0;
         min-height: 100vh;
-        background: var(--primary-background-color);
+        background: #0c1f1c;
         color: #ffffff;
         font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         -webkit-font-smoothing: antialiased;
-        transition: background 180ms ease;
       }
-      .preview-shell {
+      .main-nav-bars-container-demo {
+        position: relative;
         display: flex;
         min-height: 100vh;
+        background:
+          radial-gradient(circle at 18% 12%, rgba(45, 134, 108, 0.24), transparent 42%),
+          radial-gradient(circle at 82% 88%, rgba(34, 118, 92, 0.28), transparent 46%),
+          linear-gradient(160deg, #102a25 0%, #0b1e1b 52%, #081513 100%);
+        transition: background 200ms ease;
+      }
+      .christmas-backdrop-demo {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 1;
+        background-image:
+          radial-gradient(2px 2px at 14% 22%, rgba(255, 255, 255, 0.28), transparent),
+          radial-gradient(2px 2px at 38% 18%, rgba(255, 255, 255, 0.22), transparent),
+          radial-gradient(2.5px 2.5px at 66% 28%, rgba(255, 255, 255, 0.25), transparent),
+          radial-gradient(2px 2px at 84% 16%, rgba(255, 255, 255, 0.3), transparent),
+          radial-gradient(2px 2px at 26% 64%, rgba(255, 255, 255, 0.2), transparent),
+          radial-gradient(2.5px 2.5px at 78% 72%, rgba(243, 201, 105, 0.28), transparent),
+          radial-gradient(2px 2px at 91% 52%, rgba(255, 255, 255, 0.24), transparent);
+      }
+      :root[data-demo-theme="default"] body {
+        background: #0c0b11;
+      }
+      :root[data-demo-theme="default"] .main-nav-bars-container-demo {
+        background:
+          radial-gradient(circle at 20% 10%, rgba(123, 91, 245, 0.16), transparent 42%),
+          linear-gradient(160deg, #110f1b 0%, #0c0b11 60%, #09080d 100%);
+      }
+      :root[data-demo-theme="default"] .christmas-backdrop-demo {
+        display: none;
       }
       .horizontal-nav-bar-demo {
         position: fixed;
@@ -70,13 +90,12 @@ function renderPreviewHtml(): string {
         left: 0;
         right: 0;
         height: 70px;
-        background: var(--primary-background-color);
+        background: transparent;
         display: flex;
         align-items: center;
         justify-content: space-between;
         padding: 0 24px 0 24px;
         z-index: 30;
-        transition: background 180ms ease;
       }
       .top-brand-logo {
         width: 34px;
@@ -114,7 +133,7 @@ function renderPreviewHtml(): string {
         height: 32px;
         border-radius: 50%;
         background: rgba(255, 255, 255, 0.14);
-        border: 2px solid var(--primary-accent-color);
+        border: 2px solid #f3c969;
         display: inline-flex;
         align-items: center;
         justify-content: center;
@@ -122,20 +141,22 @@ function renderPreviewHtml(): string {
         font-weight: 700;
         color: #ffffff;
       }
+      :root[data-demo-theme="default"] .top-avatar {
+        border-color: #7b5bf5;
+      }
       .vertical-nav-bar-demo {
         position: fixed;
         top: 70px;
         left: 0;
         bottom: 0;
         width: 82px;
-        background: var(--primary-background-color);
+        background: transparent;
         display: flex;
         flex-direction: column;
         align-items: center;
         padding: 8px 0 18px;
         gap: 6px;
         z-index: 20;
-        transition: background 180ms ease;
       }
       .nav-tab-button-demo {
         width: 62px;
@@ -158,8 +179,11 @@ function renderPreviewHtml(): string {
         background: rgba(255, 255, 255, 0.08);
       }
       .nav-tab-button-demo.selected-demo {
-        color: var(--primary-accent-color);
+        color: #f3c969;
         background: transparent;
+      }
+      :root[data-demo-theme="default"] .nav-tab-button-demo.selected-demo {
+        color: #7b5bf5;
       }
       .nav-tab-button-demo.selected-demo:hover {
         background: rgba(255, 255, 255, 0.08);
@@ -180,7 +204,9 @@ function renderPreviewHtml(): string {
         opacity: 1;
         max-height: 16px;
       }
-      .stage {
+      .nav-content-container-demo {
+        position: relative;
+        z-index: 5;
         flex: 1;
         min-height: 100vh;
         margin-left: 82px;
@@ -190,13 +216,12 @@ function renderPreviewHtml(): string {
         align-items: center;
         justify-content: center;
         padding: 40px 24px 120px;
-        background: var(--primary-background-color);
-        transition: background 180ms ease;
+        background: transparent;
       }
       .card {
         width: 100%;
         max-width: 680px;
-        background: rgba(255, 255, 255, 0.055);
+        background: rgba(255, 255, 255, 0.065);
         border: none;
         border-radius: 16px;
         padding: 24px 26px;
@@ -242,9 +267,13 @@ function renderPreviewHtml(): string {
         background: rgba(255, 255, 255, 0.15);
       }
       button.primary {
-        background: var(--primary-accent-color);
+        background: #f3c969;
         color: #14120c;
         font-weight: 700;
+      }
+      :root[data-demo-theme="default"] button.primary {
+        background: #7b5bf5;
+        color: #ffffff;
       }
       button.primary:hover {
         filter: brightness(1.06);
@@ -260,17 +289,18 @@ function renderPreviewHtml(): string {
     </style>
   </head>
   <body>
-    <header class="horizontal-nav-bar-demo" aria-label="Stremio Top Bar">
-      <div class="top-brand-logo" title="Stremio">S</div>
-      <div class="top-search-pill">
-        <span>Search or paste link</span>
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-      </div>
-      <div class="top-right-actions">
-        <div class="top-avatar" title="Master Profile">M</div>
-      </div>
-    </header>
-    <div class="preview-shell">
+    <div class="main-nav-bars-container-demo">
+      <div class="christmas-backdrop-demo" aria-hidden="true"></div>
+      <header class="horizontal-nav-bar-demo" aria-label="Stremio Top Bar">
+        <div class="top-brand-logo" title="Stremio">S</div>
+        <div class="top-search-pill">
+          <span>Search or paste link</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+        </div>
+        <div class="top-right-actions">
+          <div class="top-avatar" title="Master Profile">M</div>
+        </div>
+      </header>
       <nav class="vertical-nav-bar-demo" aria-label="Stremio Navigation">
         <a class="nav-tab-button-demo selected-demo" href="#/" title="Board">
           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"/></svg>
@@ -297,11 +327,11 @@ function renderPreviewHtml(): string {
           <div class="nav-tab-label-demo">Settings</div>
         </a>
       </nav>
-      <main class="stage">
+      <main class="nav-content-container-demo stage">
         <div class="card">
           <h1>Stremio Enhanced — UI Preview</h1>
           <p>
-            Simulates Stremio Web v5 with persistent top bar, rounded-hover left sidebar, and live theme synchronization.
+            Simulates Stremio Web v5 with persistent top bar, rounded-hover left sidebar, and live transparent backdrop passthrough.
             Use the injected sidebar buttons (<strong>Offline</strong>, <strong>Party</strong>, <strong>Enhanced</strong>) or controls below.
           </p>
 

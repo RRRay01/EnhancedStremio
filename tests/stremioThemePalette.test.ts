@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   brightenColor,
   deriveStremioThemeTokens,
+  extractColorFromCssBackground,
   getContrastingInk,
   getRelativeLuminance,
+  inferThemeFromName,
   isChromaticColor,
   isGreenishCanvas,
   parseCssColor,
@@ -21,6 +23,37 @@ describe('stremioThemePalette', () => {
     expect(parseCssColor('transparent')).toBeNull();
     expect(parseCssColor('')).toBeNull();
     expect(parseCssColor('not-a-color')).toBeNull();
+  });
+
+  it('extracts dark background colors from CSS linear and radial gradients', () => {
+    expect(
+      extractColorFromCssBackground(
+        'linear-gradient(160deg, rgb(16, 42, 37) 0%, rgb(11, 30, 27) 100%)',
+      ),
+    ).toEqual({ r: 16, g: 42, b: 37 });
+    expect(
+      extractColorFromCssBackground('radial-gradient(circle, rgba(255,255,255,0.2), #0c1f1c)'),
+    ).toEqual({ r: 12, g: 31, b: 28 });
+    expect(extractColorFromCssBackground('none')).toBeNull();
+  });
+
+  it('infers built-in Stremio theme palettes from theme name hints', () => {
+    const xmas = inferThemeFromName('Default (Christmas)');
+    expect(xmas?.canvasBg).toBe('#0c1f1c');
+    expect(xmas?.primaryAccent).toBe('#f3c969');
+    expect(xmas?.secondaryAccent).toBe('#e0434e');
+    expect(inferThemeFromName('Ocean')?.primaryAccent).toBe('#38bdf8');
+    expect(inferThemeFromName('Unknown')).toBeNull();
+
+    const derived = deriveStremioThemeTokens({
+      canvasBg: null,
+      primaryAccent: null,
+      secondaryAccent: null,
+      themeNameHint: 'Default (Christmas)',
+    });
+    expect(derived.bgCanvas).toBe('#0c1f1c');
+    expect(derived.accent).toBe('#f3c969');
+    expect(derived.toggleOn).toBe('#e0434e');
   });
 
   it('computes hex, rgba, luminance, brightening, and contrasting ink', () => {

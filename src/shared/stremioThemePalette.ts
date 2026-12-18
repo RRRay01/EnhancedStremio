@@ -159,19 +159,96 @@ export function isGreenishCanvas(bg: RgbColor): boolean {
   return bg.g >= 20 && bg.g - bg.r >= 8 && bg.g >= bg.b - 2;
 }
 
+/**
+ * Extracts a usable dark/solid RGB color from either a solid CSS color or a CSS
+ * `linear-gradient(...)` / `radial-gradient(...)` string.
+ */
+export function extractColorFromCssBackground(input: string | null | undefined): RgbColor | null {
+  if (!input) return null;
+  const direct = parseCssColor(input);
+  if (direct) return direct;
+
+  const trimmed = input.trim();
+  if (!trimmed || trimmed === 'none') return null;
+
+  const matches = trimmed.match(/(?:rgba?\([^)]+\)|#[0-9a-fA-F]{3,8})/g);
+  if (!matches) return null;
+
+  for (const token of matches) {
+    const parsed = parseCssColor(token);
+    if (parsed && getRelativeLuminance(parsed) < 0.25) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
 export interface SampledStremioStyles {
   canvasBg?: string | null;
   primaryAccent?: string | null;
   secondaryAccent?: string | null;
   surfaceOverlay?: string | null;
   fontFamily?: string | null;
+  themeNameHint?: string | null;
+}
+
+/**
+ * Provides accurate palette hints for Stremio Web's built-in named themes when
+ * Stremio doesn't expose raw CSS variables on `:root` (e.g., seasonal Christmas theme).
+ */
+export function inferThemeFromName(
+  themeName: string | null | undefined,
+): Pick<SampledStremioStyles, 'canvasBg' | 'primaryAccent' | 'secondaryAccent'> | null {
+  if (!themeName) return null;
+  const lower = themeName.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.includes('christmas') || lower.includes('holiday') || lower.includes('winter')) {
+    return {
+      canvasBg: '#0c1f1c',
+      primaryAccent: '#f3c969',
+      secondaryAccent: '#e0434e',
+    };
+  }
+  if (lower.includes('ocean')) {
+    return {
+      canvasBg: '#0b1826',
+      primaryAccent: '#38bdf8',
+      secondaryAccent: '#38bdf8',
+    };
+  }
+  if (lower.includes('lime')) {
+    return {
+      canvasBg: '#0e1a12',
+      primaryAccent: '#84cc16',
+      secondaryAccent: '#84cc16',
+    };
+  }
+  if (lower.includes('vulcano') || lower.includes('volcano')) {
+    return {
+      canvasBg: '#1b0f0e',
+      primaryAccent: '#f97316',
+      secondaryAccent: '#ef4444',
+    };
+  }
+  if (lower.includes('blueberry')) {
+    return {
+      canvasBg: '#101224',
+      primaryAccent: '#6366f1',
+      secondaryAccent: '#6366f1',
+    };
+  }
+  return null;
 }
 
 /**
  * Derives a complete, high-contrast Stremio-matched palette from sampled live DOM colors.
  */
 export function deriveStremioThemeTokens(sample: SampledStremioStyles): StremioThemeTokens {
-  const parsedBg = parseCssColor(sample.canvasBg);
+  const hint = inferThemeFromName(sample.themeNameHint);
+
+  const parsedBg =
+    extractColorFromCssBackground(sample.canvasBg) ??
+    extractColorFromCssBackground(hint?.canvasBg);
   // Only trust dark backgrounds (Stremio Web is always dark); ignore stray white defaults
   const bgRgb: RgbColor =
     parsedBg && getRelativeLuminance(parsedBg) < 0.25 ? parsedBg : { r: 12, g: 11, b: 17 };
@@ -179,32 +256,38 @@ export function deriveStremioThemeTokens(sample: SampledStremioStyles): StremioT
   const greenish = isGreenishCanvas(bgRgb);
 
   const parsedAccent = parseCssColor(sample.primaryAccent);
+  const parsedHintAccent = parseCssColor(hint?.primaryAccent);
   const accentRgb: RgbColor =
     parsedAccent && isChromaticColor(parsedAccent)
       ? parsedAccent
-      : greenish
-        ? { r: 243, g: 201, b: 105 } // Stremio Christmas warm gold (#f3c969)
-        : { r: 123, g: 91, b: 245 }; // Stremio default purple (#7b5bf5)
+      : parsedHintAccent && isChromaticColor(parsedHintAccent)
+        ? parsedHintAccent
+        : greenish
+          ? { r: 243, g: 201, b: 105 } // Stremio Christmas warm gold (#f3c969)
+          : { r: 123, g: 91, b: 245 }; // Stremio default purple (#7b5bf5)
 
   const parsedSecondary = parseCssColor(sample.secondaryAccent);
+  const parsedHintSecondary = parseCssColor(hint?.secondaryAccent);
   const toggleRgb: RgbColor =
     parsedSecondary && isChromaticColor(parsedSecondary)
       ? parsedSecondary
-      : greenish
-        ? { r: 224, g: 67, b: 78 } // Stremio Christmas crimson-coral toggle (#e0434e)
-        : accentRgb;
+      : parsedHintSecondary && isChromaticColor(parsedHintSecondary)
+        ? parsedHintSecondary
+        : greenish
+          ? { r: 224, g: 67, b: 78 } // Stremio Christmas crimson-coral toggle (#e0434e)
+          : accentRgb;
 
   const cleanFont = sample.fontFamily?.trim();
 
   return {
     bgCanvas: rgbToHex(bgRgb),
-    bgSurface: sample.surfaceOverlay?.trim() || 'rgba(255, 255, 255, 0.055)',
-    bgControl: 'rgba(255, 255, 255, 0.09)',
-    bgHover: 'rgba(255, 255, 255, 0.13)',
-    borderSubtle: 'rgba(255, 255, 255, 0.07)',
+    bgSurface: sample.surfaceOverlay?.trim() || 'rgba(255, 255, 255, 0.065)',
+    bgControl: 'rgba(255, 255, 255, 0.1)',
+    bgHover: 'rgba(255, 255, 255, 0.15)',
+    borderSubtle: 'rgba(255, 255, 255, 0.08)',
     accent: rgbToHex(accentRgb),
     accentHover: rgbToHex(brightenColor(accentRgb, 0.14)),
-    accentSoft: rgbaString(accentRgb, 0.16),
+    accentSoft: rgbaString(accentRgb, 0.18),
     accentInk: getContrastingInk(accentRgb),
     toggleOn: rgbToHex(toggleRgb),
     toggleKnobOn: '#ffffff',
