@@ -10,6 +10,10 @@ import {
   normalizeRoomCode,
 } from '../src/shared/watchPartyCrypto';
 import type { WatchPartyRemoteAction } from '../src/shared/types';
+import {
+  estimateRelayTransitSec,
+  evaluatePartyDriftAction,
+} from '../src/shared/watchPartySync';
 import { WatchPartyService } from '../src/main/watchPartyService';
 
 describe('watchPartyCrypto', () => {
@@ -157,5 +161,128 @@ describe('watchPartyCrypto', () => {
     expect(actions[1].timeSec).toBeLessThan(128.5);
 
     svc.dispose();
+  });
+});
+
+describe('watchPartySync', () => {
+  it('stays locked within deadband and applies hysteresis during active catchup', () => {
+    const locked = evaluatePartyDriftAction({
+      localTimeSec: 100.0,
+      expectedTimeSec: 100.2,
+      paused: false,
+      isHeartbeat: true,
+    });
+    expect(locked.action).toBe('none');
+    expect(locked.targetRate).toBe(1);
+
+    // 0.18s drift: ignored when idle, still gently closed while catchup is active
+    const idleSmall = evaluatePartyDriftAction({
+      localTimeSec: 100.0,
+      expectedTimeSec: 100.18,
+      paused: false,
+      isHeartbeat: true,
+      catchupActive: false,
+    });
+    expect(idleSmall.action).toBe('none');
+
+    const activeSmall = evaluatePartyDriftAction({
+      localTimeSec: 100.0,
+      expectedTimeSec: 100.18,
+      paused: false,
+      isHeartbeat: true,
+      catchupActive: true,
+    });
+    expect(activeSmall.action).toBe('rate');
+    expect(activeSmall.targetRate).toBeGreaterThan(1);
+
+    // Releases cleanly once within 0.12s
+    const released = evaluatePartyDriftAction({
+      localTimeSec: 100.0,
+      expectedTimeSec: 100.1,
+      paused: false,
+      isHeartbeat: true,
+      catchupActive: true,
+    });
+    expect(released.action).toBe('none');
+    expect(released.targetRate).toBe(1);
+  });
+
+  it('uses smooth pitch-preserving speed nudges for moderate heartbeat drift (0.25s..1.35s)', () => {
+    const behind = evaluatePartyDriftAction({
+      localTimeSec: 300.0,
+      expectedTimeSec: 300.8,
+      paused: false,
+      isHeartbeat: true,
+    });
+    expect(behind.action).toBe('rate');
+    expect(behind.targetRate).toBeGreaterThanOrEqual(1.025);
+    expect(behind.targetRate).toBeLessThanOrEqual(1.06);
+
+    const ahead = evaluatePartyDriftAction({
+      localTimeSec: 301.0,
+      expectedTimeSec: 300.0,
+      paused: false,
+      isHeartbeat: true,
+    });
+    expect(ahead.action).toBe('rate');
+    expect(ahead.targetRate).toBeLessThanOrEqual(0.975);
+    expect(ahead.targetRate).toBeGreaterThanOrEqual(0.94);
+
+    // Preserves non-1.0 base playback speed
+    const fastParty = evaluatePartyDriftAction({
+      localTimeSec: 300.0,
+      expectedTimeSec: 300.5,
+      paused: false,
+      isHeartbeat: true,
+      baseRate: 1.25,
+    });
+    expect(fastParty.action).toBe('rate');
+    expect(fastParty.targetRate).toBeGreaterThan(1.25);
+  });
+
+  it('triggers exact seeks for large heartbeat drift (>1.35s), explicit seeks (>0.45s), and paused drift (>0.25s)', () => {
+    const bigHeartbeatDrift = evaluatePartyDriftAction({
+      localTimeSec: 500.0,
+      expectedTimeSec: 502.0,
+      paused: false,
+      isHeartbeat: true,
+    });
+    expect(bigHeartbeatDrift.action).toBe('seek');
+    expect(bigHeartbeatDrift.exact).toBe(true);
+    expect(bigHeartbeatDrift.targetTimeSec).toBe(502.0);
+    expect(bigHeartbeatDrift.targetRate).toBe(1);
+
+    const explicitDrift = evaluatePartyDriftAction({
+      localTimeSec: 500.0,
+      expectedTimeSec: 500.6,
+      paused: false,
+      isHeartbeat: false,
+    });
+    expect(explicitDrift.action).toBe('seek');
+    expect(explicitDrift.exact).toBe(true);
+
+    const pausedDrift = evaluatePartyDriftAction({
+      localTimeSec: 500.0,
+      expectedTimeSec: 500.4,
+      paused: true,
+      isHeartbeat: true,
+    });
+    expect(pausedDrift.action).toBe('seek');
+    expect(pausedDrift.exact).toBe(true);
+
+    const pausedLocked = evaluatePartyDriftAction({
+      localTimeSec: 500.0,
+      expectedTimeSec: 500.2,
+      paused: true,
+      isHeartbeat: false,
+    });
+    expect(pausedLocked.action).toBe('none');
+  });
+
+  it('estimates relay transit conservatively and clamps bounds', () => {
+    expect(estimateRelayTransitSec(160)).toBeCloseTo(0.12, 3);
+    expect(estimateRelayTransitSec(undefined)).toBeCloseTo(0.09, 3);
+    expect(estimateRelayTransitSec(5)).toBe(0.03);
+    expect(estimateRelayTransitSec(5000)).toBe(1.2);
   });
 });

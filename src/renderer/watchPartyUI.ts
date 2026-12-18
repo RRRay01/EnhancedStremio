@@ -6,22 +6,23 @@ import type {
   WatchPartyRemoteAction,
   WatchPartyState,
 } from '../shared/types';
+import { computeExpectedPartyTime, evaluatePartyDriftAction } from '../shared/watchPartySync';
 import type { PlaybackTracker } from './playbackTracker';
 import { decodeStremioPlayerStreamFromHash } from './stremioHash';
 import { escapeHtml, SE_ICONS, setOverlaySlotVar, UI_BASE_CSS } from './uiTheme';
 
-function computeExpectedPartyTime(
-  timeSec: number,
-  paused: boolean,
-  sentAtMs: number,
-  playbackRate = 1,
-  nowMs = Date.now(),
-): number {
-  const base = Math.max(0, Number.isFinite(timeSec) ? timeSec : 0);
-  if (paused) return base;
-  const elapsedSec = Math.max(0, Math.min(300, (nowMs - sentAtMs) / 1000));
-  const rate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
-  return base + elapsedSec * rate;
+interface ActiveSyncAnchor {
+  imdbId: string;
+  videoId: string;
+  baseTimeSec: number;
+  receivedAt: number;
+  paused: boolean;
+  baseRate: number;
+  postSeekPending: boolean;
+  postSeekStartedAt: number;
+  postSeekTargetTime: number;
+  postSeekAttempts: number;
+  lastObservedTime: number;
 }
 
 interface ActiveStreamHint {
@@ -140,6 +141,9 @@ export class WatchPartyUI {
   private suppressLocalPublishUntil = 0;
   private lastChatSig = '';
   private pendingRemoteSync: PendingRemoteSync | null = null;
+  private syncAnchor: ActiveSyncAnchor | null = null;
+  private activeCatchupRate: number | null = null;
+  private lastObservedBuffering = false;
   private launchingMediaKey = '';
   private launchSeq = 0;
   private detailAutoClickTimer: number | null = null;
@@ -428,6 +432,9 @@ export class WatchPartyUI {
       this.lastBroadcastSentAt = 0;
       this.lastChatSig = '';
       this.pendingRemoteSync = null;
+      this.syncAnchor = null;
+      this.lastObservedBuffering = false;
+      this.resetCatchupSpeed(1);
       this.launchingMediaKey = '';
       this.clearDetailAutoClick();
       this.clearLaunchStuckTimer();
@@ -473,11 +480,42 @@ export class WatchPartyUI {
     return decoded;
   }
 
+  private applyPlaybackRate(targetRate: number, baseRate = 1): void {
+    const cleanBase = Number.isFinite(baseRate) && baseRate > 0 ? baseRate : 1;
+    const isRestoringBase = Math.abs(targetRate - cleanBase) < 0.002;
+    if (isRestoringBase) {
+      if (this.activeCatchupRate !== null) {
+        this.tracker.setPlaybackRate(cleanBase);
+        this.activeCatchupRate = null;
+      }
+      return;
+    }
+    if (
+      this.activeCatchupRate === null ||
+      Math.abs(this.activeCatchupRate - targetRate) >= 0.008
+    ) {
+      if (this.tracker.setPlaybackRate(targetRate)) {
+        this.activeCatchupRate = targetRate;
+      }
+    }
+  }
+
+  private resetCatchupSpeed(restoreRate = 1): void {
+    if (this.activeCatchupRate !== null) {
+      this.tracker.setPlaybackRate(restoreRate);
+      this.activeCatchupRate = null;
+    }
+  }
+
   private publishSnapshotNow(snap: PlaybackSnapshot, force: boolean, isHeartbeat = false): void {
     if (!snap.media?.imdbId) return;
     const videoId = this.getSnapshotVideoId(snap);
     const mediaKey = `${snap.media.imdbId}:${snap.media.season ?? ''}:${snap.media.episode ?? ''}`;
     const currentHash = window.location.hash;
+    const publishedRate =
+      this.activeCatchupRate !== null
+        ? (this.syncAnchor?.baseRate ?? 1)
+        : (snap.playbackRate ?? 1);
 
     this.lastBroadcastMediaKey = mediaKey;
     this.lastBroadcastPaused = snap.paused;
@@ -494,6 +532,7 @@ export class WatchPartyUI {
       title: snap.media.title,
       timeSec: snap.currentTime,
       paused: snap.paused,
+      playbackRate: publishedRate,
       isHeartbeat,
       force,
     };
@@ -509,9 +548,24 @@ export class WatchPartyUI {
       return;
     }
 
+    const expectedImdbId = snap.media.imdbId;
     void this.resolveActiveStreamHint(currentHash).then((hint) => {
+      if (this.state.status !== 'connected') return;
+      // Re-read the live playback snapshot after awaiting hash decoding so timeSec is never stale
+      const fresh = this.tracker.getSnapshot();
+      if (!fresh.isPlayerRoute || fresh.media?.imdbId !== expectedImdbId) return;
+      const freshRate =
+        this.activeCatchupRate !== null
+          ? (this.syncAnchor?.baseRate ?? 1)
+          : (fresh.playbackRate ?? publishedRate);
+      this.lastBroadcastPaused = fresh.paused;
+      this.lastBroadcastTime = fresh.currentTime;
+      this.lastBroadcastSentAt = Date.now();
       void this.bridge.publishWatchPartyPlayback({
         ...payloadBase,
+        timeSec: fresh.currentTime,
+        paused: fresh.paused,
+        playbackRate: freshRate,
         infoHash: hint.infoHash,
         fileIdx: hint.fileIdx,
         filename: hint.filename,
@@ -551,11 +605,12 @@ export class WatchPartyUI {
     }
 
     // Wait until the video stream has initialized so seeks aren't ignored by mpv/HTML5
-    const playerReady = snap.duration > 0 || snap.currentTime > 0.15 || (!snap.paused && pending.appliedCount === 0);
+    const playerReady =
+      snap.duration > 0 || snap.currentTime > 0.15 || (!snap.paused && pending.appliedCount === 0);
     if (!playerReady) return;
 
     const now = Date.now();
-    if (pending.lastApplyAt > 0 && now - pending.lastApplyAt < 900) return;
+    if (pending.lastApplyAt > 0 && now - pending.lastApplyAt < 750) return;
 
     const expectedTime = computeExpectedPartyTime(
       pending.timeSec,
@@ -565,13 +620,26 @@ export class WatchPartyUI {
       now,
     );
 
-    const drift = Math.abs(snap.currentTime - expectedTime);
+    const decision = evaluatePartyDriftAction({
+      localTimeSec: snap.currentTime,
+      expectedTimeSec: expectedTime,
+      paused: pending.paused,
+      isHeartbeat: false,
+      baseRate: pending.playbackRate,
+      catchupActive: this.activeCatchupRate !== null,
+    });
+
     this.suppressLocalPublishUntil = now + 2600;
     pending.lastApplyAt = now;
 
-    if (drift > 0.85 && expectedTime >= 0) {
-      this.tracker.seek(expectedTime);
-      this.lastBroadcastTime = expectedTime;
+    if (decision.action === 'seek' && decision.targetTimeSec !== undefined) {
+      this.resetCatchupSpeed(pending.playbackRate);
+      this.tracker.seek(decision.targetTimeSec, { exact: true });
+      this.lastBroadcastTime = decision.targetTimeSec;
+    } else if (decision.action === 'rate') {
+      this.applyPlaybackRate(decision.targetRate, pending.playbackRate);
+    } else {
+      this.applyPlaybackRate(pending.playbackRate, pending.playbackRate);
     }
 
     if (snap.paused !== pending.paused) {
@@ -579,18 +647,155 @@ export class WatchPartyUI {
       this.tracker.setPaused(pending.paused);
     }
 
+    this.syncAnchor = {
+      imdbId: pending.imdbId,
+      videoId: pending.videoId,
+      baseTimeSec: expectedTime,
+      receivedAt: now,
+      paused: pending.paused,
+      baseRate: pending.playbackRate,
+      postSeekPending: decision.action === 'seek' && !pending.paused,
+      postSeekStartedAt: now,
+      postSeekTargetTime: decision.targetTimeSec ?? expectedTime,
+      postSeekAttempts: 0,
+      lastObservedTime: decision.targetTimeSec ?? snap.currentTime,
+    };
+
     if (snap.duration > 0) {
       pending.appliedCount++;
-      if (drift <= 1.5 || pending.appliedCount >= 2) {
+      if (Math.abs(decision.driftSec) <= 0.35 || pending.appliedCount >= 3) {
         this.pendingRemoteSync = null;
       }
     }
+  }
+
+  private maintainLiveSync(snap: PlaybackSnapshot): void {
+    const anchor = this.syncAnchor;
+    if (!anchor || this.pendingRemoteSync || !snap.media?.imdbId) return;
+
+    const currentVideoId = this.getSnapshotVideoId(snap);
+    if (snap.media.imdbId !== anchor.imdbId || currentVideoId !== anchor.videoId) {
+      this.syncAnchor = null;
+      this.resetCatchupSpeed(1);
+      return;
+    }
+
+    const now = Date.now();
+    if (now - anchor.receivedAt > 12_000) {
+      this.syncAnchor = null;
+      this.resetCatchupSpeed(anchor.baseRate);
+      return;
+    }
+
+    if (anchor.paused || snap.paused) {
+      this.resetCatchupSpeed(anchor.baseRate);
+      anchor.postSeekPending = false;
+      anchor.lastObservedTime = snap.currentTime;
+      return;
+    }
+
+    // In shared-control mode, stop overriding if the local user manually scrubbed away
+    const canControl = this.state.isHost || !this.state.hostOnlyControl;
+    if (
+      canControl &&
+      now > this.suppressLocalPublishUntil &&
+      Math.abs(snap.currentTime - anchor.lastObservedTime) > 1.5
+    ) {
+      this.syncAnchor = null;
+      this.resetCatchupSpeed(anchor.baseRate);
+      return;
+    }
+
+    if (anchor.postSeekPending) {
+      const elapsedSinceSeek = now - anchor.postSeekStartedAt;
+      if (elapsedSinceSeek > 6500) {
+        anchor.postSeekPending = false;
+      } else if (snap.buffering || elapsedSinceSeek < 350) {
+        anchor.lastObservedTime = snap.currentTime;
+        return;
+      } else {
+        const playbackAdvancing =
+          snap.currentTime > anchor.postSeekTargetTime + 0.08 || elapsedSinceSeek >= 2000;
+        if (!playbackAdvancing) {
+          anchor.lastObservedTime = snap.currentTime;
+          return;
+        }
+        anchor.postSeekPending = false;
+        const expectedTime = computeExpectedPartyTime(
+          anchor.baseTimeSec,
+          false,
+          anchor.receivedAt,
+          anchor.baseRate,
+          now,
+        );
+        const decision = evaluatePartyDriftAction({
+          localTimeSec: snap.currentTime,
+          expectedTimeSec: expectedTime,
+          paused: false,
+          isHeartbeat: true,
+          baseRate: anchor.baseRate,
+          catchupActive: this.activeCatchupRate !== null,
+        });
+        if (decision.action === 'seek' && decision.targetTimeSec !== undefined) {
+          if (anchor.postSeekAttempts < 1) {
+            // One fast exact catchup jump (usually served from libmpv's in-RAM demuxer cache)
+            anchor.postSeekAttempts++;
+            this.resetCatchupSpeed(anchor.baseRate);
+            this.suppressLocalPublishUntil = now + 2000;
+            this.tracker.seek(decision.targetTimeSec, { exact: true });
+            this.lastBroadcastTime = decision.targetTimeSec;
+            anchor.postSeekPending = true;
+            anchor.postSeekStartedAt = now;
+            anchor.postSeekTargetTime = decision.targetTimeSec;
+          } else {
+            // Never loop seeks on slow connections — glide the remainder smoothly via speed
+            const fallbackRate =
+              decision.driftSec > 0 ? anchor.baseRate * 1.06 : anchor.baseRate * 0.94;
+            this.applyPlaybackRate(fallbackRate, anchor.baseRate);
+          }
+        } else if (decision.action === 'rate') {
+          this.applyPlaybackRate(decision.targetRate, anchor.baseRate);
+        } else {
+          this.applyPlaybackRate(anchor.baseRate, anchor.baseRate);
+        }
+      }
+      anchor.lastObservedTime = snap.currentTime;
+      return;
+    }
+
+    if (this.activeCatchupRate !== null && !snap.buffering) {
+      const expectedTime = computeExpectedPartyTime(
+        anchor.baseTimeSec,
+        false,
+        anchor.receivedAt,
+        anchor.baseRate,
+        now,
+      );
+      const decision = evaluatePartyDriftAction({
+        localTimeSec: snap.currentTime,
+        expectedTimeSec: expectedTime,
+        paused: false,
+        isHeartbeat: true,
+        baseRate: anchor.baseRate,
+        catchupActive: true,
+      });
+      if (decision.action === 'none') {
+        this.applyPlaybackRate(anchor.baseRate, anchor.baseRate);
+      } else if (decision.action === 'rate') {
+        this.applyPlaybackRate(decision.targetRate, anchor.baseRate);
+      }
+    }
+
+    anchor.lastObservedTime = snap.currentTime;
   }
 
   onPlaybackUpdate(snap: PlaybackSnapshot): void {
     if (this.state.status !== 'connected' || !this.state.roomCode) return;
 
     if (!snap.isPlayerRoute || !snap.media?.imdbId) {
+      this.syncAnchor = null;
+      this.lastObservedBuffering = false;
+      this.resetCatchupSpeed(1);
       if (this.lastBroadcastMediaKey) {
         this.lastBroadcastMediaKey = '';
         this.lastBroadcastPaused = null;
@@ -607,8 +812,14 @@ export class WatchPartyUI {
     // Apply any pending initial join/navigate sync as soon as the video finishes loading
     this.applyPendingRemoteSyncIfReady(snap);
 
+    // Compensate post-seek CDN buffering lag and release smooth speed catchup cleanly
+    this.maintainLiveSync(snap);
+
     const mediaKey = `${snap.media.imdbId}:${snap.media.season ?? ''}:${snap.media.episode ?? ''}`;
     const mediaChanged = mediaKey !== this.lastBroadcastMediaKey;
+    const wasBuffering = this.lastObservedBuffering;
+    const isBuffering = Boolean(snap.buffering);
+    this.lastObservedBuffering = isBuffering;
 
     // Guests in host-only mode still update local media state in main process (without broadcasting)
     // so WatchPartyService knows we're watching the same title and emits 'sync' instead of 'navigate'!
@@ -632,16 +843,24 @@ export class WatchPartyUI {
     }
 
     const pauseChanged = this.lastBroadcastPaused !== null && snap.paused !== this.lastBroadcastPaused;
-    const jumped = Math.abs(snap.currentTime - this.lastBroadcastTime) > 2.2;
-    const periodicHeartbeatDue = !snap.paused && Date.now() - this.lastBroadcastSentAt >= 8000;
+    const jumped = Math.abs(snap.currentTime - this.lastBroadcastTime) > 1.2;
+    const finishedBuffering = wasBuffering && !isBuffering && !snap.paused;
+    const periodicHeartbeatDue =
+      !snap.paused && !isBuffering && Date.now() - this.lastBroadcastSentAt >= 4000;
 
-    if (!mediaChanged && !pauseChanged && !jumped && !periodicHeartbeatDue) {
+    if (!mediaChanged && !pauseChanged && !jumped && !finishedBuffering && !periodicHeartbeatDue) {
       this.lastBroadcastTime = snap.currentTime;
       return;
     }
 
+    if (mediaChanged || pauseChanged || jumped) {
+      this.syncAnchor = null;
+      this.resetCatchupSpeed(1);
+    }
+
     const isHeartbeat = !mediaChanged && !pauseChanged && !jumped;
-    this.publishSnapshotNow(snap, !isHeartbeat, isHeartbeat);
+    const force = !isHeartbeat || finishedBuffering;
+    this.publishSnapshotNow(snap, force, isHeartbeat);
   }
 
   async joinRemotePlayback(): Promise<void> {
@@ -892,13 +1111,19 @@ export class WatchPartyUI {
 
     if (action.kind === 'sync') {
       const now = Date.now();
+      const baseRate =
+        typeof action.playbackRate === 'number' &&
+        Number.isFinite(action.playbackRate) &&
+        action.playbackRate > 0
+          ? action.playbackRate
+          : 1;
       const expectedTime =
         typeof action.timeSec === 'number'
           ? computeExpectedPartyTime(
               action.timeSec,
               Boolean(action.paused),
               action.sentAt ?? now,
-              action.playbackRate ?? 1,
+              baseRate,
               now,
             )
           : undefined;
@@ -907,6 +1132,7 @@ export class WatchPartyUI {
       if (this.pendingRemoteSync && expectedTime !== undefined) {
         this.pendingRemoteSync.timeSec = expectedTime;
         this.pendingRemoteSync.sentAt = now;
+        this.pendingRemoteSync.playbackRate = baseRate;
         if (typeof action.paused === 'boolean') {
           this.pendingRemoteSync.paused = action.paused;
         }
@@ -915,23 +1141,60 @@ export class WatchPartyUI {
       const snap = this.tracker.getSnapshot();
       if (!snap.isPlayerRoute) return;
 
-      const driftThreshold = action.isHeartbeat ? 1.6 : 0.65;
-      const needsSeek =
-        expectedTime !== undefined && Math.abs(snap.currentTime - expectedTime) > driftThreshold;
+      const targetPaused = typeof action.paused === 'boolean' ? action.paused : snap.paused;
       const needsPauseToggle = typeof action.paused === 'boolean' && snap.paused !== action.paused;
 
-      if (needsSeek || needsPauseToggle) {
-        this.suppressLocalPublishUntil = now + 2200;
-      }
-
-      if (needsSeek && expectedTime !== undefined) {
-        this.tracker.seek(expectedTime);
-        this.lastBroadcastTime = expectedTime;
-      }
-
       if (needsPauseToggle && typeof action.paused === 'boolean') {
+        this.suppressLocalPublishUntil = now + 2200;
         this.lastBroadcastPaused = action.paused;
         this.tracker.setPaused(action.paused);
+      }
+
+      if (expectedTime !== undefined) {
+        const decision = evaluatePartyDriftAction({
+          localTimeSec: snap.currentTime,
+          expectedTimeSec: expectedTime,
+          paused: targetPaused,
+          isHeartbeat: Boolean(action.isHeartbeat),
+          baseRate,
+          catchupActive: this.activeCatchupRate !== null,
+        });
+
+        const sameAnchorVideo =
+          this.syncAnchor !== null &&
+          this.syncAnchor.imdbId === (action.imdbId || snap.media?.imdbId || '') &&
+          this.syncAnchor.videoId === (action.videoId || this.getSnapshotVideoId(snap));
+        const nextPostSeekAttempts =
+          action.isHeartbeat && sameAnchorVideo ? this.syncAnchor!.postSeekAttempts : 0;
+
+        if (decision.action === 'seek' && decision.targetTimeSec !== undefined) {
+          this.resetCatchupSpeed(baseRate);
+          this.suppressLocalPublishUntil = now + 2200;
+          this.tracker.seek(decision.targetTimeSec, { exact: true });
+          this.lastBroadcastTime = decision.targetTimeSec;
+        } else if (decision.action === 'rate') {
+          this.applyPlaybackRate(decision.targetRate, baseRate);
+        } else {
+          this.applyPlaybackRate(baseRate, baseRate);
+        }
+
+        if (snap.media?.imdbId) {
+          this.syncAnchor = {
+            imdbId: action.imdbId || snap.media.imdbId,
+            videoId: action.videoId || this.getSnapshotVideoId(snap),
+            baseTimeSec: expectedTime,
+            receivedAt: now,
+            paused: targetPaused,
+            baseRate,
+            postSeekPending: decision.action === 'seek' && !targetPaused,
+            postSeekStartedAt: now,
+            postSeekTargetTime: decision.targetTimeSec ?? expectedTime,
+            postSeekAttempts: nextPostSeekAttempts,
+            lastObservedTime: decision.targetTimeSec ?? snap.currentTime,
+          };
+        }
+      } else if (targetPaused) {
+        this.resetCatchupSpeed(baseRate);
       }
 
       if (action.message) {
@@ -985,6 +1248,8 @@ export class WatchPartyUI {
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.clearDetailAutoClick();
     this.clearLaunchStuckTimer();
+    this.syncAnchor = null;
+    this.resetCatchupSpeed(1);
     setOverlaySlotVar('--se-party-offset', '0px');
     this.host.remove();
   }

@@ -12,6 +12,7 @@ import type {
   AppSettings,
   DebugDiagnosticsSnapshot,
   DebugLogSource,
+  DownloadItem,
   DownloadListResponse,
   EnhancedBridgeAPI,
   ExtensionKind,
@@ -94,6 +95,10 @@ export class EnhancedPanel {
   private debugPollTimer: number | null = null;
   private embeddedNudgeDelaySec = 0;
   private lastNudgeMediaKey = '';
+  private offlinePlayError = '';
+  private onPlayOfflineItem: ((item: DownloadItem) => Promise<{ ok: boolean; error?: string }>) | null =
+    null;
+  private onStopOfflineItem: (() => void) | null = null;
 
   private isOpen = false;
   private activeTab: PanelTab = 'now';
@@ -1292,6 +1297,25 @@ export class EnhancedPanel {
     this.onJoinRemotePlayback = cb;
   }
 
+  setOfflinePlaybackHandlers(handlers: {
+    onPlay: (item: DownloadItem) => Promise<{ ok: boolean; error?: string }>;
+    onStop: () => void;
+  }): void {
+    this.onPlayOfflineItem = handlers.onPlay;
+    this.onStopOfflineItem = handlers.onStop;
+  }
+
+  setActiveOfflineFilePath(filePath: string | null): void {
+    this.activeOfflineFilePath = filePath;
+    if (filePath) {
+      this.offlinePlayError = '';
+    }
+    this.updateFabSubtlety(this.tracker.getSnapshot());
+    if (this.isOpen && this.activeTab === 'downloads') {
+      this.renderTab();
+    }
+  }
+
   setWatchPartyState(state: WatchPartyState): void {
     this.watchPartyState = state;
     if (this.isOpen && this.activeTab === 'party') {
@@ -1458,6 +1482,7 @@ export class EnhancedPanel {
     this.drawer.classList.remove('open');
     this.modalEl.classList.remove('open');
     setOverlaySlotVar('--se-drawer-open', '0');
+    this.updateFabSubtlety(this.tracker.getSnapshot());
   }
 
   toggle(): void {
@@ -1473,7 +1498,7 @@ export class EnhancedPanel {
   }
 
   private updateFabSubtlety(snapshot: PlaybackSnapshot): void {
-    if (snapshot.isPlayerRoute && !snapshot.paused && !this.isOpen) {
+    if (((snapshot.isPlayerRoute && !snapshot.paused) || Boolean(this.activeOfflineFilePath)) && !this.isOpen) {
       this.fabBtn.classList.add('hidden-for-video');
     } else {
       this.fabBtn.classList.remove('hidden-for-video');
@@ -2554,6 +2579,11 @@ export class EnhancedPanel {
           </div>
         </div>
         <div class="section-meta se-mono" style="margin-bottom:14px; font-size:11px; word-break:break-all;">${escapeHtml(dl.directory || 'Default Videos folder')}</div>
+        ${
+          this.offlinePlayError
+            ? `<div style="margin-bottom:12px; padding:9px 11px; border-radius:var(--se-radius-sm); background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.34); color:var(--se-err-text); font-size:12px;">${escapeHtml(this.offlinePlayError)}</div>`
+            : ''
+        }
         ${itemsHtml}
       </div>
     `;
@@ -2566,7 +2596,13 @@ export class EnhancedPanel {
     });
     this.bodyEl.querySelector('[data-dl-stop-offline]')?.addEventListener('click', () => {
       this.activeOfflineFilePath = null;
-      void this.bridge.mpvStopLocalFile();
+      this.offlinePlayError = '';
+      if (this.onStopOfflineItem) {
+        this.onStopOfflineItem();
+      } else {
+        void this.bridge.mpvStopLocalFile();
+      }
+      this.updateFabSubtlety(this.tracker.getSnapshot());
       this.renderTab();
     });
 
@@ -2575,10 +2611,17 @@ export class EnhancedPanel {
         const id = btn.dataset.dlPlay;
         const item = this.downloadsState.items.find((i) => i.id === id);
         if (!item) return;
-        const res = await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
+        this.offlinePlayError = '';
+        const res = this.onPlayOfflineItem
+          ? await this.onPlayOfflineItem(item)
+          : await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
         if (res.ok) {
           this.activeOfflineFilePath = item.filePath;
           this.close();
+          this.updateFabSubtlety(this.tracker.getSnapshot());
+        } else {
+          this.offlinePlayError = res.error || 'Could not start offline playback.';
+          this.renderTab();
         }
       });
     }

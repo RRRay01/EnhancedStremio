@@ -54,9 +54,18 @@ const bridge: EnhancedBridgeAPI = {
 
   // Native libmpv player
   getMpvStatus: () => ipcRenderer.invoke('se:mpv:getStatus'),
-  mpvSeek: (seconds: number) => ipcRenderer.invoke('se:mpv:seek', seconds),
+  mpvSeek: (seconds: number, options?: { exact?: boolean }) =>
+    ipcRenderer.invoke('se:mpv:seek', seconds, options),
   mpvSetPaused: (paused: boolean) => ipcRenderer.invoke('se:mpv:setPaused', paused),
+  mpvSetSpeed: (rate: number) => ipcRenderer.invoke('se:mpv:setSpeed', rate),
   mpvSetSubDelay: (seconds: number) => ipcRenderer.invoke('se:mpv:setSubDelay', seconds),
+  mpvSetVolume: (volume: number) => ipcRenderer.invoke('se:mpv:setVolume', volume),
+  mpvSetMuted: (muted: boolean) => ipcRenderer.invoke('se:mpv:setMuted', muted),
+  mpvSetAudioTrack: (trackId: string | number) =>
+    ipcRenderer.invoke('se:mpv:setAudioTrack', trackId),
+  mpvSetSubtitleTrack: (trackId: string | number | 'no') =>
+    ipcRenderer.invoke('se:mpv:setSubtitleTrack', trackId),
+  mpvSetFullscreen: (fullscreen: boolean) => ipcRenderer.invoke('se:mpv:setFullscreen', fullscreen),
   mpvSetAnimeUpscale: (preset: AnimeUpscalePreset) =>
     ipcRenderer.invoke('se:mpv:setAnimeUpscale', preset),
   mpvSetSubtitleStylePreset: (preset: SubtitleStylePresetId) =>

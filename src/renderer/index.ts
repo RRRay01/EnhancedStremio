@@ -7,6 +7,7 @@ import { EnhancedPanel } from './enhancedPanel';
 import { HomeBoardRows } from './homeBoardRows';
 import { MoreLikeThisRow } from './moreLikeThisRow';
 import { NextEpisodeCard } from './nextEpisodeCard';
+import { OfflinePlayerOverlay } from './offlinePlayerOverlay';
 import { PlaybackTracker } from './playbackTracker';
 import { PluginRuntime } from './pluginRuntime';
 import { SkipOverlay } from './skipOverlay';
@@ -99,6 +100,17 @@ async function bootstrap(): Promise<void> {
   panel.setOnJoinRemotePlayback(() => {
     void watchPartyUI.joinRemotePlayback();
   });
+  const offlinePlayerOverlay = new OfflinePlayerOverlay(bridge, {
+    isPanelOpen: () => panelRef?.isPanelOpen() ?? false,
+    onOpenSettings: () => panel.open(),
+    onStateChanged: (activeFilePath) => {
+      panel.setActiveOfflineFilePath(activeFilePath);
+    },
+  });
+  panel.setOfflinePlaybackHandlers({
+    onPlay: (item) => offlinePlayerOverlay.playItem(item),
+    onStop: () => offlinePlayerOverlay.stop(true),
+  });
   const subtitleAssist = new SubtitleAssist(bridge, tracker, subtitleFixer, initialSettings);
   panelRef = panel;
 
@@ -171,6 +183,7 @@ async function bootstrap(): Promise<void> {
     homeBoardRows.mount();
     moreLikeThisRow.mount();
     watchPartyUI.mount();
+    offlinePlayerOverlay.mount();
     subtitleAssist.mount();
     void bridge.notifyRuntimeReady();
   };

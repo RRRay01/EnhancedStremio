@@ -26,6 +26,7 @@ import {
   generateRoomCode,
   normalizeRoomCode,
 } from '../shared/watchPartyCrypto';
+import { estimateRelayTransitSec } from '../shared/watchPartySync';
 
 const DEFAULT_MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -927,14 +928,14 @@ export class WatchPartyService {
         return;
       }
 
-      // Estimate one-way relay transit strictly from our own same-clock echo RTT (`latencyMs`).
+      // Estimate relay transit strictly from our own same-clock echo RTT (`latencyMs`).
       // Never subtract remote `pb.sentAt` from local `now`, because two PCs whose clocks differ
       // by 10-15s would jump ahead/behind by that offset whenever playing or resuming!
-      const halfRttSec = Math.min(1.2, Math.max(0.05, ((this.latencyMs ?? 140) / 2) / 1000));
+      const transitSec = estimateRelayTransitSec(this.latencyMs);
       const rate = Number.isFinite(pb.playbackRate) && pb.playbackRate > 0 ? pb.playbackRate : 1;
       const expectedTime = pb.paused
         ? Math.max(0, pb.timeSec)
-        : Math.max(0, pb.timeSec + halfRttSec * rate);
+        : Math.max(0, pb.timeSec + transitSec * rate);
       // Stamp with local `now` so any subsequent local buffering compensation is strictly same-clock.
       this.remotePlayback = { ...pb, timeSec: expectedTime, sentAt: now };
       this.suppressBroadcastUntil = now + 1500;

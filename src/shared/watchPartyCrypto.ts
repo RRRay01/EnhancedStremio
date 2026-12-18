@@ -95,18 +95,4 @@ export function decryptPartyMessage<T = unknown>(code: string, envelope: string)
   }
 }
 
-/**
- * Computes the drift-compensated target playback timestamp for a remote state message.
- */
-export function computeExpectedPartyTime(
-  remoteTimeSec: number,
-  paused: boolean,
-  sentAtMs: number,
-  playbackRate = 1,
-  nowMs = Date.now(),
-): number {
-  if (paused) return Math.max(0, remoteTimeSec);
-  const elapsedSec = Math.max(0, Math.min(15, (nowMs - sentAtMs) / 1000));
-  const rate = Number.isFinite(playbackRate) && playbackRate > 0 ? playbackRate : 1;
-  return Math.max(0, remoteTimeSec + elapsedSec * rate);
-}
+export { computeExpectedPartyTime } from './watchPartySync';

@@ -6,6 +6,7 @@ import { getSubtitlePreset } from '../shared/subtitlePresets';
 import type {
   AnimeUpscalePreset,
   MpvChapter,
+  MpvMediaTrack,
   MpvPlaybackState,
   MpvRuntimeStatus,
   ProbedSubtitleTrack,
@@ -873,6 +874,7 @@ export class MpvController {
   private retriedDirectFallback = false;
   private videoReadyEmitted = false;
   private hasActiveFile = false;
+  private isLocalFilePlayback = false;
   private verboseLogging = false;
   private assFontSizePercent = 100;
   private assStylingActive = false;
@@ -899,6 +901,8 @@ export class MpvController {
   private cachedAudioCodec: string | undefined;
   private cachedHwdec: string | undefined;
   private cachedMediaMetaTracksRaw: string | null = null;
+  private cachedAudioTracks: MpvMediaTrack[] = [];
+  private cachedSubTracks: MpvMediaTrack[] = [];
   private learnedTracksForUrl: string | null = null;
   private lastPlaybackState: MpvPlaybackState = {
     active: false,
@@ -1257,10 +1261,16 @@ export class MpvController {
     }
   }
 
-  seekTo(seconds: number): void {
+  seekTo(seconds: number, options?: { exact?: boolean }): void {
     if (!this.ctx || !Number.isFinite(seconds)) return;
     const clamped = Math.max(0, seconds);
-    this.seekCoalescer.schedule(clamped);
+    if (options?.exact) {
+      this.seekCoalescer.cancel();
+      this.runCommandAsync(['seek', clamped.toFixed(3), 'absolute+exact']);
+      this.startFastSeekPolling();
+    } else {
+      this.seekCoalescer.schedule(clamped);
+    }
     this.emitShellSignal('mpv-prop-change', {
       name: 'time-pos',
       data: clamped,
@@ -1271,6 +1281,15 @@ export class MpvController {
     if (!this.ctx) return;
     this.setPropString('pause', paused ? 'yes' : 'no');
     this.pollObservedProperties(true);
+  }
+
+  setSpeed(rate: number): void {
+    if (!this.ctx || !Number.isFinite(rate)) return;
+    const clamped = Math.max(0.5, Math.min(2.0, rate));
+    const normalized = Math.round(clamped * 1000) / 1000;
+    const formatted = normalized === 1 ? '1' : normalized.toFixed(3);
+    this.setPropString('speed', formatted);
+    this.lastEmittedRaw.set('speed', formatted);
   }
 
   setSubDelay(seconds: number): void {
@@ -1595,6 +1614,7 @@ export class MpvController {
 
           this.seekCoalescer.cancel();
           this.stopFastSeekPolling();
+          this.isLocalFilePlayback = false;
           this.loadId++;
           this.loadStartedAt = Date.now();
           this.usedDirectCdnUrl = false;
@@ -1680,10 +1700,12 @@ export class MpvController {
           this.lastSelectedSid = null;
           this.retriedDirectFallback = false;
           this.hasActiveFile = false;
+          this.isLocalFilePlayback = false;
           this.videoReadyEmitted = false;
           this.lastEmittedRaw.clear();
           this.resetCachedFileMeta();
           this.resetSubDelayToZero('stop');
+          this.setPropString('speed', '1');
           this.publishPlaybackState({
             active: false,
             playing: false,
@@ -1691,7 +1713,9 @@ export class MpvController {
             buffering: false,
             currentTime: 0,
             duration: 0,
+            speed: 1,
             chapters: [],
+            isLocalFile: false,
           });
         } else {
           this.diag('shell', 'debug', `mpv-command ${cmdName}`, cmdArgs.slice(1).join(' '));
@@ -2052,6 +2076,7 @@ export class MpvController {
         }
 
         this.hasActiveFile = false;
+        this.isLocalFilePlayback = false;
         this.videoReadyEmitted = false;
         this.activePlaylistEntryId = null;
         this.diag(
@@ -2071,6 +2096,7 @@ export class MpvController {
           currentTime: 0,
           duration: 0,
           chapters: [],
+          isLocalFile: false,
         });
       }
     }
@@ -2112,6 +2138,8 @@ export class MpvController {
     this.cachedAudioCodec = undefined;
     this.cachedHwdec = undefined;
     this.cachedMediaMetaTracksRaw = null;
+    this.cachedAudioTracks = [];
+    this.cachedSubTracks = [];
     this.learnedTracksForUrl = null;
   }
 
@@ -2151,10 +2179,17 @@ export class MpvController {
       const pauseRaw = this.lastEmittedRaw.get('pause') ?? this.getPropString('pause');
       const cacheRaw =
         this.lastEmittedRaw.get('paused-for-cache') ?? this.getPropString('paused-for-cache');
-      const chaptersRaw = this.lastEmittedRaw.get('chapter-list') ?? null;
-      const vpRaw = this.lastEmittedRaw.get('video-params') ?? null;
-      const tracksRaw = this.lastEmittedRaw.get('track-list') ?? null;
-      const pathRaw = this.lastEmittedRaw.get('path') ?? null;
+      const chaptersRaw =
+        this.lastEmittedRaw.get('chapter-list') ??
+        (this.isLocalFilePlayback ? this.getPropString('chapter-list') : null);
+      const vpRaw =
+        this.lastEmittedRaw.get('video-params') ??
+        (this.isLocalFilePlayback ? this.getPropString('video-params') : null);
+      const tracksRaw =
+        this.lastEmittedRaw.get('track-list') ??
+        (this.isLocalFilePlayback ? this.getPropString('track-list') : null);
+      const pathRaw =
+        this.lastEmittedRaw.get('path') ?? (this.isLocalFilePlayback ? this.activeMediaUrl : null);
 
       const currentTime = timeRaw ? Number(timeRaw) : 0;
       const duration = durRaw ? Number(durRaw) : 0;
@@ -2197,6 +2232,8 @@ export class MpvController {
 
       if (tracksRaw !== this.cachedMediaMetaTracksRaw) {
         this.cachedMediaMetaTracksRaw = tracksRaw;
+        this.cachedAudioTracks = [];
+        this.cachedSubTracks = [];
         this.cachedAudioCodec = this.getPropString('audio-codec-name') ?? undefined;
         if (!this.cachedVideoCodec) {
           this.cachedVideoCodec = this.getPropString('video-codec') ?? undefined;
@@ -2204,24 +2241,77 @@ export class MpvController {
         if (!this.cachedHwdec) {
           this.cachedHwdec = this.getPropString('hwdec-current') ?? undefined;
         }
-        if (
-          tracksRaw &&
-          this.activeRawUrl &&
-          this.learnedTracksForUrl !== this.activeRawUrl &&
-          this.callbacks.onEmbeddedTracksDiscovered
-        ) {
+        if (tracksRaw) {
           try {
             const parsedTracks = JSON.parse(tracksRaw);
-            const extracted = extractEmbeddedSubtitleTracksFromMpvTrackList(parsedTracks);
-            if (extracted.ready) {
-              this.learnedTracksForUrl = this.activeRawUrl;
-              this.callbacks.onEmbeddedTracksDiscovered(this.activeRawUrl, extracted.tracks);
+            if (Array.isArray(parsedTracks)) {
+              for (const rawEntry of parsedTracks) {
+                if (!rawEntry || typeof rawEntry !== 'object') continue;
+                const t = rawEntry as Record<string, unknown>;
+                const id = typeof t.id === 'number' ? t.id : Number(t.id);
+                if (!Number.isFinite(id)) continue;
+                const rawType = t.type;
+                if (rawType === 'audio' || rawType === 'sub') {
+                  const rawLang = typeof t.lang === 'string' ? t.lang : undefined;
+                  const rawTitle = typeof t.title === 'string' ? t.title : undefined;
+                  const normLang =
+                    rawType === 'sub'
+                      ? normalizeSubtitleLanguageCode(rawLang, rawTitle)
+                      : rawLang;
+                  const trackInfo: MpvMediaTrack = {
+                    id,
+                    type: rawType,
+                    lang: normLang && normLang !== 'und' ? normLang : rawLang,
+                    title: rawTitle,
+                    codec: typeof t.codec === 'string' ? t.codec : undefined,
+                    selected: Boolean(t.selected),
+                    external: Boolean(t.external),
+                  };
+                  if (rawType === 'audio') {
+                    this.cachedAudioTracks.push(trackInfo);
+                  } else {
+                    this.cachedSubTracks.push(trackInfo);
+                  }
+                }
+              }
+            }
+            if (
+              this.activeRawUrl &&
+              this.learnedTracksForUrl !== this.activeRawUrl &&
+              this.callbacks.onEmbeddedTracksDiscovered
+            ) {
+              const extracted = extractEmbeddedSubtitleTracksFromMpvTrackList(parsedTracks);
+              if (extracted.ready) {
+                this.learnedTracksForUrl = this.activeRawUrl;
+                this.callbacks.onEmbeddedTracksDiscovered(this.activeRawUrl, extracted.tracks);
+              }
             }
           } catch {
             // Ignore malformed track-list JSON
           }
         }
       }
+
+      let volume: number | undefined;
+      let muted: boolean | undefined;
+      let subDelay: number | undefined;
+      if (this.isLocalFilePlayback) {
+        const volRaw = this.getPropString('volume');
+        const muteRaw = this.getPropString('mute');
+        const delayRaw = this.getPropString('sub-delay');
+        const parsedVol = volRaw !== null ? Number(volRaw) : NaN;
+        if (Number.isFinite(parsedVol)) volume = Math.round(parsedVol);
+        muted = muteRaw === 'yes' || muteRaw === 'true';
+        const parsedDelay = delayRaw !== null ? Number(delayRaw) : NaN;
+        if (Number.isFinite(parsedDelay)) subDelay = Math.round(parsedDelay * 100) / 100;
+      }
+
+      const speedRaw = this.lastEmittedRaw.get('speed');
+      const parsedSpeed = speedRaw !== undefined && speedRaw !== null ? Number(speedRaw) : NaN;
+      const speed =
+        Number.isFinite(parsedSpeed) && parsedSpeed > 0
+          ? Math.round(parsedSpeed * 1000) / 1000
+          : 1;
 
       const nextState: MpvPlaybackState = {
         active: true,
@@ -2230,6 +2320,7 @@ export class MpvController {
         buffering,
         currentTime: Number.isFinite(currentTime) ? currentTime : 0,
         duration: Number.isFinite(duration) ? duration : 0,
+        speed,
         videoCodec: this.cachedVideoCodec,
         audioCodec: this.cachedAudioCodec,
         hwdec: this.cachedHwdec,
@@ -2237,16 +2328,26 @@ export class MpvController {
         height: this.cachedHeight,
         chapters: this.cachedChapters,
         path: pathRaw ?? undefined,
+        isLocalFile: this.isLocalFilePlayback,
+        ...(this.isLocalFilePlayback
+          ? {
+              volume,
+              muted,
+              subDelay,
+              audioTracks: this.cachedAudioTracks,
+              subTracks: this.cachedSubTracks,
+            }
+          : {}),
       };
       this.publishPlaybackState(nextState, forceEmitPlayback);
     }
   }
 
   private publishPlaybackState(state: MpvPlaybackState, force = false): void {
-    // Round currentTime to 0.2s for diffing so we don't spam identical snapshots
+    // Round currentTime to 0.1s for diffing so Watch Party stays tightly synced without spamming IPC
     const key = JSON.stringify({
       ...state,
-      currentTime: Math.round(state.currentTime * 5) / 5,
+      currentTime: Math.round(state.currentTime * 10) / 10,
     });
     if (!force && key === this.lastPlaybackJson) return;
     this.lastPlaybackJson = key;
@@ -2361,6 +2462,40 @@ export class MpvController {
     return { ok: true, sid };
   }
 
+  setVolume(volume: number): void {
+    if (!this.ctx || !this.bindings || !Number.isFinite(volume)) return;
+    const clamped = Math.max(0, Math.min(150, Math.round(volume)));
+    this.setPropString('volume', String(clamped));
+    if (clamped > 0) {
+      this.setPropString('mute', 'no');
+    }
+    this.pollObservedProperties(true);
+  }
+
+  setMuted(muted: boolean): void {
+    if (!this.ctx || !this.bindings) return;
+    this.setPropString('mute', muted ? 'yes' : 'no');
+    this.pollObservedProperties(true);
+  }
+
+  setAudioTrack(trackId: string | number): void {
+    if (!this.ctx || !this.bindings || !this.hasActiveFile) return;
+    const raw = String(trackId).trim();
+    if (!/^(?:auto|no|\d+)$/.test(raw)) return;
+    this.setPropString('aid', raw);
+    this.cachedMediaMetaTracksRaw = null;
+    this.pollObservedProperties(true);
+  }
+
+  setSubtitleTrack(trackId: string | number | 'no'): void {
+    if (!this.ctx || !this.bindings || !this.hasActiveFile) return;
+    const raw = String(trackId).trim();
+    if (!/^(?:auto|no|\d+)$/.test(raw)) return;
+    this.setPropString('sid', raw);
+    this.cachedMediaMetaTracksRaw = null;
+    this.pollObservedProperties(true);
+  }
+
   playLocalFile(
     filePath: string,
     subtitlePaths: string[] = [],
@@ -2389,7 +2524,10 @@ export class MpvController {
     this.stopFastSeekPolling();
     this.hideHostOccluders();
     this.hasActiveFile = true;
+    this.isLocalFilePlayback = true;
     this.videoReadyEmitted = false;
+    this.loadId++;
+    this.loadStartedAt = Date.now();
     this.lastLoadMs = 0;
     this.activeRawUrl = null;
     this.activeLoadArgs = null;
@@ -2403,14 +2541,32 @@ export class MpvController {
     this.resetCachedFileMeta();
     this.pendingLocalSubtitlePaths = validatedSubs;
     this.resetSubDelayToZero('playLocalFile');
+    this.setPropString('vid', 'auto');
     this.setPropString('pause', 'no');
     const rc = this.runCommand(['loadfile', validatedMedia, 'replace']);
     if (rc < 0) {
       this.hasActiveFile = false;
+      this.isLocalFilePlayback = false;
       this.pendingLocalSubtitlePaths = [];
       return { ok: false, error: `libmpv loadfile failed (${rc}).` };
     }
     this.activeMediaUrl = validatedMedia;
+    this.applyActiveSubtitlePresetProps();
+    this.startFastStartupPolling();
+    this.publishPlaybackState(
+      {
+        active: true,
+        playing: true,
+        paused: false,
+        buffering: false,
+        currentTime: 0,
+        duration: 0,
+        chapters: [],
+        path: validatedMedia,
+        isLocalFile: true,
+      },
+      true,
+    );
     return { ok: true };
   }
 
@@ -2421,6 +2577,7 @@ export class MpvController {
     this.stopFastSeekPolling();
     this.runCommand(['stop']);
     this.hasActiveFile = false;
+    this.isLocalFilePlayback = false;
     this.videoReadyEmitted = false;
     this.activeMediaUrl = null;
     this.activeRawUrl = null;
@@ -2442,6 +2599,7 @@ export class MpvController {
         currentTime: 0,
         duration: 0,
         chapters: [],
+        isLocalFile: false,
       },
       true,
     );

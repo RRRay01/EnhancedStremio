@@ -27,6 +27,16 @@ export interface MpvChapter {
   time: number;
 }
 
+export interface MpvMediaTrack {
+  id: number;
+  type: 'audio' | 'sub';
+  lang?: string;
+  title?: string;
+  codec?: string;
+  selected?: boolean;
+  external?: boolean;
+}
+
 export interface MpvPlaybackState {
   active: boolean;
   playing: boolean;
@@ -41,6 +51,13 @@ export interface MpvPlaybackState {
   height?: number;
   chapters: MpvChapter[];
   path?: string;
+  isLocalFile?: boolean;
+  volume?: number;
+  muted?: boolean;
+  subDelay?: number;
+  speed?: number;
+  audioTracks?: MpvMediaTrack[];
+  subTracks?: MpvMediaTrack[];
 }
 
 export interface MpvRuntimeStatus {
@@ -61,6 +78,8 @@ export interface PlaybackSnapshot {
   isPlayerRoute: boolean;
   playing: boolean;
   paused: boolean;
+  buffering?: boolean;
+  playbackRate?: number;
   currentTime: number;
   duration: number;
   media: MediaContext | null;
@@ -740,9 +759,15 @@ export interface EnhancedBridgeAPI {
   quitAndInstallUpdate(): Promise<void>;
   // Native libmpv player
   getMpvStatus(): Promise<MpvRuntimeStatus>;
-  mpvSeek(seconds: number): Promise<void>;
+  mpvSeek(seconds: number, options?: { exact?: boolean }): Promise<void>;
   mpvSetPaused(paused: boolean): Promise<void>;
+  mpvSetSpeed(rate: number): Promise<void>;
   mpvSetSubDelay(seconds: number): Promise<void>;
+  mpvSetVolume(volume: number): Promise<void>;
+  mpvSetMuted(muted: boolean): Promise<void>;
+  mpvSetAudioTrack(trackId: string | number): Promise<void>;
+  mpvSetSubtitleTrack(trackId: string | number | 'no'): Promise<void>;
+  mpvSetFullscreen(fullscreen: boolean): Promise<boolean>;
   mpvSetAnimeUpscale(preset: AnimeUpscalePreset): Promise<{ ok: boolean; preset: AnimeUpscalePreset }>;
   mpvSetSubtitleStylePreset(preset: SubtitleStylePresetId): Promise<void>;
   mpvPlayLocalFile(filePath: string, subtitlePaths?: string[]): Promise<{ ok: boolean; error?: string }>;

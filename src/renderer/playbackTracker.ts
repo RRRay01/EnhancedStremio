@@ -37,6 +37,8 @@ export class PlaybackTracker {
   private currentTime = 0;
   private duration = 0;
   private paused = true;
+  private buffering = false;
+  private playbackRate = 1;
 
   private lastLookupKey = '';
   private lastHash = '';
@@ -99,10 +101,15 @@ export class PlaybackTracker {
     const prevTime = this.currentTime;
     const prevDur = this.duration;
     const prevPaused = this.paused;
+    const prevBuffering = this.buffering;
 
     this.currentTime = state.currentTime;
     this.duration = state.duration;
     this.paused = state.paused;
+    this.buffering = Boolean(state.buffering);
+    if (typeof state.speed === 'number' && Number.isFinite(state.speed) && state.speed > 0) {
+      this.playbackRate = state.speed;
+    }
 
     const chaptersChanged =
       state.chapters.length !== this.mpvChapters.length ||
@@ -124,7 +131,12 @@ export class PlaybackTracker {
     if (Math.abs(this.currentTime - prevTime) >= 0.05 || Math.abs(this.duration - prevDur) >= 0.5) {
       this.emit('timeupdate');
     }
-    if (this.paused !== prevPaused || chaptersChanged || durationJustLoaded) {
+    if (
+      this.paused !== prevPaused ||
+      this.buffering !== prevBuffering ||
+      chaptersChanged ||
+      durationJustLoaded
+    ) {
       this.emit('state');
     }
   }
@@ -147,6 +159,8 @@ export class PlaybackTracker {
       isPlayerRoute: this.isPlayerRoute,
       playing: this.isPlayerRoute && !this.paused && (mpvActive || this.videoEl !== null),
       paused: this.paused,
+      buffering: this.buffering,
+      playbackRate: this.playbackRate,
       currentTime: this.currentTime,
       duration: this.duration,
       media: this.media ? { ...this.media } : null,
@@ -167,14 +181,14 @@ export class PlaybackTracker {
     };
   }
 
-  seek(targetSeconds: number): boolean {
+  seek(targetSeconds: number, options?: { exact?: boolean }): boolean {
     if (!Number.isFinite(targetSeconds)) return false;
 
     if (this.mpvState?.active) {
       const max = this.duration > 0 ? this.duration - 0.25 : targetSeconds;
       const clamped = Math.max(0, Math.min(targetSeconds, max));
       this.currentTime = clamped;
-      void this.bridge.mpvSeek(clamped);
+      void this.bridge.mpvSeek(clamped, options?.exact ? { exact: true } : undefined);
       this.evaluateActiveSegment();
       this.emit('timeupdate');
       this.emit('state');
@@ -208,6 +222,21 @@ export class PlaybackTracker {
     } else {
       void video.play().catch(() => {});
     }
+    return true;
+  }
+
+  setPlaybackRate(rate: number): boolean {
+    if (!Number.isFinite(rate) || rate <= 0) return false;
+    const clamped = Math.round(Math.max(0.5, Math.min(2.0, rate)) * 1000) / 1000;
+    if (this.mpvState?.active) {
+      this.playbackRate = clamped;
+      void this.bridge.mpvSetSpeed(clamped);
+      return true;
+    }
+    const video = this.findActiveVideo();
+    if (!video) return false;
+    video.playbackRate = clamped;
+    this.playbackRate = clamped;
     return true;
   }
 
@@ -418,6 +447,8 @@ export class PlaybackTracker {
       this.videoEl.removeEventListener('seeked', this.onVideoTime);
       this.videoEl.removeEventListener('play', this.onVideoState);
       this.videoEl.removeEventListener('pause', this.onVideoState);
+      this.videoEl.removeEventListener('waiting', this.onVideoState);
+      this.videoEl.removeEventListener('playing', this.onVideoState);
       this.videoEl.removeEventListener('ended', this.onVideoState);
       this.videoEl.removeEventListener('loadedmetadata', this.onVideoDuration);
       this.videoEl.removeEventListener('durationchange', this.onVideoDuration);
@@ -431,6 +462,8 @@ export class PlaybackTracker {
       this.videoEl.addEventListener('seeked', this.onVideoTime);
       this.videoEl.addEventListener('play', this.onVideoState);
       this.videoEl.addEventListener('pause', this.onVideoState);
+      this.videoEl.addEventListener('waiting', this.onVideoState);
+      this.videoEl.addEventListener('playing', this.onVideoState);
       this.videoEl.addEventListener('ended', this.onVideoState);
       this.videoEl.addEventListener('loadedmetadata', this.onVideoDuration);
       this.videoEl.addEventListener('durationchange', this.onVideoDuration);
@@ -440,6 +473,8 @@ export class PlaybackTracker {
       this.currentTime = 0;
       this.duration = 0;
       this.paused = true;
+      this.buffering = false;
+      this.playbackRate = 1;
       this.activeSegment = null;
       this.emit('state');
     }
@@ -556,14 +591,23 @@ export class PlaybackTracker {
     const nextTime = Number.isFinite(this.videoEl.currentTime) ? this.videoEl.currentTime : 0;
     const nextDuration = Number.isFinite(this.videoEl.duration) ? this.videoEl.duration : 0;
     const nextPaused = this.videoEl.paused;
+    const nextBuffering = !nextPaused && this.videoEl.readyState < 3;
+    const nextRate =
+      Number.isFinite(this.videoEl.playbackRate) && this.videoEl.playbackRate > 0
+        ? this.videoEl.playbackRate
+        : 1;
 
     const timeChanged = Math.abs(nextTime - this.currentTime) >= 0.05;
     const metaChanged =
-      Math.abs(nextDuration - this.duration) >= 0.5 || nextPaused !== this.paused;
+      Math.abs(nextDuration - this.duration) >= 0.5 ||
+      nextPaused !== this.paused ||
+      nextBuffering !== this.buffering;
 
     this.currentTime = nextTime;
     this.duration = nextDuration;
     this.paused = nextPaused;
+    this.buffering = nextBuffering;
+    this.playbackRate = nextRate;
 
     this.evaluateActiveSegment();
 

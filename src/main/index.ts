@@ -738,9 +738,9 @@ function registerIpcHandlers(
     );
   });
 
-  ipcMain.handle('se:mpv:seek', (event, seconds: number) => {
+  ipcMain.handle('se:mpv:seek', (event, seconds: number, options?: { exact?: boolean }) => {
     assertMainWindowSender(event);
-    mpvController?.seekTo(seconds);
+    mpvController?.seekTo(seconds, options?.exact ? { exact: true } : undefined);
   });
 
   ipcMain.handle('se:mpv:setPaused', (event, paused: boolean) => {
@@ -748,9 +748,48 @@ function registerIpcHandlers(
     mpvController?.setPaused(Boolean(paused));
   });
 
+  ipcMain.handle('se:mpv:setSpeed', (event, rate: number) => {
+    assertMainWindowSender(event);
+    mpvController?.setSpeed(Number(rate));
+  });
+
   ipcMain.handle('se:mpv:setSubDelay', (event, seconds: number) => {
     assertMainWindowSender(event);
     mpvController?.setSubDelay(seconds);
+  });
+
+  ipcMain.handle('se:mpv:setVolume', (event, volume: number) => {
+    assertMainWindowSender(event);
+    mpvController?.setVolume(Number(volume));
+  });
+
+  ipcMain.handle('se:mpv:setMuted', (event, muted: boolean) => {
+    assertMainWindowSender(event);
+    mpvController?.setMuted(Boolean(muted));
+  });
+
+  ipcMain.handle('se:mpv:setAudioTrack', (event, trackId: string | number) => {
+    assertMainWindowSender(event);
+    mpvController?.setAudioTrack(trackId);
+  });
+
+  ipcMain.handle('se:mpv:setSubtitleTrack', (event, trackId: string | number | 'no') => {
+    assertMainWindowSender(event);
+    mpvController?.setSubtitleTrack(trackId);
+  });
+
+  ipcMain.handle('se:mpv:setFullscreen', (event, fullscreen: boolean) => {
+    assertMainWindowSender(event);
+    const targetWin =
+      shellWindow && !shellWindow.isDestroyed()
+        ? shellWindow
+        : mainWindow && !mainWindow.isDestroyed()
+          ? mainWindow
+          : null;
+    if (!targetWin) return false;
+    const next = Boolean(fullscreen);
+    targetWin.setFullScreen(next);
+    return targetWin.isFullScreen();
   });
 
   ipcMain.handle('se:mpv:setAnimeUpscale', (event, preset: AnimeUpscalePreset) => {
