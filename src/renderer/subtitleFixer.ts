@@ -57,9 +57,11 @@ export class SubtitleFixer {
   private readonly originalCueTimes = new WeakMap<VTTCue, { start: number; end: number }>();
   private lastCapturedExternalSubText: string | null = null;
   private lastCapturedExternalSubUrl: string | null = null;
+  private readonly capturedSubTextByUrl = new Map<string, string>();
   private readonly capturedAddonSubtitles = new Map<string, SubtitleTrackCandidate>();
   private readonly capturedSubUrlById = new Map<string, string>();
   private externalSubDelaySec = 0;
+  private hasRetimedMpvSub = false;
   private onExternalSubtitleCaptured?: (text: string) => void;
   private onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
   private onRequestCycleNextSub?: () => void;
@@ -1188,6 +1190,14 @@ export class SubtitleFixer {
     this.onExternalSubtitleCaptured = cb;
   }
 
+  getHasRetimedMpvSub(): boolean {
+    return this.hasRetimedMpvSub;
+  }
+
+  setHasRetimedMpvSub(active: boolean): void {
+    this.hasRetimedMpvSub = active;
+  }
+
   getExternalSubtitleDelaySec(): number {
     return this.externalSubDelaySec;
   }
@@ -1197,6 +1207,16 @@ export class SubtitleFixer {
    * so SubtitleSyncService can cross-correlate cue timestamps against the playing video.
    */
   getCapturedSubtitleText(): string | null {
+    const active = this.getActiveSelectedSubtitleInfo();
+    if (active?.kind === 'external') {
+      const activeUrl =
+        this.capturedSubUrlById.get(active.id) ||
+        (/^https?:\/\//i.test(active.id) ? active.id : '');
+      if (activeUrl) {
+        const cached = this.capturedSubTextByUrl.get(activeUrl);
+        if (cached && cached.length > 40) return cached;
+      }
+    }
     if (this.lastCapturedExternalSubText && this.lastCapturedExternalSubText.length > 40) {
       return this.lastCapturedExternalSubText;
     }
@@ -1716,22 +1736,55 @@ export class SubtitleFixer {
             .text()
             .then((text) => {
               const cueHits = text ? (text.match(/-->|^\s*Dialogue\s*:/gim)?.length ?? 0) : 0;
-              if (text && cueHits >= 5) {
-                fixer.lastCapturedExternalSubText = text;
-                if (/^https?:\/\//i.test(url)) {
-                  // Unwrap local Stremio subtitles.vtt?from=... proxy URL when present
-                  try {
-                    const parsed = new URL(url);
-                    const origFrom = parsed.searchParams.get('from');
-                    fixer.lastCapturedExternalSubUrl =
-                      origFrom && /^https?:\/\//i.test(origFrom) ? origFrom : url;
-                  } catch {
-                    fixer.lastCapturedExternalSubUrl = url;
-                  }
+              if (!text || cueHits < 5) return;
+
+              let resolvedUrl = url;
+              if (/^https?:\/\//i.test(url)) {
+                // Unwrap local Stremio subtitles.vtt?from=... proxy URL when present
+                try {
+                  const parsed = new URL(url);
+                  const origFrom = parsed.searchParams.get('from');
+                  resolvedUrl = origFrom && /^https?:\/\//i.test(origFrom) ? origFrom : url;
+                } catch {
+                  resolvedUrl = url;
                 }
-                fixer.externalSubDelaySec = 0;
-                fixer.onExternalSubtitleCaptured?.(text);
               }
+
+              // Always store in bounded URL-keyed cache so switching to this track later resolves immediately
+              fixer.capturedSubTextByUrl.set(resolvedUrl, text);
+              if (fixer.capturedSubTextByUrl.size > 20) {
+                const oldest = fixer.capturedSubTextByUrl.keys().next().value;
+                if (oldest !== undefined) fixer.capturedSubTextByUrl.delete(oldest);
+              }
+
+              // Do not clobber active embedded/retimed state or manual external delay on background prefetches
+              if (fixer.hasRetimedMpvSub) return;
+              const activeInfo = fixer.getActiveSelectedSubtitleInfo();
+              if (activeInfo?.kind === 'embedded') return;
+
+              if (activeInfo?.kind === 'external') {
+                const activeUrl =
+                  fixer.capturedSubUrlById.get(activeInfo.id) ||
+                  (/^https?:\/\//i.test(activeInfo.id) ? activeInfo.id : '');
+                const matchesActive =
+                  !activeUrl ||
+                  activeUrl === resolvedUrl ||
+                  activeUrl === url ||
+                  url.includes(encodeURIComponent(activeUrl));
+                if (!matchesActive) return;
+              }
+
+              const isDifferentTrack =
+                Boolean(fixer.lastCapturedExternalSubUrl) &&
+                fixer.lastCapturedExternalSubUrl !== resolvedUrl;
+              fixer.lastCapturedExternalSubText = text;
+              if (/^https?:\/\//i.test(resolvedUrl)) {
+                fixer.lastCapturedExternalSubUrl = resolvedUrl;
+              }
+              if (isDifferentTrack || activeInfo?.kind === 'external') {
+                fixer.externalSubDelaySec = 0;
+              }
+              fixer.onExternalSubtitleCaptured?.(text);
             })
             .catch(() => {});
         }

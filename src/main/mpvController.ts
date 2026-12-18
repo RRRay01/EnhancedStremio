@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { extname, join, resolve, sep } from 'node:path';
 import { getMpvSlangList, normalizeSubtitleLanguageCode } from '../shared/streamScorer';
 import { parseStrictEmbeddedTrackSid } from '../shared/subtitleDelayPolicy';
 import { getSubtitlePreset } from '../shared/subtitlePresets';
@@ -11,6 +11,225 @@ import type {
   ProbedSubtitleTrack,
   SubtitleStylePresetId,
 } from '../shared/types';
+
+const ALLOWED_SHELL_MPV_PROPS = new Set<string>([
+  // Playback
+  'pause',
+  'time-pos',
+  'percent-pos',
+  'speed',
+  'loop-file',
+  'loop-playlist',
+  'ab-loop-a',
+  'ab-loop-b',
+  'keep-open',
+  // Audio
+  'volume',
+  'mute',
+  'aid',
+  'audio-delay',
+  'alang',
+  'audio-channels',
+  'audio-spdif',
+  'audio-pitch-correction',
+  // Video
+  'vid',
+  'hwdec',
+  'video-aspect-override',
+  'video-rotate',
+  'video-zoom',
+  'video-pan-x',
+  'video-pan-y',
+  'deinterlace',
+  'brightness',
+  'contrast',
+  'saturation',
+  'gamma',
+  'hue',
+  'panscan',
+  // Subtitles
+  'sid',
+  'secondary-sid',
+  'slang',
+  'sub-visibility',
+  'sub-delay',
+  'sub-scale',
+  'sub-pos',
+  'sub-font',
+  'sub-font-size',
+  'sub-bold',
+  'sub-italic',
+  'sub-color',
+  'sub-back-color',
+  'sub-border-size',
+  'sub-border-color',
+  'sub-shadow-offset',
+  'sub-shadow-color',
+  'sub-margin-y',
+  'sub-margin-x',
+  'sub-align-x',
+  'sub-align-y',
+  'sub-ass-override',
+  'sub-ass-force-margins',
+  'sub-ass-scale-with-window',
+  'sub-use-margins',
+  'sub-fix-timing',
+  'sub-auto',
+  'sub-codepage',
+]);
+
+const ALLOWED_SHELL_MPV_COMMANDS = new Set<string>([
+  'loadfile',
+  'stop',
+  'seek',
+  'sub-add',
+  'sub-remove',
+  'sub-reload',
+  'playlist-clear',
+  'playlist-next',
+  'playlist-prev',
+  'cycle',
+  'frame-step',
+  'frame-back-step',
+]);
+
+const ALLOWED_LOADFILE_MODES = new Set<string>([
+  'replace',
+  'append',
+  'append-play',
+  'insert-next',
+  'insert-next-play',
+  'insert-at',
+  'insert-at-play',
+]);
+
+const ALLOWED_LOADFILE_OPTIONS = new Set<string>([
+  'start',
+  'end',
+  'pause',
+  'aid',
+  'sid',
+  'vid',
+  'sub-delay',
+  'audio-delay',
+  'speed',
+  'volume',
+  'mute',
+  'http-header-fields',
+  'user-agent',
+  'referrer',
+  'force-media-title',
+  'tls-verify',
+  'network-timeout',
+]);
+
+const ALLOWED_LOCAL_MEDIA_EXTS = new Set(['.mkv', '.mp4', '.webm', '.avi', '.mov', '.m4v']);
+const ALLOWED_LOCAL_SUB_EXTS = new Set(['.srt', '.vtt', '.ass', '.ssa', '.sub']);
+
+export function isAllowedShellMpvProperty(propName: string): boolean {
+  return ALLOWED_SHELL_MPV_PROPS.has(propName);
+}
+
+export function validateShellMpvCommand(cmdArgs: string[]): { ok: boolean; reason?: string } {
+  if (!Array.isArray(cmdArgs) || cmdArgs.length === 0) {
+    return { ok: false, reason: 'Empty command' };
+  }
+  const cmdName = cmdArgs[0];
+  if (!ALLOWED_SHELL_MPV_COMMANDS.has(cmdName)) {
+    return { ok: false, reason: `Blocked mpv command: ${cmdName}` };
+  }
+
+  if (cmdName === 'loadfile') {
+    const target = (cmdArgs[1] ?? '').trim();
+    if (!target || target.startsWith('-') || !/^https?:\/\//i.test(target)) {
+      return { ok: false, reason: 'loadfile requires an http(s) URL' };
+    }
+    try {
+      const parsed = new URL(target);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, reason: 'loadfile URL protocol not allowed' };
+      }
+    } catch {
+      return { ok: false, reason: 'Invalid loadfile URL' };
+    }
+    if (cmdArgs[2] && !ALLOWED_LOADFILE_MODES.has(cmdArgs[2])) {
+      return { ok: false, reason: `Unsupported loadfile mode: ${cmdArgs[2]}` };
+    }
+    // Validate optional per-file mpv option strings (cmdArgs[3] or cmdArgs[4] in mpv 0.38+ with index arg)
+    for (let i = 3; i < cmdArgs.length; i++) {
+      const arg = cmdArgs[i];
+      if (!arg) continue;
+      // mpv 0.38+ loadfile signature can have an integer insert index as arg[3]
+      if (i === 3 && /^-?\d+$/.test(arg)) continue;
+      const entries = arg.split(',');
+      for (const entry of entries) {
+        const eqIdx = entry.indexOf('=');
+        if (eqIdx <= 0) {
+          return { ok: false, reason: `Malformed loadfile option: ${entry}` };
+        }
+        const key = entry.slice(0, eqIdx).trim().toLowerCase();
+        if (!ALLOWED_LOADFILE_OPTIONS.has(key)) {
+          return { ok: false, reason: `Blocked loadfile option: ${key}` };
+        }
+      }
+    }
+    return { ok: true };
+  }
+
+  if (cmdName === 'sub-add') {
+    const target = (cmdArgs[1] ?? '').trim();
+    if (!target || target.startsWith('-') || !/^https?:\/\//i.test(target)) {
+      return { ok: false, reason: 'sub-add requires an http(s) URL' };
+    }
+    try {
+      const parsed = new URL(target);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, reason: 'sub-add URL protocol not allowed' };
+      }
+    } catch {
+      return { ok: false, reason: 'Invalid sub-add URL' };
+    }
+    return { ok: true };
+  }
+
+  if (cmdName === 'cycle') {
+    const prop = cmdArgs[1] ?? '';
+    if (!ALLOWED_SHELL_MPV_PROPS.has(prop)) {
+      return { ok: false, reason: `Blocked cycle property: ${prop}` };
+    }
+    return { ok: true };
+  }
+
+  return { ok: true };
+}
+
+export function validateLocalFileInDir(
+  filePath: string,
+  allowedDir: string,
+  allowedExts: ReadonlySet<string>,
+): string | null {
+  if (!filePath || !allowedDir || !existsSync(filePath) || !existsSync(allowedDir)) {
+    return null;
+  }
+  try {
+    const canonicalDir = realpathSync(resolve(allowedDir));
+    const canonicalFile = realpathSync(resolve(filePath));
+    const isWin = process.platform === 'win32';
+    const normDir = isWin ? canonicalDir.toLowerCase() : canonicalDir;
+    const normFile = isWin ? canonicalFile.toLowerCase() : canonicalFile;
+    const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
+    if (!normFile.startsWith(prefix)) {
+      return null;
+    }
+    const ext = extname(canonicalFile).toLowerCase();
+    if (!allowedExts.has(ext)) {
+      return null;
+    }
+    return canonicalFile;
+  } catch {
+    return null;
+  }
+}
 
 const ANIME4K_SHADER_CHAINS: Record<AnimeUpscalePreset, string[]> = {
   off: [],
@@ -1177,8 +1396,12 @@ export class MpvController {
         const propName = String(payload[0]);
         const propVal = payload[1];
 
-        // `vo` is already configured before mpv_initialize(); changing it at runtime causes errors
-        if (propName === 'vo') break;
+        // Enforce strict allowlist so remote web JS / plugins cannot set dangerous libmpv
+        // properties like `log-file`, `stream-record`, `script`, `input-ipc-server`, or `vo`.
+        if (!isAllowedShellMpvProperty(propName)) {
+          this.diag('shell', 'warn', `Blocked disallowed mpv-set-prop: ${propName}`);
+          break;
+        }
 
         if (propName === 'sub-ass-override') {
           this.assStylingActive = propVal === 'no';
@@ -1266,6 +1489,11 @@ export class MpvController {
       case 'mpv-command': {
         if (!Array.isArray(payload) || payload.length === 0) break;
         const cmdArgs = payload.map((item) => formatMpvPropertyArg(item));
+        const cmdCheck = validateShellMpvCommand(cmdArgs);
+        if (!cmdCheck.ok) {
+          this.diag('shell', 'warn', `Blocked disallowed mpv-command: ${cmdCheck.reason ?? cmdArgs[0]}`);
+          break;
+        }
         const cmdName = cmdArgs[0];
 
         if (cmdName === 'loadfile') {
@@ -1976,12 +2204,20 @@ export class MpvController {
     return { ok: true, sid };
   }
 
-  playLocalFile(filePath: string, subtitlePaths: string[] = []): { ok: boolean; error?: string } {
+  playLocalFile(
+    filePath: string,
+    subtitlePaths: string[] = [],
+    allowedDir?: string,
+  ): { ok: boolean; error?: string } {
     if (!this.ctx || !this.bindings) {
       return { ok: false, error: 'Native libmpv is not initialized.' };
     }
-    if (!filePath || !existsSync(filePath)) {
-      return { ok: false, error: 'Downloaded file not found on disk.' };
+    if (!allowedDir) {
+      return { ok: false, error: 'Offline downloads directory is not configured.' };
+    }
+    const validatedMedia = validateLocalFileInDir(filePath, allowedDir, ALLOWED_LOCAL_MEDIA_EXTS);
+    if (!validatedMedia) {
+      return { ok: false, error: 'Downloaded file not found or outside downloads directory.' };
     }
     this.hideHostOccluders();
     this.hasActiveFile = true;
@@ -1991,13 +2227,15 @@ export class MpvController {
     this.streamMode = undefined;
     this.resetSubDelayToZero('playLocalFile');
     this.setPropString('pause', 'no');
-    const rc = this.runCommand(['loadfile', filePath, 'replace']);
+    const rc = this.runCommand(['loadfile', validatedMedia, 'replace']);
     if (rc < 0) {
       return { ok: false, error: `libmpv loadfile failed (${rc}).` };
     }
+    this.activeMediaUrl = validatedMedia;
     for (const subPath of subtitlePaths) {
-      if (subPath && existsSync(subPath)) {
-        this.runCommand(['sub-add', subPath, 'select']);
+      const validatedSub = validateLocalFileInDir(subPath, allowedDir, ALLOWED_LOCAL_SUB_EXTS);
+      if (validatedSub) {
+        this.runCommand(['sub-add', validatedSub, 'select']);
       }
     }
     return { ok: true };
@@ -2012,9 +2250,30 @@ export class MpvController {
     this.resetSubDelayToZero('stopLocalFile');
   }
 
-  loadRetimedSubtitle(vttUrl: string, title = 'Enhanced Synced Sub'): { ok: boolean } {
+  loadRetimedSubtitle(
+    vttUrl: string,
+    title = 'Enhanced Synced Sub',
+    expectedPort?: number,
+  ): { ok: boolean } {
     if (!this.ctx || !this.bindings || !this.hasActiveFile) return { ok: false };
-    if (!/^http:\/\/127\.0\.0\.1:\d+\/sub\//i.test(vttUrl)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(vttUrl);
+    } catch {
+      return { ok: false };
+    }
+    if (
+      parsed.protocol !== 'http:' ||
+      parsed.hostname !== '127.0.0.1' ||
+      !parsed.pathname.startsWith('/sub/')
+    ) {
+      return { ok: false };
+    }
+    const urlPort = Number(parsed.port);
+    if (!Number.isInteger(urlPort) || urlPort <= 0) {
+      return { ok: false };
+    }
+    if (typeof expectedPort === 'number' && (expectedPort <= 0 || urlPort !== expectedPort)) {
       return { ok: false };
     }
     this.clearRetimedSubtitle();

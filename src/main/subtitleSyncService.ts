@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, realpathSync } from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { join } from 'node:path';
+import type { LookupFunction } from 'node:net';
+import { join, resolve, sep } from 'node:path';
+import { createSafeIpv4Lookup, validateOutboundHttpUrl } from './safeNet';
 import { gunzipSync, inflateSync } from 'node:zlib';
 import {
   buildRetimedVtt,
@@ -46,12 +48,63 @@ export function findLocalFfmpegPath(): string | null {
   return null;
 }
 
-const ipv4HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
-const ipv4HttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4 });
+const safeLookup = createSafeIpv4Lookup(false) as unknown as LookupFunction;
+const ipv4HttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16, family: 4, lookup: safeLookup });
+const ipv4HttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 16, family: 4, lookup: safeLookup });
 
 const PCM_SAMPLE_RATE = 8000;
 const PCM_FRAME_STEP_SEC = 0.05;
 const VOCAL_BAND_PCM_FILTER = 'highpass=f=220,lowpass=f=3400';
+
+/**
+ * Validates that an FFmpeg `-i` media input is either an `http:`/`https:` URL (never starting
+ * with `-`) or a canonical local file strictly inside the configured offline downloads directory.
+ */
+export function validateFfmpegMediaInput(
+  mediaUrl: string,
+  allowedLocalDir?: string,
+): { ok: true; input: string; isLocalFile: boolean } | { ok: false } {
+  const trimmed = typeof mediaUrl === 'string' ? mediaUrl.trim() : '';
+  if (!trimmed || trimmed.startsWith('-')) {
+    return { ok: false };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return { ok: true, input: trimmed, isLocalFile: false };
+      }
+    } catch {
+      return { ok: false };
+    }
+    return { ok: false };
+  }
+
+  // Reject explicit non-HTTP URI schemes (file:, concat:, subfile:, crypto:, data:, etc.)
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^[a-z]:[\\/]/i.test(trimmed)) {
+    return { ok: false };
+  }
+
+  if (!allowedLocalDir || !existsSync(trimmed) || !existsSync(allowedLocalDir)) {
+    return { ok: false };
+  }
+
+  try {
+    const canonicalDir = realpathSync(resolve(allowedLocalDir));
+    const canonicalFile = realpathSync(resolve(trimmed));
+    const isWin = process.platform === 'win32';
+    const normDir = isWin ? canonicalDir.toLowerCase() : canonicalDir;
+    const normFile = isWin ? canonicalFile.toLowerCase() : canonicalFile;
+    const prefix = normDir.endsWith(sep) ? normDir : `${normDir}${sep}`;
+    if (!normFile.startsWith(prefix)) {
+      return { ok: false };
+    }
+    return { ok: true, input: canonicalFile, isLocalFile: true };
+  } catch {
+    return { ok: false };
+  }
+}
 
 interface DecodedSubtitleFetch {
   text: string;
@@ -67,14 +120,8 @@ function fetchExternalSubtitleDecoded(
   redirectsLeft = 5,
 ): Promise<DecodedSubtitleFetch | null> {
   return new Promise((resolve) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      resolve(null);
-      return;
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const parsed = validateOutboundHttpUrl(rawUrl);
+    if (!parsed) {
       resolve(null);
       return;
     }
@@ -88,29 +135,33 @@ function fetchExternalSubtitleDecoded(
       resolve(val);
     };
 
-    const req = lib.request(
-      parsed,
-      {
-        method: 'GET',
-        agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
-        headers: {
-          'User-Agent': 'Stremio/5.0',
-          'Accept-Encoding': 'gzip, deflate',
+    let req: http.ClientRequest;
+    try {
+      req = lib.request(
+        parsed,
+        {
+          method: 'GET',
+          agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
+          headers: {
+            'User-Agent': 'Stremio/5.0',
+            'Accept-Encoding': 'gzip, deflate',
+          },
+          timeout: 8_000,
         },
-        timeout: 8_000,
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
-          res.resume();
-          try {
-            const nextUrl = new URL(res.headers.location, parsed).toString();
-            void fetchExternalSubtitleDecoded(nextUrl, redirectsLeft - 1).then(done);
-          } catch {
-            done(null);
+        (res) => {
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+            res.resume();
+            try {
+              const nextUrl = new URL(res.headers.location, parsed).toString();
+              void fetchExternalSubtitleDecoded(nextUrl, redirectsLeft - 1)
+                .then(done)
+                .catch(() => done(null));
+            } catch {
+              done(null);
+            }
+            return;
           }
-          return;
-        }
         if (status < 200 || status >= 300) {
           res.resume();
           done(null);
@@ -151,7 +202,11 @@ function fetchExternalSubtitleDecoded(
         });
         res.on('error', () => done(null));
       },
-    );
+      );
+    } catch {
+      done(null);
+      return;
+    }
 
     req.on('timeout', () => {
       req.destroy();
@@ -259,14 +314,8 @@ async function runFfmpegCapture(
 
 function fetchSubtitleAddonJson(rawUrl: string, timeoutMs = 2800): Promise<unknown | null> {
   return new Promise((resolve) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      resolve(null);
-      return;
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    const parsed = validateOutboundHttpUrl(rawUrl);
+    if (!parsed) {
       resolve(null);
       return;
     }
@@ -278,15 +327,17 @@ function fetchSubtitleAddonJson(rawUrl: string, timeoutMs = 2800): Promise<unkno
       settled = true;
       resolve(val);
     };
-    const req = lib.request(
-      parsed,
-      {
-        method: 'GET',
-        agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
-        headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip, deflate', 'User-Agent': 'Stremio/5.0' },
-        timeout: timeoutMs,
-      },
-      (res) => {
+    let req: http.ClientRequest;
+    try {
+      req = lib.request(
+        parsed,
+        {
+          method: 'GET',
+          agent: isHttps ? ipv4HttpsAgent : ipv4HttpAgent,
+          headers: { Accept: 'application/json', 'Accept-Encoding': 'gzip, deflate', 'User-Agent': 'Stremio/5.0' },
+          timeout: timeoutMs,
+        },
+        (res) => {
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
           res.resume();
@@ -320,7 +371,11 @@ function fetchSubtitleAddonJson(rawUrl: string, timeoutMs = 2800): Promise<unkno
         });
         res.on('error', () => done(null));
       },
-    );
+      );
+    } catch {
+      done(null);
+      return;
+    }
     req.on('timeout', () => {
       req.destroy();
       done(null);
@@ -369,8 +424,13 @@ export class SubtitleSyncService {
   constructor(
     private readonly getActiveMediaSource: () => ActiveSyncMediaSource,
     private readonly getSubtitleAddonEndpoints?: (type: 'movie' | 'series') => StreamAddonEndpoint[],
+    private readonly getAllowedDownloadDir?: () => string,
   ) {
     this.ffmpegPath = findLocalFfmpegPath();
+  }
+
+  getVttPort(): number {
+    return this.vttPort;
   }
 
   private trackChild(child: ChildProcess | null, mySeq: number): void {
@@ -407,15 +467,26 @@ export class SubtitleSyncService {
     if (this.vttServerStartPromise) return this.vttServerStartPromise;
 
     this.vttServerStartPromise = new Promise<number>((resolve, reject) => {
+      const expectedTokenBuf = Buffer.from(this.sessionToken, 'utf8');
       const srv = http.createServer((req, res) => {
         const reqPath = (req.url ?? '').split('?')[0];
-        const expectedPrefix = `/sub/${this.sessionToken}/`;
-        if (!reqPath.startsWith(expectedPrefix)) {
+        const parts = reqPath.split('/');
+        // Expected shape: /sub/<token>/<id>
+        if (parts.length !== 4 || parts[0] !== '' || parts[1] !== 'sub') {
           res.writeHead(404);
           res.end();
           return;
         }
-        const id = reqPath.slice(expectedPrefix.length);
+        const providedTokenBuf = Buffer.from(parts[2], 'utf8');
+        if (
+          providedTokenBuf.length !== expectedTokenBuf.length ||
+          !timingSafeEqual(providedTokenBuf, expectedTokenBuf)
+        ) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const id = parts[3];
         const content = this.servedVtts.get(id);
         if (!content) {
           res.writeHead(404);
@@ -424,7 +495,6 @@ export class SubtitleSyncService {
         }
         res.writeHead(200, {
           'Content-Type': 'text/vtt; charset=utf-8',
-          'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-store',
         });
         res.end(content, 'utf8');
@@ -495,6 +565,12 @@ export class SubtitleSyncService {
   ): Promise<MultiWindowRef | null> {
     if (!this.ffmpegPath || mySeq !== this.runSeq) return null;
 
+    const validatedInput = validateFfmpegMediaInput(mediaUrl, this.getAllowedDownloadDir?.());
+    if (!validatedInput.ok) return null;
+    const protocolWhitelist = validatedInput.isLocalFile
+      ? 'file,http,https,tcp,tls,crypto'
+      : 'http,https,tcp,tls,crypto';
+
     if (useEmbeddedSub) {
       const extracted = await runFfmpegCapture(
         this.ffmpegPath,
@@ -502,11 +578,13 @@ export class SubtitleSyncService {
           '-nostdin',
           '-loglevel',
           'error',
+          '-protocol_whitelist',
+          protocolWhitelist,
           '-ss',
           String(startSec),
           '-copyts',
           '-i',
-          mediaUrl,
+          validatedInput.input,
           '-t',
           String(windowDurationSec),
           '-vn',
@@ -541,10 +619,12 @@ export class SubtitleSyncService {
         '-nostdin',
         '-loglevel',
         'error',
+        '-protocol_whitelist',
+        protocolWhitelist,
         '-ss',
         String(startSec),
         '-i',
-        mediaUrl,
+        validatedInput.input,
         '-t',
         String(windowDurationSec),
         '-vn',

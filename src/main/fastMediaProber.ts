@@ -4,6 +4,7 @@ import https from 'node:https';
 import net from 'node:net';
 import type { LookupFunction } from 'node:net';
 import type { ProbedSubtitleTrack } from '../shared/types';
+import { isLoopbackAllowedForTests, isPrivateOrReservedIp, validateOutboundHttpUrl } from './safeNet';
 
 // Matroska EBML Element IDs
 const EBML_ID_HEADER = 0x1a45dfa3;
@@ -115,6 +116,51 @@ export const cachedIpv4Lookup: LookupFunction = (hostname, options, callback) =>
   resolveIpv4PreferredCached(hostname).then(
     ({ address, family }) => deliver(null, address, family),
     (err: NodeJS.ErrnoException) => deliver(err),
+  );
+};
+
+/**
+ * SSRF-hardened variant of `cachedIpv4Lookup` that rejects loopback, RFC 1918 private,
+ * link-local, multicast, and unspecified resolved IP addresses.
+ */
+export const safeCachedIpv4Lookup: LookupFunction = (hostname, options, callback) => {
+  const wantsAll = typeof options === 'object' && options !== null && options.all === true;
+  const cb = callback as unknown as (
+    e: NodeJS.ErrnoException | null,
+    a?: string | dns.LookupAddress[],
+    f?: number,
+  ) => void;
+
+  const deliverChecked = (err: NodeJS.ErrnoException | null, address?: string, family = 4) => {
+    if (err || !address) {
+      cb(err ?? new Error(`DNS lookup failed for ${hostname}`));
+      return;
+    }
+    if (isPrivateOrReservedIp(address) && !(isLoopbackAllowedForTests() && (address === '127.0.0.1' || address === '::1'))) {
+      const blocked = new Error(
+        `Blocked outbound request to private/loopback IP (${address})`,
+      ) as NodeJS.ErrnoException;
+      blocked.code = 'EACCES';
+      cb(blocked);
+      return;
+    }
+    if (wantsAll) {
+      cb(null, [{ address, family }]);
+    } else {
+      cb(null, address, family);
+    }
+  };
+
+  const cleanHost = hostname.trim().replace(/^\[|\]$/g, '');
+  const ipVersion = net.isIP(cleanHost);
+  if (ipVersion !== 0) {
+    process.nextTick(() => deliverChecked(null, cleanHost, ipVersion));
+    return;
+  }
+
+  resolveIpv4PreferredCached(cleanHost).then(
+    ({ address, family }) => deliverChecked(null, address, family),
+    (err: NodeJS.ErrnoException) => deliverChecked(err),
   );
 };
 
@@ -667,7 +713,7 @@ export class FastMediaProber {
     keepAliveMsecs: 15_000,
     maxSockets: 64,
     maxFreeSockets: 32,
-    lookup: cachedIpv4Lookup,
+    lookup: safeCachedIpv4Lookup,
   });
 
   private readonly httpsAgent = new https.Agent({
@@ -675,7 +721,7 @@ export class FastMediaProber {
     keepAliveMsecs: 15_000,
     maxSockets: 64,
     maxFreeSockets: 32,
-    lookup: cachedIpv4Lookup,
+    lookup: safeCachedIpv4Lookup,
   });
 
   private fetchRangeIncremental(
@@ -693,10 +739,8 @@ export class FastMediaProber {
     }
 
     return new Promise((resolve) => {
-      let parsed: URL;
-      try {
-        parsed = new URL(rawUrl);
-      } catch {
+      const parsed = validateOutboundHttpUrl(rawUrl);
+      if (!parsed) {
         resolve(null);
         return;
       }
@@ -705,46 +749,52 @@ export class FastMediaProber {
       const mod = isHttps ? https : http;
       const maxLen = Math.max(1, end - start + 1);
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let onAbort: (() => void) | null = null;
       const done = (result: { buffer: Buffer; finalUrl: string; totalSize?: number } | null) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
+        if (timer) clearTimeout(timer);
+        if (onAbort) signal?.removeEventListener('abort', onAbort);
         resolve(result);
       };
 
-      const req = mod.request(
-        parsed,
-        {
-          method: 'GET',
-          agent: isHttps ? this.httpsAgent : this.httpAgent,
-          headers: {
-            Range: `bytes=${start}-${end}`,
-            'User-Agent': 'StremioEnhanced/1.5',
-            Accept: '*/*',
+      let req: http.ClientRequest;
+      try {
+        req = mod.request(
+          parsed,
+          {
+            method: 'GET',
+            agent: isHttps ? this.httpsAgent : this.httpAgent,
+            headers: {
+              Range: `bytes=${start}-${end}`,
+              'User-Agent': 'StremioEnhanced/1.5',
+              Accept: '*/*',
+            },
           },
-        },
-        (res) => {
-          const status = res.statusCode ?? 0;
-          if (status >= 300 && status < 400 && res.headers.location) {
-            res.resume();
-            try {
-              const nextUrl = new URL(res.headers.location, parsed).toString();
-              void this.fetchRangeIncremental(
-                nextUrl,
-                start,
-                end,
-                timeoutMs,
-                signal,
-                shouldStopEarly,
-                redirectDepth + 1,
-                statusOut,
-              ).then(done);
-            } catch {
-              done(null);
+          (res) => {
+            const status = res.statusCode ?? 0;
+            if (status >= 300 && status < 400 && res.headers.location) {
+              res.resume();
+              try {
+                const nextUrl = new URL(res.headers.location, parsed).toString();
+                void this.fetchRangeIncremental(
+                  nextUrl,
+                  start,
+                  end,
+                  timeoutMs,
+                  signal,
+                  shouldStopEarly,
+                  redirectDepth + 1,
+                  statusOut,
+                )
+                  .then(done)
+                  .catch(() => done(null));
+              } catch {
+                done(null);
+              }
+              return;
             }
-            return;
-          }
 
           if (status !== 200 && status !== 206) {
             if (statusOut) statusOut.httpStatus = status;
@@ -814,15 +864,19 @@ export class FastMediaProber {
             }
           });
         },
-      );
+        );
+      } catch {
+        done(null);
+        return;
+      }
 
-      const onAbort = () => {
+      onAbort = () => {
         req.destroy();
         done(null);
       };
       signal?.addEventListener('abort', onAbort, { once: true });
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         req.destroy();
         done(null);
       }, timeoutMs);

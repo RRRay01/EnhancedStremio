@@ -111,7 +111,6 @@ export class SubtitleAssist {
   private cachedBatchResult: SubtitleBatchVerifyResponse | null = null;
   private popoverOpen = false;
   private activeVerifiedTrackId = '';
-  private hasRetimedMpvSub = false;
 
   private quickSyncOpen = false;
   private currentDelaySec = 0;
@@ -570,7 +569,7 @@ export class SubtitleAssist {
   }
 
   private clearRetimedAndResetDelay(): void {
-    this.hasRetimedMpvSub = false;
+    this.subtitleFixer.setHasRetimedMpvSub(false);
     this.currentDelaySec = 0;
     this.lastSyncedCueStartSec = null;
     this.subtitleFixer.setExternalSubtitleDelaySec(0);
@@ -765,7 +764,7 @@ export class SubtitleAssist {
       this.clearRetimedAndResetDelay();
       if (
         this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id) &&
-        !this.hasRetimedMpvSub
+        !this.subtitleFixer.getHasRetimedMpvSub()
       ) {
         return true;
       }
@@ -792,7 +791,7 @@ export class SubtitleAssist {
           return;
         }
         const externalHijacked =
-          this.subtitleFixer.hasActiveExternalSubtitle() || this.hasRetimedMpvSub;
+          this.subtitleFixer.hasActiveExternalSubtitle() || this.subtitleFixer.getHasRetimedMpvSub();
         const clearedToNone =
           this.subtitleFixer.hasKnownSelectionState() &&
           this.subtitleFixer.getActiveSelectedSubtitleInfo() === null;
@@ -911,7 +910,7 @@ export class SubtitleAssist {
         return;
       }
       if (res.ok) {
-        this.hasRetimedMpvSub = true;
+        this.subtitleFixer.setHasRetimedMpvSub(true);
         this.subtitleFixer.disableExternalStremioSubtitle();
       }
       if (!candidate.retimedVttUrl && candidate.offsetSec !== 0) {
@@ -923,7 +922,7 @@ export class SubtitleAssist {
       }
     } else {
       await this.bridge.mpvClearRetimedSub();
-      this.hasRetimedMpvSub = false;
+      this.subtitleFixer.setHasRetimedMpvSub(false);
       if (isStaleAutoApply()) return;
       // Keep libmpv sub-delay clean at 0 when Stremio's external overlay handles delay
       void this.bridge.mpvSetSubDelay(0);
@@ -1167,7 +1166,7 @@ export class SubtitleAssist {
     const activeInfo = this.subtitleFixer.getActiveSelectedSubtitleInfo();
     const action = resolveSubtitleDelayAction({
       activeSubKind: activeInfo?.kind ?? 'none',
-      hasRetimedMpvSub: this.hasRetimedMpvSub,
+      hasRetimedMpvSub: this.subtitleFixer.getHasRetimedMpvSub(),
       requestedDelaySec: nextDelaySec,
       isReset: nextDelaySec === 0,
     });

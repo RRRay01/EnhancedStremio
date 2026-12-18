@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { extractEmbeddedSubtitleTracksFromMpvTrackList } from '../src/main/mpvController';
+import { setAllowLoopbackForTests } from '../src/main/safeNet';
 import { SettingsStore } from '../src/main/settingsStore';
 import { planHintFirstProbeQueue, StreamPickerService } from '../src/main/streamPickerService';
 import type { StremioDataService } from '../src/main/stremioDataService';
@@ -46,6 +47,7 @@ describe('StreamPickerService TorBox & Debrid slot safety', () => {
   const mkvEng = buildMinimalMkvWithSub('eng', 'S_TEXT/UTF8');
 
   beforeEach(async () => {
+    setAllowLoopbackForTests(true);
     tempDir = mkdtempSync(join(tmpdir(), 'se-slot-safety-'));
     addonStreams = [];
     mediaRequests = [];
@@ -97,6 +99,7 @@ describe('StreamPickerService TorBox & Debrid slot safety', () => {
   });
 
   afterEach(async () => {
+    setAllowLoopbackForTests(false);
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(tempDir, { recursive: true, force: true });
   });

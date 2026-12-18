@@ -1370,10 +1370,13 @@ export class EnhancedPanel {
         if (res.retimedVttUrl) {
           const loaded = await this.bridge.mpvLoadRetimedSub(res.retimedVttUrl, 'Enhanced Synced');
           if (loaded.ok) {
+            this.embeddedNudgeDelaySec = 0;
+            this.subtitleFixer?.setHasRetimedMpvSub(true);
             this.subtitleFixer?.disableExternalStremioSubtitle();
           }
         } else {
           void this.bridge.mpvClearRetimedSub();
+          this.subtitleFixer?.setHasRetimedMpvSub(false);
           void this.bridge.mpvSetSubDelay(0);
           const appliedViaStremio = this.subtitleFixer?.setExternalSubtitleDelaySec(res.offsetSec);
           if (!appliedViaStremio) {
@@ -2047,13 +2050,14 @@ export class EnhancedPanel {
       btn.addEventListener('click', () => {
         const delta = Number(btn.dataset.subNudge || 0);
         const activeKind = this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind ?? 'none';
+        const hasRetimed = Boolean(this.subtitleFixer?.getHasRetimedMpvSub());
         const cur =
-          activeKind === 'embedded'
+          activeKind === 'embedded' || hasRetimed
             ? this.embeddedNudgeDelaySec
             : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
         const action = resolveSubtitleDelayAction({
           activeSubKind: activeKind,
-          hasRetimedMpvSub: false,
+          hasRetimedMpvSub: hasRetimed,
           requestedDelaySec: cur + delta,
           isReset: false,
         });
@@ -2062,7 +2066,7 @@ export class EnhancedPanel {
           appliedViaStremio = Boolean(this.subtitleFixer?.setExternalSubtitleDelaySec(action.delaySec));
         }
         if (action.applyMpvSubDelay || (action.fallbackToMpvIfExternalUnapplied && !appliedViaStremio)) {
-          if (activeKind === 'embedded') {
+          if (activeKind === 'embedded' || hasRetimed) {
             this.embeddedNudgeDelaySec = action.delaySec;
           }
           void this.bridge.mpvSetSubDelay(action.delaySec);

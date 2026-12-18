@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { setAllowLoopbackForTests } from '../src/main/safeNet';
 import { findLocalFfmpegPath, SubtitleSyncService } from '../src/main/subtitleSyncService';
 
 function fmtSrt(sec: number): string {
@@ -22,6 +23,8 @@ function buildSrt(cues: Array<{ start: number; end: number; text: string }>): st
 }
 
 describe('SubtitleSyncService.verifyBatch', () => {
+  beforeEach(() => setAllowLoopbackForTests(true));
+  afterEach(() => setAllowLoopbackForTests(false));
   it('fetches 4 candidates in parallel, collapses duplicates, filters junk, repairs CP1256, and serves retimed VTT', async () => {
     const ffmpeg = findLocalFfmpegPath();
     if (!ffmpeg) return;
@@ -95,13 +98,17 @@ describe('SubtitleSyncService.verifyBatch', () => {
     const addr = server.address() as { port: number };
     const base = `http://127.0.0.1:${addr.port}`;
 
-    const service = new SubtitleSyncService(() => ({
-      mediaUrl: mkvPath,
-      hasEmbeddedSubs: true,
-      embeddedSubStreamIndex: 0,
-      currentTimeSec: 25,
-      durationSec: 100,
-    }));
+    const service = new SubtitleSyncService(
+      () => ({
+        mediaUrl: mkvPath,
+        hasEmbeddedSubs: true,
+        embeddedSubStreamIndex: 0,
+        currentTimeSec: 25,
+        durationSec: 100,
+      }),
+      undefined,
+      () => dir,
+    );
 
     try {
       const res = await service.verifyBatch({

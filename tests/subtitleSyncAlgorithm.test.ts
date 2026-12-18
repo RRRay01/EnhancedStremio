@@ -4,6 +4,7 @@ import * as http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { setAllowLoopbackForTests } from '../src/main/safeNet';
 import { findLocalFfmpegPath, SubtitleSyncService } from '../src/main/subtitleSyncService';
 import {
   computeMultiWindowSync,
@@ -175,15 +176,20 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
     const addr = server.address();
     const port = typeof addr === 'object' && addr ? addr.port : 0;
 
+    setAllowLoopbackForTests(true);
     try {
-      const service = new SubtitleSyncService(() => ({
-        mediaUrl: mkvPath,
-        hasEmbeddedSubs: true,
-        embeddedSubStreamIndex: 0,
-        externalSubUrl: `http://127.0.0.1:${port}/external.srt`,
-        selectedSubIsEmbedded: false,
-        currentTimeSec: 25,
-      }));
+      const service = new SubtitleSyncService(
+        () => ({
+          mediaUrl: mkvPath,
+          hasEmbeddedSubs: true,
+          embeddedSubStreamIndex: 0,
+          externalSubUrl: `http://127.0.0.1:${port}/external.srt`,
+          selectedSubIsEmbedded: false,
+          currentTimeSec: 25,
+        }),
+        undefined,
+        () => dir,
+      );
 
       // Pass empty subtitleText just like libmpv mode does!
       const res = await service.autoSync({ subtitleText: '', currentTimeSec: 25 });
@@ -191,6 +197,7 @@ Dialogue: 0,0:00:09.00,0:00:11.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10
       expect(res.method).toBe('embedded-reference');
       expect(Math.abs(res.offsetSec - 2.4)).toBeLessThanOrEqual(0.1);
     } finally {
+      setAllowLoopbackForTests(false);
       server.close();
       rmSync(dir, { recursive: true, force: true });
     }

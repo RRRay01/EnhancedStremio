@@ -705,7 +705,8 @@ function registerIpcHandlers(
     'se:mpv:playLocalFile',
     (event, filePath: string, subtitlePaths?: string[]) => {
       assertMainWindowSender(event);
-      return mpvController?.playLocalFile(filePath, subtitlePaths) ?? {
+      const allowedDir = downloadService?.getDownloadDirectory();
+      return mpvController?.playLocalFile(filePath, subtitlePaths, allowedDir) ?? {
         ok: false,
         error: 'Native libmpv is unavailable.',
       };
@@ -925,7 +926,8 @@ function registerIpcHandlers(
 
   ipcMain.handle('se:mpv:loadRetimedSub', (event, vttUrl: string, title?: string) => {
     assertMainWindowSender(event);
-    return mpvController?.loadRetimedSubtitle(vttUrl, title) ?? { ok: false };
+    const expectedPort = subtitleSyncService?.getVttPort() ?? 0;
+    return mpvController?.loadRetimedSubtitle(vttUrl, title, expectedPort) ?? { ok: false };
   });
 
   ipcMain.handle('se:mpv:clearRetimedSub', (event) => {
@@ -1663,6 +1665,7 @@ app.whenReady().then(async () => {
       return mpvController?.getActiveMediaInfo() ?? { mediaUrl: null, hasEmbeddedSubs: false };
     },
     (type) => stremioDataService.getSubtitleAddonEndpoints(type),
+    () => downloadService?.getDownloadDirectory() ?? '',
   );
   watchPartyService = new WatchPartyService({
     onStateChanged: (state) => {

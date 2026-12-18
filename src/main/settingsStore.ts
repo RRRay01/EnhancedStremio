@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
   DEFAULT_APP_SETTINGS,
@@ -264,11 +265,16 @@ export class SettingsStore {
   private saveToDisk(): void {
     mkdirSync(dirname(this.filePath), { recursive: true });
     const serialized = JSON.stringify(this.settings, null, 2);
-    const tmpPath = `${this.filePath}.tmp`;
+    const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
     try {
       writeFileSync(tmpPath, serialized, 'utf8');
       renameSync(tmpPath, this.filePath);
     } catch {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup error
+      }
       writeFileSync(this.filePath, serialized, 'utf8');
     }
   }

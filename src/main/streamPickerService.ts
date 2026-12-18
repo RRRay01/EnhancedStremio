@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
@@ -26,7 +26,9 @@ import {
   cachedIpv4Lookup,
   FastMediaProber,
   parseSubtitleTracksFromHeaderBuffer,
+  safeCachedIpv4Lookup,
 } from './fastMediaProber';
+import { validateOutboundHttpUrl } from './safeNet';
 import type { LocalStreamProxy } from './localStreamProxy';
 import type { SettingsStore } from './settingsStore';
 import type { StreamAddonEndpoint, StremioDataService } from './stremioDataService';
@@ -196,6 +198,127 @@ export function planHintFirstProbeQueue(
   };
 }
 
+/**
+ * Merges late-arriving ranked candidates into the unvisited tail (`probeQueue.slice(cursor)`)
+ * of an active probe queue so Tier-1 explicit subtitle streams from slower addons can displace
+ * lower-tier unvisited candidates even when `probeQueue.length === effectiveCap`.
+ */
+export function mergeLateProbeCandidates(
+  probeQueue: ProbePlanTask[],
+  cursor: number,
+  rankedList: RankedStream[],
+  options: {
+    effectiveCap: number;
+    stopAfterVerifiedCount: number;
+    autoProbeTopStreams: boolean;
+    probeTop: boolean;
+    probeCachedTorBox: boolean;
+    alreadyProbedIds: ReadonlyMap<string, ProbedSubtitleTrack[]>;
+  },
+): void {
+  const visitedCount = Math.min(cursor, probeQueue.length);
+  const remainingTotal = Math.max(0, options.effectiveCap - visitedCount);
+  if (remainingTotal <= 0) return;
+
+  const stopTarget = Math.max(1, Math.min(3, Math.round(options.stopAfterVerifiedCount || 1)));
+  const torboxCap = Math.min(options.effectiveCap, Math.max(3, stopTarget + 2));
+  const debridCap = Math.min(options.effectiveCap, Math.max(4, stopTarget + 3));
+
+  const visitedKeys = new Set<string>();
+  let visitedTorBox = 0;
+  let visitedDebrid = 0;
+  let visitedTorrent = 0;
+  for (let i = 0; i < visitedCount; i++) {
+    const t = probeQueue[i];
+    visitedKeys.add(toContentProbeCacheKey(t.item.stream, t.item.id));
+    if (t.allowTorrent) visitedTorrent++;
+    else if (t.policy === 'torbox-hint-only') visitedTorBox++;
+    else if (t.policy === 'debrid-throttled') visitedDebrid++;
+  }
+
+  // Deduplicate combined unvisited tail + newly eligible candidates by content key
+  const candidateByKey = new Map<string, ProbePlanTask>();
+  for (let i = visitedCount; i < probeQueue.length; i++) {
+    const t = probeQueue[i];
+    const key = toContentProbeCacheKey(t.item.stream, t.item.id);
+    if (visitedKeys.has(key) || options.alreadyProbedIds.has(t.item.id)) continue;
+    candidateByKey.set(key, t);
+  }
+
+  for (const item of rankedList) {
+    const key = toContentProbeCacheKey(item.stream, item.id);
+    if (visitedKeys.has(key) || options.alreadyProbedIds.has(item.id)) continue;
+
+    const hintTier: SubHintTier = item.subHintTier ?? 'none';
+    let candidate: ProbePlanTask | null = null;
+
+    if (
+      item.stream.url &&
+      /^https?:\/\//i.test(item.stream.url) &&
+      (options.autoProbeTopStreams || options.probeTop)
+    ) {
+      const policy = classifyStreamProbePolicy(item.stream);
+      if (policy === 'skip-uncached') continue;
+      if (!item.isHealthy) continue;
+      if (policy === 'torbox-hint-only') {
+        if (!options.probeCachedTorBox || !item.isCachedDebrid || item.isUncachedDebrid) continue;
+        if (hintTier === 'none') continue;
+      }
+      candidate = { item, allowTorrent: false, policy, hintTier };
+    } else if (options.probeTop && item.stream.infoHash) {
+      if (!item.isHealthy) continue;
+      candidate = { item, allowTorrent: true, policy: 'direct-fast', hintTier };
+    }
+
+    if (!candidate) continue;
+    const prev = candidateByKey.get(key);
+    if (!prev) {
+      candidateByKey.set(key, candidate);
+    } else {
+      const tierDiff = HINT_TIER_ORDER[candidate.hintTier] - HINT_TIER_ORDER[prev.hintTier];
+      if (tierDiff < 0 || (tierDiff === 0 && candidate.item.score > prev.item.score)) {
+        candidateByKey.set(key, candidate);
+      }
+    }
+  }
+
+  const combined = Array.from(candidateByKey.values()).sort((a, b) => {
+    const tierDiff = HINT_TIER_ORDER[a.hintTier] - HINT_TIER_ORDER[b.hintTier];
+    if (tierDiff !== 0) return tierDiff;
+    return b.item.score - a.item.score;
+  });
+
+  const reselected: ProbePlanTask[] = [];
+  let torboxCount = visitedTorBox;
+  let debridCount = visitedDebrid;
+  let torrentCount = visitedTorrent;
+
+  for (const task of combined) {
+    if (reselected.length >= remainingTotal) break;
+    if (task.allowTorrent) {
+      if (torrentCount >= 4) continue;
+      torrentCount++;
+      reselected.push(task);
+      continue;
+    }
+    if (task.policy === 'torbox-hint-only') {
+      if (torboxCount >= torboxCap) continue;
+      torboxCount++;
+      reselected.push(task);
+      continue;
+    }
+    if (task.policy === 'debrid-throttled') {
+      if (debridCount >= debridCap) continue;
+      debridCount++;
+      reselected.push(task);
+      continue;
+    }
+    reselected.push(task);
+  }
+
+  probeQueue.splice(visitedCount, probeQueue.length - visitedCount, ...reselected);
+}
+
 function isCircuitBreakerHttpStatus(status: number | undefined): boolean {
   if (typeof status !== 'number') return false;
   return status === 403 || status === 429 || status >= 500;
@@ -238,70 +361,90 @@ const addonHttpAgent = new http.Agent({
   keepAliveMsecs: 15_000,
   maxSockets: 32,
   maxFreeSockets: 16,
-  lookup: cachedIpv4Lookup,
+  lookup: safeCachedIpv4Lookup,
 });
 const addonHttpsAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 15_000,
   maxSockets: 32,
   maxFreeSockets: 16,
+  lookup: safeCachedIpv4Lookup,
+});
+const localServerHttpAgent = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 8,
+  maxFreeSockets: 4,
   lookup: cachedIpv4Lookup,
 });
 
 /**
  * IPv4-only keep-alive JSON fetcher (bypasses ISP IPv6 blackholes that stall Node fetch()).
+ * Validates URLs and blocks loopback/private/link-local IPs unless `allowLocalStreamingServer` is true.
  */
 function fetchJsonIpv4<T>(
   rawUrl: string,
   timeoutMs: number,
   externalSignal?: AbortSignal,
   redirectDepth = 0,
+  allowLocalStreamingServer = false,
 ): Promise<T | null> {
   if (externalSignal?.aborted || redirectDepth > 4) return Promise.resolve(null);
 
   return new Promise((resolve) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
+    const parsed = validateOutboundHttpUrl(rawUrl, { allowLocalStreamingServer });
+    if (!parsed) {
       resolve(null);
       return;
     }
 
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
+    const useLocalAgent = !isHttps && allowLocalStreamingServer && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let onAbort: (() => void) | null = null;
     const done = (val: T | null) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onAbort);
+      if (timer) clearTimeout(timer);
+      if (onAbort) externalSignal?.removeEventListener('abort', onAbort);
       resolve(val);
     };
 
-    const req = mod.request(
-      parsed,
-      {
-        method: 'GET',
-        agent: isHttps ? addonHttpsAgent : addonHttpAgent,
-        headers: {
-          Accept: 'application/json',
-          'Accept-Encoding': 'gzip, deflate, br',
-          'User-Agent': 'StremioEnhanced/1.3',
+    let req: http.ClientRequest;
+    try {
+      req = mod.request(
+        parsed,
+        {
+          method: 'GET',
+          agent: isHttps ? addonHttpsAgent : useLocalAgent ? localServerHttpAgent : addonHttpAgent,
+          headers: {
+            Accept: 'application/json',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'User-Agent': 'StremioEnhanced/1.3',
+          },
         },
-      },
-      (res) => {
-        const status = res.statusCode ?? 0;
-        if (status >= 300 && status < 400 && res.headers.location) {
-          res.resume();
-          try {
-            const nextUrl = new URL(res.headers.location, parsed).toString();
-            void fetchJsonIpv4<T>(nextUrl, timeoutMs, externalSignal, redirectDepth + 1).then(done);
-          } catch {
-            done(null);
+        (res) => {
+          const status = res.statusCode ?? 0;
+          if (status >= 300 && status < 400 && res.headers.location) {
+            res.resume();
+            try {
+              const nextUrl = new URL(res.headers.location, parsed).toString();
+              void fetchJsonIpv4<T>(
+                nextUrl,
+                timeoutMs,
+                externalSignal,
+                redirectDepth + 1,
+                allowLocalStreamingServer,
+              )
+                .then(done)
+                .catch(() => done(null));
+            } catch {
+              done(null);
+            }
+            return;
           }
-          return;
-        }
         if (status < 200 || status >= 300) {
           res.resume();
           done(null);
@@ -338,15 +481,19 @@ function fetchJsonIpv4<T>(
         });
         res.on('error', () => done(null));
       },
-    );
+      );
+    } catch {
+      done(null);
+      return;
+    }
 
-    const onAbort = () => {
+    onAbort = () => {
       req.destroy();
       done(null);
     };
     externalSignal?.addEventListener('abort', onAbort, { once: true });
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       req.destroy();
       done(null);
     }, timeoutMs);
@@ -356,14 +503,17 @@ function fetchJsonIpv4<T>(
   });
 }
 
+interface SharedInFlightProbe {
+  promise: Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }>;
+  controller: AbortController;
+  activeCallers: number;
+}
+
 export class StreamPickerService {
   private readonly probeCachePath: string;
   private readonly diskProbeCache = new Map<string, ProbedSubtitleTrack[]>();
   private readonly probedSubtitles = new Map<string, ProbedSubtitleTrack[]>();
-  private readonly inFlightProbes = new Map<
-    string,
-    Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }>
-  >();
+  private readonly inFlightProbes = new Map<string, SharedInFlightProbe>();
   private readonly streamListCache = new Map<string, CachedAddonStreams>();
   private readonly recentStreamByUrl = new Map<string, StremioStreamRaw>();
   private readonly fastProber = new FastMediaProber();
@@ -450,15 +600,22 @@ export class StreamPickerService {
   }
 
   private saveProbeCacheSync(): void {
+    let tmpPath = '';
     try {
       this.saveCacheDirty = false;
       mkdirSync(join(this.probeCachePath, '..'), { recursive: true });
       const entries = this.trimProbeCaches();
-      const tmpPath = `${this.probeCachePath}.tmp`;
+      tmpPath = `${this.probeCachePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
       writeFileSync(tmpPath, JSON.stringify(Object.fromEntries(entries)), 'utf8');
       renameSync(tmpPath, this.probeCachePath);
     } catch {
-      // Ignore write failures
+      if (tmpPath) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup error
+        }
+      }
     }
   }
 
@@ -471,12 +628,12 @@ export class StreamPickerService {
       this.saveCacheDirty = false;
       const entries = this.trimProbeCaches();
       const serialized = JSON.stringify(Object.fromEntries(entries));
-      const tmpPath = `${this.probeCachePath}.tmp`;
+      const tmpPath = `${this.probeCachePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
       void mkdir(join(this.probeCachePath, '..'), { recursive: true })
         .then(() => writeFile(tmpPath, serialized, 'utf8'))
         .then(() => rename(tmpPath, this.probeCachePath))
         .catch(() => {
-          // Ignore async write failures
+          void unlink(tmpPath).catch(() => {});
         });
     }, 350);
   }
@@ -718,16 +875,53 @@ export class StreamPickerService {
   ): Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }> {
     const existing = this.lookupCachedProbe(stream, streamId);
     if (existing) return { tracks: existing };
+    if (probeSignal.aborted) return { tracks: null };
 
     const contentKey = toContentProbeCacheKey(stream, streamId);
-    const pending = this.inFlightProbes.get(contentKey);
-    if (pending) {
-      const shared = await pending;
-      if (shared.tracks) {
-        this.probedSubtitles.set(streamId, shared.tracks);
-      }
-      return shared;
+
+    const attachCallerToShared = (
+      entry: SharedInFlightProbe,
+    ): Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }> => {
+      entry.activeCallers++;
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (res: { tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }) => {
+          if (settled) return;
+          settled = true;
+          probeSignal.removeEventListener('abort', onCallerAbort);
+          resolve(res);
+        };
+        const onCallerAbort = () => {
+          entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+          if (entry.activeCallers === 0) {
+            entry.controller.abort();
+          }
+          finish({ tracks: null });
+        };
+        if (probeSignal.aborted) {
+          onCallerAbort();
+          return;
+        }
+        probeSignal.addEventListener('abort', onCallerAbort, { once: true });
+        void entry.promise.then(
+          (shared) => {
+            if (!settled && shared.tracks) {
+              this.probedSubtitles.set(streamId, shared.tracks);
+            }
+            finish(shared);
+          },
+          () => finish({ tracks: null }),
+        );
+      });
+    };
+
+    const existingShared = this.inFlightProbes.get(contentKey);
+    if (existingShared) {
+      return attachCallerToShared(existingShared);
     }
+
+    const sharedController = new AbortController();
+    const sharedSignal = sharedController.signal;
 
     const work = (async (): Promise<{ tracks: ProbedSubtitleTrack[] | null; httpStatus?: number }> => {
       let mediaUrl: string | null = null;
@@ -750,18 +944,18 @@ export class StreamPickerService {
       } else if (stream.infoHash && allowTorrentStart) {
         const hash = stream.infoHash.toLowerCase();
         const idx = typeof stream.fileIdx === 'number' ? stream.fileIdx : 0;
-        await fetchJsonIpv4(`${SERVER_BASE_URL}/${hash}/create`, 2500, probeSignal);
+        await fetchJsonIpv4(`${SERVER_BASE_URL}/${hash}/create`, 2500, sharedSignal, 0, true);
         mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
       }
 
-      if (!mediaUrl || probeSignal.aborted) return { tracks: null };
+      if (!mediaUrl || sharedSignal.aborted) return { tracks: null };
 
       // Fast path: pure-Node incremental Matroska EBML / MP4 header prober (no ffprobe spawn!)
       if (!allowTorrentStart && stream.url && /^https?:\/\//i.test(mediaUrl)) {
         const detailed = await this.fastProber.probeUrlDetailed(
           mediaUrl,
           PROBE_TIMEOUT_MS,
-          probeSignal,
+          sharedSignal,
         );
         const fast = detailed.result;
         if (fast) {
@@ -786,7 +980,7 @@ export class StreamPickerService {
           language?: string | null;
           title?: string | null;
         }>;
-      }>(probeUrl, 4500, probeSignal);
+      }>(probeUrl, 4500, sharedSignal, 0, true);
 
       if (!probed || !Array.isArray(probed.streams)) return { tracks: null };
 
@@ -804,14 +998,19 @@ export class StreamPickerService {
 
       this.storeCachedProbe(stream, streamId, subs);
       return { tracks: subs };
-    })();
+    })().finally(() => {
+      if (this.inFlightProbes.get(contentKey)?.controller === sharedController) {
+        this.inFlightProbes.delete(contentKey);
+      }
+    });
 
-    this.inFlightProbes.set(contentKey, work);
-    try {
-      return await work;
-    } finally {
-      this.inFlightProbes.delete(contentKey);
-    }
+    const entry: SharedInFlightProbe = {
+      promise: work,
+      controller: sharedController,
+      activeCallers: 0,
+    };
+    this.inFlightProbes.set(contentKey, entry);
+    return attachCallerToShared(entry);
   }
 
   async prewarmStream(
@@ -1065,10 +1264,6 @@ export class StreamPickerService {
 
     // Hint-First sequential 1-by-1 probe queue shared between initial and late-arriving addons
     const probeQueue: ProbePlanTask[] = [];
-    const seenDedupKeys = new Set<string>();
-    let torboxQueued = 0;
-    let debridQueued = 0;
-    let torrentQueued = 0;
     let cursor = 0;
     let drainingQueue = false;
     let newlyProbedTotal = 0;
@@ -1086,39 +1281,16 @@ export class StreamPickerService {
       }
       if (lookupCap <= 0 && !request.probeTop) return;
       const effectiveCap = lookupCap > 0 ? lookupCap : request.probeTop ? 4 : 0;
-      if (probeQueue.length >= effectiveCap) return;
+      if (effectiveCap <= 0) return;
 
-      const plan = planHintFirstProbeQueue(rankedList, {
+      mergeLateProbeCandidates(probeQueue, cursor, rankedList, {
         effectiveCap,
         stopAfterVerifiedCount: stopTarget,
         autoProbeTopStreams,
         probeTop: Boolean(request.probeTop),
         probeCachedTorBox: allowTorBoxHints,
         alreadyProbedIds: this.probedSubtitles,
-        seenDedupKeys,
-        existingQueuedTotal: probeQueue.length,
-        existingTorBoxQueued: torboxQueued,
-        existingDebridQueued: debridQueued,
-        existingTorrentQueued: torrentQueued,
       });
-
-      if (plan.tasks.length === 0) return;
-      torboxQueued += plan.torboxQueuedDelta;
-      debridQueued += plan.debridQueuedDelta;
-      torrentQueued += plan.torrentQueuedDelta;
-
-      probeQueue.push(...plan.tasks);
-
-      // Re-sort only the unvisited tail so a late-arriving Tier-1 explicit hint jumps ahead of Tier-2/3
-      if (cursor < probeQueue.length) {
-        const tail = probeQueue.slice(cursor);
-        tail.sort((a, b) => {
-          const tierDiff = HINT_TIER_ORDER[a.hintTier] - HINT_TIER_ORDER[b.hintTier];
-          if (tierDiff !== 0) return tierDiff;
-          return b.item.score - a.item.score;
-        });
-        probeQueue.splice(cursor, tail.length, ...tail);
-      }
     };
 
     const maybeEmitLive = (force = false) => {

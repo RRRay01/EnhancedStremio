@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   FastMediaProber,
   parseMatroskaSubtitleTracks,
@@ -7,6 +7,7 @@ import {
   parseSubtitleTracksFromHeaderBuffer,
 } from '../src/main/fastMediaProber';
 import { LocalStreamProxy } from '../src/main/localStreamProxy';
+import { setAllowLoopbackForTests } from '../src/main/safeNet';
 import { toContentProbeCacheKey } from '../src/main/streamPickerService';
 import { StreamUrlResolver } from '../src/main/streamUrlResolver';
 
@@ -74,6 +75,8 @@ function buildSyntheticMp4Buffer(): Buffer {
 }
 
 describe('fastMediaProber', () => {
+  beforeEach(() => setAllowLoopbackForTests(true));
+  afterEach(() => setAllowLoopbackForTests(false));
   it('parses Matroska EBML embedded subtitle tracks in-memory', () => {
     const buf = buildSyntheticMkvBuffer();
     const res = parseMatroskaSubtitleTracks(buf);

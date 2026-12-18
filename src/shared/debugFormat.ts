@@ -1,5 +1,16 @@
 import type { DebugDiagnosticsSnapshot } from './types';
 
+const CREDENTIAL_PARENT_SEGMENTS = new Set([
+  'token',
+  'apikey',
+  'api_key',
+  'key',
+  'secret',
+  'auth',
+  'download',
+  'dl',
+]);
+
 /**
  * Redacts API keys, Debrid tokens, query string values, and long opaque path tokens
  * from URLs while preserving protocol, hostname, port, path structure, and filename/extension
@@ -7,18 +18,33 @@ import type { DebugDiagnosticsSnapshot } from './types';
  */
 export function redactUrlForLogs(input: string): string {
   if (!input) return '';
-  return input.replace(/https?:\/\/[^\s"'<>)\]]+/gi, (rawUrl) => {
+  return input.replace(/https?:\/\/[^\s"<>)\]]+/gi, (matched) => {
+    // Strip trailing single quote/comma/semicolon if URL was quoted in prose, while preserving internal apostrophes (e.g. They're)
+    let trailing = '';
+    let rawUrl = matched;
+    while (rawUrl.length > 0 && /[';,]$/.test(rawUrl)) {
+      trailing = rawUrl.slice(-1) + trailing;
+      rawUrl = rawUrl.slice(0, -1);
+    }
     try {
       const u = new URL(rawUrl);
-      const segments = u.pathname.split('/').map((seg, idx, arr) => {
+      const rawSegments = u.pathname.split('/');
+      const segments = rawSegments.map((seg, idx, arr) => {
         if (!seg) return seg;
         const isLast = idx === arr.length - 1;
+        const prev = idx > 0 ? arr[idx - 1].toLowerCase() : '';
+        const prev2 = idx > 1 ? arr[idx - 2].toLowerCase() : '';
         // Preserve obvious media filenames on the last segment (unless it's a pure hex/token)
         if (isLast && /\.[a-z0-9]{2,5}$/i.test(seg) && !/^[a-f0-9]{24,}\./i.test(seg)) {
           return seg.length > 80 ? `${seg.slice(0, 60)}...${seg.slice(-16)}` : seg;
         }
-        // Mask anything that looks like an API key, token, UUID, JWT, base64, or long hash
+        // Redact known debrid/addon credential path positions even if shorter than 24 chars:
+        // e.g. /resolve/<provider>/<token>/..., /token/<val>, /key/<val>, /download/<token>/...
+        const isCredentialPosition =
+          (!isLast && (prev2 === 'resolve' || CREDENTIAL_PARENT_SEGMENTS.has(prev))) ||
+          (isLast && CREDENTIAL_PARENT_SEGMENTS.has(prev) && !/\.[a-z0-9]{2,5}$/i.test(seg));
         if (
+          isCredentialPosition ||
           /^[0-9a-f]{16,}$/i.test(seg) ||
           /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg) ||
           seg.length >= 24 ||
@@ -36,9 +62,9 @@ export function redactUrlForLogs(input: string): string {
       }
 
       const authPart = u.username || u.password ? '<redacted>@' : '';
-      return `${u.protocol}//${authPart}${u.host}${segments.join('/')}${queryPart}`;
+      return `${u.protocol}//${authPart}${u.host}${segments.join('/')}${queryPart}${trailing}`;
     } catch {
-      return rawUrl.length > 64 ? `${rawUrl.slice(0, 32)}...<redacted>` : rawUrl;
+      return (rawUrl.length > 64 ? `${rawUrl.slice(0, 32)}...<redacted>` : rawUrl) + trailing;
     }
   });
 }
