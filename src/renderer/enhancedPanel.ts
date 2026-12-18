@@ -1,4 +1,8 @@
 import { formatDiagnosticReport } from '../shared/debugFormat';
+import {
+  buildOfflineLibraryViewModel,
+  type OfflineFilterMode,
+} from '../shared/offlineGrouping';
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
 import {
@@ -22,15 +26,19 @@ import type {
   PlaybackSnapshot,
   SegmentType,
   StreamingServerStatus,
-  StremioLibraryItem,
   StremioLibrarySnapshot,
   SubtitleStylePresetId,
   SubtitleSyncResult,
   UpdateStatus,
   WatchPartyState,
 } from '../shared/types';
+import {
+  renderOfflineLibraryView,
+  updateOfflineLibraryContentOnly,
+} from './offlineLibraryView';
 import type { PlaybackTracker } from './playbackTracker';
 import type { PluginRuntime } from './pluginRuntime';
+import { SidebarNavInjector, type SidebarViewId } from './sidebarNav';
 import type { SubtitleFixer } from './subtitleFixer';
 import {
   ensureStudioFontsLoaded,
@@ -39,39 +47,58 @@ import {
   setOverlaySlotVar,
   UI_BASE_CSS,
 } from './uiTheme';
+import { renderWatchPartyView, updateWatchPartyViewInPlace } from './watchPartyView';
 
-type PanelTab = 'now' | 'downloads' | 'party' | 'library' | 'skip' | 'plugins' | 'themes' | 'debug';
+type ActiveView = SidebarViewId | 'quick';
+type LegacyPanelTab =
+  | 'now'
+  | 'downloads'
+  | 'party'
+  | 'library'
+  | 'skip'
+  | 'plugins'
+  | 'themes'
+  | 'debug'
+  | 'offline'
+  | 'settings'
+  | 'quick';
+type SettingsCategory =
+  | 'player'
+  | 'skip'
+  | 'subtitles'
+  | 'streams'
+  | 'home'
+  | 'extensions'
+  | 'diagnostics';
 type DebugFilter = 'all' | 'error' | DebugLogSource;
-type LibrarySubTab = 'watching' | 'watchlist' | 'watched' | 'addons';
-type SettingsSection = 'all' | 'skip' | 'player' | 'streams' | 'subtitles' | 'home';
 
 const SEGMENT_ORDER: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
 
-const TAB_ITEMS: Array<{ id: PanelTab; label: string }> = [
-  { id: 'now', label: 'Now' },
-  { id: 'library', label: 'Library' },
-  { id: 'party', label: 'Party' },
-  { id: 'downloads', label: 'Offline' },
-  { id: 'skip', label: 'Settings' },
-  { id: 'plugins', label: 'Plugins' },
-  { id: 'themes', label: 'Themes' },
-  { id: 'debug', label: 'Debug' },
+const SETTINGS_NAV_PRIMARY: Array<{
+  id: SettingsCategory;
+  label: string;
+  icon: keyof typeof SE_ICONS;
+}> = [
+  { id: 'player', label: 'Player & Anime4K', icon: 'play' },
+  { id: 'skip', label: 'Skip Intro', icon: 'skipForward' },
+  { id: 'subtitles', label: 'Subtitles', icon: 'subtitles' },
+  { id: 'streams', label: 'Stream Picker', icon: 'zap' },
+  { id: 'home', label: 'Home & Account', icon: 'home' },
+  { id: 'extensions', label: 'Extensions', icon: 'puzzle' },
 ];
 
-const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string }> = [
-  { id: 'all', label: 'All' },
-  { id: 'skip', label: 'Skip' },
-  { id: 'player', label: 'Player' },
-  { id: 'streams', label: 'Streams' },
-  { id: 'subtitles', label: 'Subtitles' },
-  { id: 'home', label: 'Home' },
-];
+const SETTINGS_NAV_SECONDARY: Array<{
+  id: SettingsCategory;
+  label: string;
+  icon: keyof typeof SE_ICONS;
+}> = [{ id: 'diagnostics', label: 'Diagnostics', icon: 'terminal' }];
 
 export class EnhancedPanel {
   private readonly bridge: EnhancedBridgeAPI;
   private readonly tracker: PlaybackTracker;
   private readonly pluginRuntime: PluginRuntime;
   private readonly subtitleFixer?: SubtitleFixer;
+  private readonly sidebarNav: SidebarNavInjector;
 
   private settings: AppSettings;
   private library: StremioLibrarySnapshot;
@@ -80,41 +107,51 @@ export class EnhancedPanel {
   private extensions: ExtensionListResponse | null = null;
   private serverStatus: StreamingServerStatus | null = null;
   private mpvStatus: MpvRuntimeStatus | null = null;
+
   private subSyncRunning = false;
   private lastSubSyncResult: SubtitleSyncResult | null = null;
+  private embeddedNudgeDelaySec = 0;
+  private lastNudgeMediaKey = '';
+
   private downloadsState: DownloadListResponse = { directory: '', items: [] };
   private activeOfflineFilePath: string | null = null;
+  private offlineSearch = '';
+  private offlineFilter: OfflineFilterMode = 'all';
+  private offlinePlayError = '';
+  private onPlayOfflineItem:
+    | ((item: DownloadItem) => Promise<{ ok: boolean; error?: string }>)
+    | null = null;
+  private onStopOfflineItem: (() => void) | null = null;
+
   private partyJoinDraftCode = '';
   private partyCopyFeedback = '';
   private partyBusy = false;
   private onJoinRemotePlayback: (() => void) | null = null;
+
   private debugSnapshot: DebugDiagnosticsSnapshot | null = null;
   private debugFilter: DebugFilter = 'all';
   private debugCopyFeedback = '';
   private debugBusy = false;
   private debugPollTimer: number | null = null;
-  private embeddedNudgeDelaySec = 0;
-  private lastNudgeMediaKey = '';
-  private offlinePlayError = '';
-  private onPlayOfflineItem: ((item: DownloadItem) => Promise<{ ok: boolean; error?: string }>) | null =
-    null;
-  private onStopOfflineItem: (() => void) | null = null;
 
   private isOpen = false;
-  private activeTab: PanelTab = 'now';
-  private librarySubTab: LibrarySubTab = 'watching';
-  private settingsSection: SettingsSection = 'all';
-  private librarySearch = '';
+  private activeView: ActiveView = 'settings';
+  private settingsCategory: SettingsCategory = 'player';
+  private extensionSubKind: ExtensionKind = 'plugin';
   private librarySyncing = false;
   private capturingHotkey = false;
   private modalSourceText = '';
+  private sidebarMounted = false;
 
   private readonly host: HTMLDivElement;
   private readonly shadow: ShadowRoot;
-  private readonly fabBtn: HTMLButtonElement;
-  private readonly backdrop: HTMLDivElement;
-  private readonly drawer: HTMLDivElement;
-  private readonly bodyEl: HTMLDivElement;
+  private readonly playerTriggerBtn: HTMLButtonElement;
+  private readonly fallbackTriggerBtn: HTMLButtonElement;
+  private readonly workspaceEl: HTMLDivElement;
+  private readonly workspaceBodyEl: HTMLDivElement;
+  private readonly backdropEl: HTMLDivElement;
+  private readonly quickDrawerEl: HTMLElement;
+  private readonly quickBodyEl: HTMLDivElement;
   private readonly modalEl: HTMLDivElement;
   private readonly modalTitleEl: HTMLDivElement;
   private readonly modalCodeEl: HTMLPreElement;
@@ -150,6 +187,26 @@ export class EnhancedPanel {
       chat: [],
     };
 
+    this.sidebarNav = new SidebarNavInjector({
+      onSelectView: (view) => {
+        if (this.isOpen && this.activeView === view) {
+          this.close();
+        } else {
+          this.openView(view);
+        }
+      },
+      onNativeRouteClicked: () => {
+        if (this.isOpen && this.activeView !== 'quick') {
+          this.close();
+        }
+      },
+      onSidebarMetricsChanged: ({ mounted }) => {
+        this.sidebarMounted = mounted;
+        this.syncWorkspacePosition();
+        this.updateTriggerVisibility(this.tracker.getSnapshot());
+      },
+    });
+
     this.host = document.createElement('div');
     this.host.id = 'se-enhanced-panel-host';
     Object.assign(this.host.style, {
@@ -164,18 +221,19 @@ export class EnhancedPanel {
       <style>
         ${UI_BASE_CSS}
 
-        .fab {
+        /* ── Player-only Quick Controls trigger (paused in #/player only) ── */
+        .player-trigger {
           position: fixed;
-          top: 14px;
+          top: 16px;
           right: 20px;
           height: 36px;
-          display: inline-flex;
+          display: none;
           align-items: center;
           gap: 7px;
           padding: 0 13px;
           border-radius: var(--se-radius-md);
           border: 1px solid var(--se-border-strong);
-          background: rgba(18, 22, 31, 0.92);
+          background: rgba(18, 22, 31, 0.9);
           color: var(--se-text);
           font-size: 12.5px;
           font-weight: 600;
@@ -187,24 +245,562 @@ export class EnhancedPanel {
           backdrop-filter: blur(12px);
           transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease), transform 150ms var(--se-ease);
         }
-        .fab.hidden-for-video,
-        .fab.hidden-for-shell {
-          display: none;
+        .player-trigger.visible {
+          display: inline-flex;
         }
-        .fab:hover {
+        .player-trigger:hover {
           background: var(--se-bg-elevated);
           border-color: var(--se-accent-border);
           transform: translateY(-1px);
         }
-        .fab svg {
+        .player-trigger svg {
           color: var(--se-accent);
           flex-shrink: 0;
         }
 
+        /* ── Fallback narrow-screen trigger (only if Stremio sidebar is absent) ── */
+        .fallback-trigger {
+          position: fixed;
+          bottom: 18px;
+          left: 16px;
+          height: 36px;
+          display: none;
+          align-items: center;
+          gap: 7px;
+          padding: 0 13px;
+          border-radius: var(--se-radius-md);
+          border: 1px solid var(--se-border-strong);
+          background: rgba(18, 22, 31, 0.94);
+          color: var(--se-text);
+          font-size: 12.5px;
+          font-weight: 600;
+          white-space: nowrap;
+          cursor: pointer;
+          pointer-events: auto;
+          box-shadow: var(--se-shadow-md);
+          backdrop-filter: blur(12px);
+          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease);
+        }
+        .fallback-trigger.visible {
+          display: inline-flex;
+        }
+        .fallback-trigger:hover {
+          background: var(--se-bg-elevated);
+          border-color: var(--se-accent-border);
+        }
+        .fallback-trigger svg {
+          color: var(--se-accent);
+          flex-shrink: 0;
+        }
+
+        /* ── Full-Page Workspace (Offline Library, Watch Party, Enhanced Settings) ── */
+        .workspace-page {
+          position: fixed;
+          top: 0;
+          right: 0;
+          bottom: 0;
+          left: var(--se-sidebar-width, 0px);
+          background: var(--se-bg-canvas);
+          border-left: 1px solid var(--se-border);
+          display: flex;
+          flex-direction: column;
+          opacity: 0;
+          pointer-events: none;
+          transform: translateY(6px);
+          transition: opacity 170ms var(--se-ease), transform 170ms var(--se-ease);
+        }
+        .workspace-page.full-bleed {
+          left: 0;
+          border-left: none;
+        }
+        .workspace-page.open {
+          opacity: 1;
+          pointer-events: auto;
+          transform: translateY(0);
+        }
+        .workspace-close {
+          position: absolute;
+          top: 18px;
+          right: 20px;
+          z-index: 6;
+        }
+        .workspace-body {
+          flex: 1;
+          min-height: 0;
+          overflow-y: auto;
+          overflow-x: hidden;
+        }
+
+        /* ── Full-Page Shell (Offline & Watch Party) ── */
+        .page-shell {
+          max-width: 1180px;
+          margin: 0 auto;
+          padding: 28px 68px 56px 36px;
+        }
+        .page-head {
+          display: flex;
+          align-items: flex-start;
+          justify-content: space-between;
+          flex-wrap: wrap;
+          gap: 14px 20px;
+          margin-bottom: 22px;
+          padding-bottom: 18px;
+          border-bottom: 1px solid var(--se-border);
+        }
+        .page-head-main {
+          min-width: 0;
+          flex: 1;
+        }
+        .page-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 24px;
+          font-weight: 700;
+          letter-spacing: -0.02em;
+          color: var(--se-text);
+          line-height: 1.2;
+        }
+        .page-meta {
+          margin-top: 6px;
+          font-size: 13px;
+          color: var(--se-text-muted);
+          line-height: 1.45;
+        }
+
+        /* ── Offline Library Styles ── */
+        .off-toolbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          flex-wrap: wrap;
+          gap: 12px 16px;
+          margin-bottom: 12px;
+        }
+        .off-search-wrap {
+          position: relative;
+          width: 300px;
+          max-width: 100%;
+          flex: 0 1 300px;
+        }
+        .off-search-icon {
+          position: absolute;
+          left: 11px;
+          top: 50%;
+          transform: translateY(-50%);
+          color: var(--se-text-subtle);
+          display: inline-flex;
+          pointer-events: none;
+        }
+        .off-search-input {
+          padding-left: 34px !important;
+          height: 36px;
+        }
+        .off-dir-line {
+          font-size: 11.5px;
+          color: var(--se-text-subtle);
+          margin-bottom: 20px;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .off-error-banner {
+          margin-bottom: 18px;
+          padding: 12px 14px;
+          border-radius: var(--se-radius-md);
+          background: rgba(239, 68, 68, 0.12);
+          border: 1px solid rgba(239, 68, 68, 0.34);
+          color: var(--se-err-text);
+          font-size: 12.5px;
+          line-height: 1.45;
+        }
+        .off-content {
+          display: flex;
+          flex-direction: column;
+          gap: 28px;
+        }
+        .off-block {
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .off-block-head {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .off-block-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 16px;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+          color: var(--se-text);
+        }
+        .off-block-meta {
+          font-size: 12px;
+          color: var(--se-text-muted);
+        }
+        .off-series-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
+          gap: 16px;
+        }
+        .off-series-card {
+          background: var(--se-bg-surface);
+          border: 1px solid var(--se-border);
+          border-radius: var(--se-radius-lg);
+          padding: 16px;
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+          min-width: 0;
+        }
+        .off-series-top {
+          display: flex;
+          align-items: center;
+          gap: 14px;
+          min-width: 0;
+        }
+        .off-series-top .off-poster-wrap {
+          width: 56px;
+          height: 82px;
+          flex-shrink: 0;
+          border-radius: var(--se-radius-sm);
+        }
+        .off-series-top .off-poster-fallback span {
+          display: none;
+        }
+        .off-series-meta {
+          min-width: 0;
+          flex: 1;
+        }
+        .off-ep-list {
+          display: flex;
+          flex-direction: column;
+          border-top: 1px solid var(--se-border);
+        }
+        .off-ep-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 10px 4px;
+          border-bottom: 1px solid var(--se-border);
+          min-width: 0;
+          transition: background 120ms var(--se-ease);
+        }
+        .off-ep-row:last-child {
+          border-bottom: none;
+          padding-bottom: 2px;
+        }
+        .off-ep-row.playing {
+          background: var(--se-accent-soft);
+          border-radius: var(--se-radius-sm);
+          padding-left: 8px;
+          padding-right: 8px;
+        }
+        .off-ep-info {
+          min-width: 0;
+          flex: 1;
+          display: flex;
+          align-items: baseline;
+          gap: 9px;
+          overflow: hidden;
+        }
+        .off-ep-code {
+          font-size: 11.5px;
+          font-weight: 700;
+          color: var(--se-accent-hover);
+          flex-shrink: 0;
+        }
+        .off-ep-name {
+          font-size: 13px;
+          font-weight: 500;
+          color: var(--se-text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          min-width: 0;
+          flex: 1;
+        }
+        .off-ep-size {
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+          white-space: nowrap;
+          flex-shrink: 0;
+        }
+        .off-ep-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .off-movie-grid {
+          display: grid;
+          grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+          gap: 16px;
+        }
+        .off-movie-card {
+          background: var(--se-bg-surface);
+          border: 1px solid var(--se-border);
+          border-radius: var(--se-radius-lg);
+          overflow: hidden;
+          display: flex;
+          flex-direction: column;
+          min-width: 0;
+          transition: border-color 150ms var(--se-ease), transform 150ms var(--se-ease);
+        }
+        .off-movie-card:hover {
+          border-color: var(--se-border-strong);
+          transform: translateY(-2px);
+        }
+        .off-movie-card.playing {
+          border-color: var(--se-accent-border);
+        }
+        .off-movie-card .off-poster-wrap {
+          width: 100%;
+          aspect-ratio: 3 / 4;
+        }
+        .off-poster-wrap {
+          position: relative;
+          background: var(--se-bg-elevated);
+          overflow: hidden;
+        }
+        .off-poster-img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
+        .off-poster-fallback {
+          width: 100%;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 10px;
+          padding: 16px;
+          text-align: center;
+          color: var(--se-text-muted);
+          background: linear-gradient(155deg, rgba(245, 158, 11, 0.08) 0%, rgba(24, 29, 41, 0.96) 100%);
+        }
+        .off-poster-fallback span {
+          font-family: var(--se-font-display);
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--se-text-secondary);
+          line-height: 1.3;
+          overflow-wrap: break-word;
+        }
+        .off-movie-body {
+          padding: 13px 14px 14px;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          flex: 1;
+        }
+        .off-card-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 14px;
+          font-weight: 700;
+          color: var(--se-text);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .off-card-sub {
+          font-size: 12px;
+          color: var(--se-text-muted);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .off-card-actions {
+          display: flex;
+          align-items: center;
+          gap: 7px;
+          margin-top: auto;
+          padding-top: 8px;
+        }
+        .off-empty-state {
+          background: var(--se-bg-surface);
+          border: 1px solid var(--se-border);
+          border-radius: var(--se-radius-lg);
+          padding: 56px 24px;
+          text-align: center;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 10px;
+        }
+        .off-empty-icon {
+          width: 44px;
+          height: 44px;
+          border-radius: var(--se-radius-md);
+          background: var(--se-accent-soft);
+          border: 1px solid var(--se-accent-border);
+          color: var(--se-accent);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          margin-bottom: 4px;
+        }
+        .off-empty-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 17px;
+          font-weight: 700;
+          color: var(--se-text);
+        }
+        .off-empty-copy {
+          margin: 0;
+          max-width: 460px;
+          font-size: 13px;
+          line-height: 1.55;
+          color: var(--se-text-muted);
+        }
+
+        /* ── Watch Party Full-Page Two-Column Styles ── */
+        .wp-two-col {
+          display: grid;
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+          gap: 20px;
+          align-items: start;
+        }
+        .wp-card {
+          display: flex;
+          flex-direction: column;
+        }
+        .wp-field {
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+        }
+        .wp-chat-panel {
+          display: flex;
+          flex-direction: column;
+          min-height: 440px;
+        }
+        .wp-chat-scroll-tall {
+          flex: 1;
+          min-height: 310px;
+          max-height: 520px;
+        }
+
+        /* ── Enhanced Settings Full-Page Two-Column Layout ── */
+        .settings-layout {
+          display: grid;
+          grid-template-columns: 236px minmax(0, 1fr);
+          min-height: 100%;
+        }
+        .settings-rail {
+          position: sticky;
+          top: 0;
+          height: 100vh;
+          border-right: 1px solid var(--se-border);
+          background: rgba(18, 22, 31, 0.52);
+          padding: 24px 14px 20px;
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+          overflow-y: auto;
+        }
+        .settings-rail-head {
+          padding: 0 10px 16px;
+          margin-bottom: 6px;
+          border-bottom: 1px solid var(--se-border);
+        }
+        .settings-rail-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 16px;
+          font-weight: 700;
+          letter-spacing: -0.01em;
+          color: var(--se-text);
+        }
+        .settings-rail-sub {
+          margin-top: 3px;
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+        }
+        .settings-nav-btn {
+          width: 100%;
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 9px 11px;
+          border-radius: var(--se-radius-sm);
+          border: 1px solid transparent;
+          background: transparent;
+          color: var(--se-text-secondary);
+          font-size: 13px;
+          font-weight: 600;
+          text-align: left;
+          cursor: pointer;
+          transition: background 130ms var(--se-ease), color 130ms var(--se-ease), border-color 130ms var(--se-ease);
+        }
+        .settings-nav-btn svg {
+          color: var(--se-text-muted);
+          flex-shrink: 0;
+          transition: color 130ms var(--se-ease);
+        }
+        .settings-nav-btn:hover {
+          background: var(--se-bg-hover);
+          color: var(--se-text);
+        }
+        .settings-nav-btn.active {
+          background: var(--se-accent-soft);
+          border-color: var(--se-accent-border);
+          color: var(--se-text);
+        }
+        .settings-nav-btn.active svg {
+          color: var(--se-accent);
+        }
+        .settings-rail-spacer {
+          flex: 1;
+          min-height: 16px;
+        }
+        .settings-rail-sep {
+          height: 1px;
+          background: var(--se-border);
+          margin: 8px 6px;
+        }
+        .settings-main {
+          min-width: 0;
+          padding: 28px 68px 56px 40px;
+        }
+        .settings-main-inner {
+          max-width: 780px;
+          display: flex;
+          flex-direction: column;
+          gap: 18px;
+        }
+        .settings-cat-head {
+          margin-bottom: 4px;
+        }
+        .settings-cat-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 21px;
+          font-weight: 700;
+          letter-spacing: -0.02em;
+          color: var(--se-text);
+        }
+        .settings-cat-desc {
+          margin: 5px 0 0;
+          font-size: 13px;
+          color: var(--se-text-muted);
+          line-height: 1.45;
+        }
+
+        /* ── Player-Only Quick Controls Slide-Over Drawer ── */
         .backdrop {
           position: fixed;
           inset: 0;
-          background: rgba(5, 7, 11, 0.62);
+          background: rgba(5, 7, 11, 0.56);
           backdrop-filter: blur(2px);
           opacity: 0;
           pointer-events: none;
@@ -214,13 +810,12 @@ export class EnhancedPanel {
           opacity: 1;
           pointer-events: auto;
         }
-
-        .drawer {
+        .quick-drawer {
           position: fixed;
           top: 0;
           right: 0;
-          width: 472px;
-          max-width: 96vw;
+          width: 404px;
+          max-width: 94vw;
           height: 100vh;
           background: var(--se-bg-canvas);
           border-left: 1px solid var(--se-border);
@@ -232,46 +827,62 @@ export class EnhancedPanel {
           box-shadow: var(--se-shadow-lg);
           transition: transform 200ms var(--se-ease), opacity 180ms var(--se-ease);
         }
-        .drawer.open {
+        .quick-drawer.open {
           opacity: 1;
           transform: translateX(0);
           pointer-events: auto;
         }
-
-        .header {
+        .quick-header {
           display: flex;
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          padding: 18px 20px 14px;
+          padding: 16px 18px 14px;
           border-bottom: 1px solid var(--se-border);
           flex-shrink: 0;
         }
-        .title-group {
-          min-width: 0;
-          flex: 1;
-        }
-        .title-group h2 {
+        .quick-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 16px;
+          font-size: 15.5px;
           font-weight: 700;
-          letter-spacing: -0.01em;
           color: var(--se-text);
-          overflow-wrap: break-word;
         }
-        .title-sub {
+        .quick-sub {
           margin-top: 2px;
-          font-size: 12px;
+          font-size: 11.5px;
           color: var(--se-text-muted);
-          overflow-wrap: break-word;
         }
+        .quick-body {
+          flex: 1;
+          min-height: 0;
+          overflow-y: auto;
+          overflow-x: hidden;
+          padding: 16px 18px 20px;
+          display: flex;
+          flex-direction: column;
+          gap: 14px;
+        }
+        .quick-body > * {
+          flex-shrink: 0;
+        }
+        .quick-footer {
+          padding: 12px 18px;
+          border-top: 1px solid var(--se-border);
+          background: var(--se-bg-surface);
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-shrink: 0;
+        }
+
+        /* ── Shared Surface, Controls, Inputs & Tables ── */
         .icon-close {
           width: 34px;
           height: 34px;
           border-radius: var(--se-radius-sm);
           border: 1px solid var(--se-border);
-          background: transparent;
+          background: rgba(18, 22, 31, 0.85);
           color: var(--se-text-secondary);
           cursor: pointer;
           display: inline-flex;
@@ -286,66 +897,11 @@ export class EnhancedPanel {
           color: var(--se-text);
         }
 
-        .tabs {
-          display: flex;
-          align-items: center;
-          gap: 2px;
-          padding: 0 14px;
-          border-bottom: 1px solid var(--se-border);
-          overflow-x: auto;
-          scrollbar-width: none;
-          flex-shrink: 0;
-        }
-        .tabs::-webkit-scrollbar { display: none; }
-        .tab-btn {
-          position: relative;
-          padding: 11px 11px;
-          border: none;
-          background: transparent;
-          color: var(--se-text-muted);
-          font-size: 12.5px;
-          font-weight: 600;
-          white-space: nowrap;
-          flex-shrink: 0;
-          cursor: pointer;
-          transition: color 140ms var(--se-ease);
-        }
-        .tab-btn:hover {
-          color: var(--se-text);
-        }
-        .tab-btn.active {
-          color: var(--se-text);
-        }
-        .tab-btn.active::after {
-          content: '';
-          position: absolute;
-          left: 8px;
-          right: 8px;
-          bottom: 0;
-          height: 2px;
-          background: var(--se-accent);
-          border-radius: 2px 2px 0 0;
-        }
-
-        .body {
-          flex: 1;
-          min-height: 0;
-          overflow-y: auto;
-          overflow-x: hidden;
-          padding: 18px 20px 28px;
-          display: flex;
-          flex-direction: column;
-          gap: 18px;
-        }
-        .body > * {
-          flex-shrink: 0;
-        }
-
         .section {
           background: var(--se-bg-surface);
           border: 1px solid var(--se-border);
           border-radius: var(--se-radius-lg);
-          padding: 16px;
+          padding: 18px;
           min-width: 0;
           flex-shrink: 0;
           overflow: hidden;
@@ -361,7 +917,7 @@ export class EnhancedPanel {
         }
         .section-title {
           font-family: var(--se-font-display);
-          font-size: 13.5px;
+          font-size: 14px;
           font-weight: 700;
           color: var(--se-text);
           margin: 0;
@@ -369,7 +925,7 @@ export class EnhancedPanel {
           overflow-wrap: break-word;
         }
         .section-meta {
-          font-size: 12px;
+          font-size: 12.5px;
           color: var(--se-text-muted);
           line-height: 1.45;
           overflow-wrap: break-word;
@@ -392,14 +948,14 @@ export class EnhancedPanel {
         }
 
         .btn {
-          height: 32px;
+          height: 34px;
           max-width: 100%;
-          padding: 0 12px;
+          padding: 0 13px;
           border-radius: var(--se-radius-sm);
           border: 1px solid var(--se-border-strong);
           background: var(--se-bg-elevated);
           color: var(--se-text);
-          font-size: 12px;
+          font-size: 12.5px;
           font-weight: 600;
           white-space: nowrap;
           overflow: hidden;
@@ -446,9 +1002,13 @@ export class EnhancedPanel {
           border-color: rgba(239, 68, 68, 0.5);
         }
         .btn.compact {
-          height: 28px;
-          padding: 0 9px;
+          height: 29px;
+          padding: 0 10px;
           font-size: 11.5px;
+        }
+        .btn.icon-only {
+          width: 29px;
+          padding: 0;
         }
 
         .segmented {
@@ -462,8 +1022,8 @@ export class EnhancedPanel {
           flex-wrap: wrap;
         }
         .seg-btn {
-          height: 28px;
-          padding: 0 10px;
+          height: 29px;
+          padding: 0 12px;
           border-radius: 7px;
           border: none;
           background: transparent;
@@ -504,8 +1064,8 @@ export class EnhancedPanel {
         }
 
         .select {
-          height: 32px;
-          max-width: 184px;
+          height: 33px;
+          max-width: 210px;
           min-width: 0;
           flex-shrink: 0;
           padding: 0 10px;
@@ -513,14 +1073,14 @@ export class EnhancedPanel {
           border: 1px solid var(--se-border-strong);
           background: var(--se-bg-canvas);
           color: var(--se-text);
-          font-size: 12px;
+          font-size: 12.5px;
           font-weight: 500;
           text-overflow: ellipsis;
           cursor: pointer;
         }
 
         .slider-input {
-          width: 112px;
+          width: 124px;
           max-width: 100%;
           flex-shrink: 0;
           accent-color: var(--se-accent);
@@ -548,7 +1108,7 @@ export class EnhancedPanel {
           align-items: flex-start;
           justify-content: space-between;
           gap: 12px;
-          padding: 8px 0;
+          padding: 9px 0;
           border-top: 1px solid var(--se-border);
           min-width: 0;
         }
@@ -563,7 +1123,7 @@ export class EnhancedPanel {
           padding-bottom: 0;
         }
         .kv-label {
-          font-size: 12px;
+          font-size: 12.5px;
           line-height: 1.4;
           color: var(--se-text-muted);
           white-space: nowrap;
@@ -572,7 +1132,7 @@ export class EnhancedPanel {
         .kv-val {
           flex: 1;
           min-width: 0;
-          font-size: 12px;
+          font-size: 12.5px;
           font-weight: 600;
           line-height: 1.4;
           color: var(--se-text);
@@ -660,41 +1220,6 @@ export class EnhancedPanel {
           overflow-wrap: break-word;
         }
 
-        .lib-item {
-          display: flex;
-          align-items: center;
-          gap: 12px;
-          padding: 10px 12px;
-          border-radius: var(--se-radius-md);
-          background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
-          cursor: pointer;
-          transition: background 140ms var(--se-ease), border-color 140ms var(--se-ease);
-        }
-        .lib-item:hover {
-          background: var(--se-bg-elevated);
-          border-color: var(--se-accent-border);
-        }
-        .lib-poster {
-          width: 40px;
-          height: 58px;
-          border-radius: var(--se-radius-sm);
-          object-fit: cover;
-          background: var(--se-bg-elevated);
-          border: 1px solid var(--se-border);
-          flex-shrink: 0;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-family: var(--se-font-display);
-          font-size: 13px;
-          font-weight: 700;
-          color: var(--se-text-muted);
-        }
-        .lib-info {
-          min-width: 0;
-          flex: 1;
-        }
         .lib-name {
           font-size: 13.5px;
           font-weight: 600;
@@ -707,15 +1232,6 @@ export class EnhancedPanel {
           font-size: 12px;
           color: var(--se-text-muted);
           margin-top: 2px;
-          font-variant-numeric: tabular-nums;
-          overflow-wrap: break-word;
-          word-break: break-word;
-        }
-        .lib-skips {
-          font-size: 11px;
-          color: var(--se-text-subtle);
-          margin-top: 4px;
-          font-family: var(--se-font-mono);
           font-variant-numeric: tabular-nums;
           overflow-wrap: break-word;
           word-break: break-word;
@@ -770,9 +1286,9 @@ export class EnhancedPanel {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 11px 0;
+          padding: 12px 0;
           border-top: 1px solid var(--se-border);
-          gap: 14px;
+          gap: 16px;
           min-width: 0;
         }
         .setting-row > div:first-child {
@@ -782,17 +1298,17 @@ export class EnhancedPanel {
         .setting-row:first-of-type { border-top: none; padding-top: 2px; }
         .setting-row:last-child { padding-bottom: 0; }
         .setting-label {
-          font-size: 13px;
+          font-size: 13.5px;
           font-weight: 600;
           color: var(--se-text);
           overflow-wrap: break-word;
           word-break: break-word;
         }
         .setting-hint {
-          font-size: 12px;
+          font-size: 12.5px;
           color: var(--se-text-muted);
-          margin-top: 2px;
-          line-height: 1.4;
+          margin-top: 3px;
+          line-height: 1.45;
           overflow-wrap: break-word;
           word-break: break-word;
         }
@@ -800,17 +1316,17 @@ export class EnhancedPanel {
         .seg-table {
           width: 100%;
           border-collapse: collapse;
-          font-size: 12.5px;
+          font-size: 13px;
         }
         .seg-table th {
           text-align: left;
           font-size: 12px;
           color: var(--se-text-muted);
-          padding-bottom: 8px;
+          padding-bottom: 10px;
           font-weight: 600;
         }
         .seg-table td {
-          padding: 9px 0;
+          padding: 10px 0;
           border-top: 1px solid var(--se-border);
           color: var(--se-text);
         }
@@ -837,28 +1353,39 @@ export class EnhancedPanel {
         .room-code {
           font-family: var(--se-font-mono);
           font-variant-numeric: tabular-nums;
-          font-size: 26px;
+          font-size: clamp(15px, 1.8vw, 20px);
           font-weight: 700;
-          letter-spacing: 0.16em;
+          letter-spacing: 0.08em;
           text-align: center;
           color: var(--se-accent-hover);
-          padding: 10px 0 4px;
+          padding: 10px 4px 4px;
+          overflow-wrap: anywhere;
           user-select: all;
+        }
+        .nudge-row {
+          display: grid;
+          grid-template-columns: repeat(2, auto) 1fr repeat(2, auto);
+          gap: 6px;
+          align-items: center;
+        }
+        .nudge-row .btn {
+          padding: 0 8px;
+          font-size: 11.5px;
         }
 
         .chat-scroll {
-          max-height: 196px;
+          max-height: 220px;
           overflow-y: auto;
-          margin-bottom: 10px;
+          margin-bottom: 12px;
           display: flex;
           flex-direction: column;
-          gap: 6px;
+          gap: 7px;
         }
         .chat-scroll > * {
           flex-shrink: 0;
         }
         .chat-msg {
-          font-size: 12.5px;
+          font-size: 13px;
           line-height: 1.45;
           color: var(--se-text-secondary);
           word-break: break-word;
@@ -868,18 +1395,19 @@ export class EnhancedPanel {
           font-weight: 600;
         }
         .chat-msg.sys {
-          font-size: 11.5px;
+          font-size: 12px;
           color: var(--se-warn-text);
         }
 
         .empty {
-          font-size: 12.5px;
+          font-size: 13px;
           color: var(--se-text-muted);
           text-align: center;
-          padding: 20px 10px;
+          padding: 22px 12px;
           line-height: 1.5;
         }
 
+        /* ── Source Preview Modal ── */
         .modal {
           position: fixed;
           inset: 0;
@@ -898,7 +1426,7 @@ export class EnhancedPanel {
           pointer-events: auto;
         }
         .modal-card {
-          width: 740px;
+          width: 760px;
           max-width: 92vw;
           max-height: 82vh;
           background: var(--se-bg-surface);
@@ -940,16 +1468,17 @@ export class EnhancedPanel {
           white-space: pre;
         }
 
+        /* ── Diagnostics Styles ── */
         .debug-grid {
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 8px;
+          gap: 10px;
         }
         .debug-stat {
-          background: var(--se-bg-canvas);
+          background: var(--se-bg-surface);
           border: 1px solid var(--se-border);
           border-radius: var(--se-radius-md);
-          padding: 10px 12px;
+          padding: 12px 14px;
           min-width: 0;
         }
         .debug-stat-label {
@@ -959,8 +1488,8 @@ export class EnhancedPanel {
           letter-spacing: 0.04em;
         }
         .debug-stat-val {
-          margin-top: 4px;
-          font-size: 12.5px;
+          margin-top: 5px;
+          font-size: 13px;
           font-weight: 600;
           color: var(--se-text);
           display: flex;
@@ -971,8 +1500,8 @@ export class EnhancedPanel {
           white-space: nowrap;
         }
         .debug-stat-sub {
-          margin-top: 2px;
-          font-size: 11px;
+          margin-top: 3px;
+          font-size: 11.5px;
           color: var(--se-text-muted);
           font-family: var(--se-font-mono);
           overflow: hidden;
@@ -999,7 +1528,7 @@ export class EnhancedPanel {
           background: var(--se-bg-canvas);
           color: var(--se-text-secondary);
           border-radius: 6px;
-          padding: 4px 8px;
+          padding: 5px 9px;
           font-size: 11.5px;
           font-weight: 600;
           cursor: pointer;
@@ -1010,17 +1539,17 @@ export class EnhancedPanel {
           color: var(--se-accent-hover);
         }
         .debug-log-box {
-          max-height: 360px;
+          max-height: 420px;
           overflow-y: auto;
           background: var(--se-bg-canvas);
           border: 1px solid var(--se-border);
           border-radius: var(--se-radius-md);
           font-family: var(--se-font-mono);
-          font-size: 11px;
-          line-height: 1.45;
+          font-size: 11.5px;
+          line-height: 1.48;
         }
         .debug-row {
-          padding: 7px 10px;
+          padding: 8px 11px;
           border-bottom: 1px solid var(--se-border);
           word-break: break-word;
         }
@@ -1062,32 +1591,76 @@ export class EnhancedPanel {
           font-size: 10.5px;
           white-space: pre-wrap;
         }
+
+        /* ── Responsive Adjustments ── */
+        @media (max-width: 920px) {
+          .wp-two-col {
+            grid-template-columns: 1fr;
+          }
+          .settings-layout {
+            grid-template-columns: 1fr;
+          }
+          .settings-rail {
+            position: static;
+            height: auto;
+            border-right: none;
+            border-bottom: 1px solid var(--se-border);
+            flex-direction: row;
+            flex-wrap: wrap;
+            padding: 14px 56px 14px 18px;
+          }
+          .settings-rail-head,
+          .settings-rail-spacer,
+          .settings-rail-sep {
+            display: none;
+          }
+          .settings-nav-btn {
+            width: auto;
+          }
+          .settings-main {
+            padding: 22px 24px 48px;
+          }
+          .page-shell {
+            padding: 24px 24px 48px;
+          }
+          .off-series-grid {
+            grid-template-columns: 1fr;
+          }
+        }
       </style>
 
-      <button class="fab" type="button" title="Stremio Enhanced (Ctrl+Shift+E)" aria-label="Open Stremio Enhanced Panel">
+      <button class="player-trigger" type="button" title="Quick Controls (Ctrl+Shift+E)" aria-label="Open Quick Controls">
+        ${SE_ICONS.sliders}
+        <span>Quick Controls</span>
+      </button>
+
+      <button class="fallback-trigger" type="button" title="Stremio Enhanced (Ctrl+Shift+E)" aria-label="Open Stremio Enhanced">
         ${SE_ICONS.sliders}
         <span>Enhanced</span>
       </button>
 
+      <div class="workspace-page" role="region" aria-label="Stremio Enhanced Workspace">
+        <button class="icon-close workspace-close" type="button" title="Close (Esc)" aria-label="Close Enhanced View">
+          ${SE_ICONS.close}
+        </button>
+        <div class="workspace-body"></div>
+      </div>
+
       <div class="backdrop"></div>
 
-      <aside class="drawer" role="dialog" aria-modal="true" aria-label="Stremio Enhanced Panel">
-        <div class="header">
-          <div class="title-group">
-            <h2>Stremio Enhanced</h2>
-            <div class="title-sub">Playback controls, sync &amp; extensions · Ctrl+Shift+E</div>
+      <aside class="quick-drawer" role="dialog" aria-modal="true" aria-label="Player Quick Controls">
+        <div class="quick-header">
+          <div>
+            <h2 class="quick-title">Quick Controls</h2>
+            <div class="quick-sub">Live playback, subtitle sync &amp; Anime4K · Ctrl+Shift+E</div>
           </div>
-          <button class="icon-close" type="button" title="Close (Esc)" aria-label="Close panel">${SE_ICONS.close}</button>
+          <button class="icon-close quick-close" type="button" title="Close (Esc)" aria-label="Close Quick Controls">${SE_ICONS.close}</button>
         </div>
-
-        <nav class="tabs" role="tablist" aria-label="Enhanced panel sections">
-          ${TAB_ITEMS.map(
-            (tab) =>
-              `<button class="tab-btn ${tab.id === 'now' ? 'active' : ''}" role="tab" aria-selected="${tab.id === 'now' ? 'true' : 'false'}" data-tab="${tab.id}" type="button">${tab.label}</button>`,
-          ).join('')}
-        </nav>
-
-        <div class="body" role="tabpanel"></div>
+        <div class="quick-body"></div>
+        <div class="quick-footer">
+          <button class="btn compact" style="flex:1;" type="button" data-quick-open="party">${SE_ICONS.users} Watch Party</button>
+          <button class="btn compact primary" style="flex:1;" type="button" data-quick-open="settings">${SE_ICONS.sliders} Full Settings</button>
+        </div>
       </aside>
 
       <div class="modal" role="dialog" aria-modal="true" aria-label="Source preview">
@@ -1104,18 +1677,33 @@ export class EnhancedPanel {
       </div>
     `;
 
-    this.fabBtn = this.shadow.querySelector('.fab')!;
-    this.backdrop = this.shadow.querySelector('.backdrop')!;
-    this.drawer = this.shadow.querySelector('.drawer')!;
-    this.bodyEl = this.shadow.querySelector('.body')!;
+    this.playerTriggerBtn = this.shadow.querySelector('.player-trigger')!;
+    this.fallbackTriggerBtn = this.shadow.querySelector('.fallback-trigger')!;
+    this.workspaceEl = this.shadow.querySelector('.workspace-page')!;
+    this.workspaceBodyEl = this.shadow.querySelector('.workspace-body')!;
+    this.backdropEl = this.shadow.querySelector('.backdrop')!;
+    this.quickDrawerEl = this.shadow.querySelector('.quick-drawer')!;
+    this.quickBodyEl = this.shadow.querySelector('.quick-body')!;
     this.modalEl = this.shadow.querySelector('.modal')!;
     this.modalTitleEl = this.shadow.querySelector('.modal-title')!;
     this.modalCodeEl = this.shadow.querySelector('.modal-code')!;
     this.modalCopyBtn = this.shadow.querySelector('.modal-copy')!;
 
-    this.fabBtn.addEventListener('click', () => this.toggle());
-    this.backdrop.addEventListener('click', () => this.close());
-    this.shadow.querySelector('.drawer .icon-close')!.addEventListener('click', () => this.close());
+    this.playerTriggerBtn.addEventListener('click', () => this.openView('quick'));
+    this.fallbackTriggerBtn.addEventListener('click', () => this.openView('settings'));
+    this.shadow.querySelector('.workspace-close')!.addEventListener('click', () => this.close());
+    this.backdropEl.addEventListener('click', () => this.close());
+    this.shadow.querySelector('.quick-close')!.addEventListener('click', () => this.close());
+
+    for (const btn of Array.from(
+      this.shadow.querySelectorAll<HTMLButtonElement>('[data-quick-open]'),
+    )) {
+      btn.addEventListener('click', () => {
+        const target = btn.dataset.quickOpen as SidebarViewId | undefined;
+        if (target) this.openView(target);
+      });
+    }
+
     this.shadow.querySelector('.modal-close')!.addEventListener('click', () => {
       this.modalEl.classList.remove('open');
     });
@@ -1131,94 +1719,81 @@ export class EnhancedPanel {
       if (e.target === this.modalEl) this.modalEl.classList.remove('open');
     });
 
-    this.drawer.addEventListener('keydown', (e) => {
-      const target = e.target;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement
-      ) {
-        if (e.key !== 'Escape' && !(e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'e')) {
+    // Prevent Stremio Web's global keyboard listeners from hijacking form inputs inside our views
+    const stopInputKeyBubble = (el: HTMLElement) => {
+      el.addEventListener('keydown', (e) => {
+        const target = e.target;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement
+        ) {
+          if (e.key !== 'Escape' && !(e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'e')) {
+            e.stopPropagation();
+          }
+        }
+      });
+      el.addEventListener('keyup', (e) => {
+        const target = e.target;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement
+        ) {
+          if (e.key !== 'Escape') e.stopPropagation();
+        }
+      });
+      el.addEventListener('keypress', (e) => {
+        const target = e.target;
+        if (
+          target instanceof HTMLInputElement ||
+          target instanceof HTMLTextAreaElement ||
+          target instanceof HTMLSelectElement
+        ) {
           e.stopPropagation();
         }
-      }
-    });
-    this.drawer.addEventListener('keyup', (e) => {
-      const target = e.target;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement
-      ) {
-        if (e.key !== 'Escape') e.stopPropagation();
-      }
-    });
-    this.drawer.addEventListener('keypress', (e) => {
-      const target = e.target;
-      if (
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement
-      ) {
-        e.stopPropagation();
-      }
-    });
-
-    const tabButtons = Array.from(this.shadow.querySelectorAll<HTMLButtonElement>('.tab-btn'));
-    for (const tabBtn of tabButtons) {
-      tabBtn.addEventListener('click', () => {
-        const nextTab = tabBtn.dataset.tab as PanelTab;
-        if (!nextTab) return;
-        this.activeTab = nextTab;
-        this.capturingHotkey = false;
-        this.updateTabButtons();
-        this.syncDebugPolling();
-        if (nextTab === 'debug') {
-          void this.refreshDebugSnapshot();
-        }
-        this.renderTab(true);
       });
-      tabBtn.addEventListener('keydown', (e) => {
-        if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
-        e.preventDefault();
-        const idx = tabButtons.indexOf(tabBtn);
-        const nextIdx =
-          e.key === 'ArrowRight'
-            ? (idx + 1) % tabButtons.length
-            : (idx - 1 + tabButtons.length) % tabButtons.length;
-        tabButtons[nextIdx].click();
-        tabButtons[nextIdx].focus();
-      });
-    }
+    };
+    stopInputKeyBubble(this.workspaceEl);
+    stopInputKeyBubble(this.quickDrawerEl);
   }
 
   mount(): void {
     this.attachToViewport();
-    if (document.documentElement.hasAttribute('data-se-web-shell')) {
-      this.fabBtn.classList.add('hidden-for-shell');
-    }
+    this.sidebarNav.mount();
+    this.sidebarNav.setWatchPartyInfo(
+      this.watchPartyState.status,
+      this.watchPartyState.members.length,
+    );
+
     document.addEventListener('fullscreenchange', () => this.attachToViewport());
     window.addEventListener('keydown', this.handleGlobalKeyDown, true);
     window.addEventListener('se:toggle-panel', this.handleExternalToggle);
     window.addEventListener('se:open-panel-tab', this.handleExternalOpenTab);
+    window.addEventListener('hashchange', this.handleHashChange);
 
     this.tracker.on('timeupdate', (snapshot) => {
-      this.updateFabSubtlety(snapshot);
-      if (this.isOpen && this.activeTab === 'now') {
-        this.updateLiveNowPlayingMetrics(snapshot);
+      this.updateTriggerVisibility(snapshot);
+      if (this.isOpen && this.activeView === 'quick') {
+        this.updateLiveQuickMetrics(snapshot);
       }
     });
 
     this.tracker.on('state', (snapshot) => {
-      this.updateFabSubtlety(snapshot);
-      if (this.isOpen && this.activeTab === 'now') {
-        this.renderTab();
+      this.syncWorkspacePosition();
+      this.updateTriggerVisibility(snapshot);
+      if (this.isOpen && this.activeView === 'quick') {
+        this.renderActiveView();
       }
     });
 
     this.pluginRuntime.onStatusChange(() => {
-      if (this.isOpen && this.activeTab === 'plugins') {
-        this.renderTab();
+      if (
+        this.isOpen &&
+        this.activeView === 'settings' &&
+        this.settingsCategory === 'extensions'
+      ) {
+        this.renderActiveView();
       }
     });
 
@@ -1228,29 +1803,81 @@ export class EnhancedPanel {
       .getDownloads()
       .then((d) => {
         this.downloadsState = d;
-        if (this.isOpen && this.activeTab === 'downloads') this.renderTab();
+        this.syncDownloadBadge();
+        if (this.isOpen && this.activeView === 'offline') this.renderActiveView();
       })
       .catch(() => {});
     this.bridge.onDownloadsChanged((d) => {
       this.downloadsState = d;
-      if (this.isOpen && this.activeTab === 'downloads') this.renderTab();
+      this.syncDownloadBadge();
+      if (this.isOpen && this.activeView === 'offline') {
+        const activeSearch = this.shadow.activeElement?.hasAttribute('data-off-search');
+        if (activeSearch) {
+          updateOfflineLibraryContentOnly(this.workspaceBodyEl, this.getOfflineViewState());
+        } else {
+          this.renderActiveView();
+        }
+      }
     });
+
+    this.updateTriggerVisibility(this.tracker.getSnapshot());
   }
+
+  private readonly handleHashChange = () => {
+    this.syncWorkspacePosition();
+    this.updateTriggerVisibility(this.tracker.getSnapshot());
+    if (this.isOpen && this.activeView !== 'quick') {
+      this.close();
+    }
+  };
 
   private readonly handleExternalToggle = () => {
     this.toggle();
   };
 
   private readonly handleExternalOpenTab = (e: Event) => {
-    const detail = (e as CustomEvent<{ tab?: PanelTab }>).detail;
-    if (detail?.tab && TAB_ITEMS.some((t) => t.id === detail.tab)) {
-      this.activeTab = detail.tab;
-      this.updateTabButtons();
-    }
-    if (!this.isOpen) {
+    const detail = (e as CustomEvent<{ tab?: LegacyPanelTab }>).detail;
+    const requested = detail?.tab;
+    if (!requested) {
       this.open();
-    } else {
-      this.renderTab(true);
+      return;
+    }
+    switch (requested) {
+      case 'downloads':
+      case 'offline':
+        this.openView('offline');
+        return;
+      case 'party':
+        this.openView('party');
+        return;
+      case 'now':
+      case 'quick':
+        this.openView('quick');
+        return;
+      case 'library':
+        this.settingsCategory = 'home';
+        this.openView('settings');
+        return;
+      case 'skip':
+        this.settingsCategory = 'skip';
+        this.openView('settings');
+        return;
+      case 'plugins':
+        this.settingsCategory = 'extensions';
+        this.extensionSubKind = 'plugin';
+        this.openView('settings');
+        return;
+      case 'themes':
+        this.settingsCategory = 'extensions';
+        this.extensionSubKind = 'theme';
+        this.openView('settings');
+        return;
+      case 'debug':
+        this.openDebugTab();
+        return;
+      case 'settings':
+      default:
+        this.openView('settings');
     }
   };
 
@@ -1260,36 +1887,34 @@ export class EnhancedPanel {
 
   updateSettings(next: AppSettings): void {
     this.settings = next;
-    if (this.isOpen) {
-      this.renderTab();
+    if (this.isOpen && (this.activeView === 'settings' || this.activeView === 'quick')) {
+      this.renderActiveView();
     }
   }
 
   setExtensions(list: ExtensionListResponse): void {
     this.extensions = list;
-    if (this.isOpen && (this.activeTab === 'plugins' || this.activeTab === 'themes')) {
-      this.renderTab();
+    if (
+      this.isOpen &&
+      this.activeView === 'settings' &&
+      this.settingsCategory === 'extensions'
+    ) {
+      this.renderActiveView();
     }
   }
 
   setLibrary(snapshot: StremioLibrarySnapshot): void {
     this.library = snapshot;
     this.librarySyncing = false;
-    if (this.isOpen && (this.activeTab === 'library' || this.activeTab === 'now')) {
-      // Preserve focus if user is actively typing in the library search box
-      const activeSearch = this.shadow.activeElement?.hasAttribute('data-lib-search');
-      if (this.activeTab === 'library' && activeSearch) {
-        this.updateLibraryListOnly();
-      } else {
-        this.renderTab();
-      }
+    if (this.isOpen && this.activeView === 'settings' && this.settingsCategory === 'home') {
+      this.renderActiveView();
     }
   }
 
   setUpdateStatus(status: UpdateStatus): void {
     this.updateStatus = status;
-    if (this.isOpen && this.activeTab === 'now') {
-      this.renderTab();
+    if (this.isOpen && this.activeView === 'settings' && this.settingsCategory === 'player') {
+      this.renderActiveView();
     }
   }
 
@@ -1310,17 +1935,19 @@ export class EnhancedPanel {
     if (filePath) {
       this.offlinePlayError = '';
     }
-    this.updateFabSubtlety(this.tracker.getSnapshot());
-    if (this.isOpen && this.activeTab === 'downloads') {
-      this.renderTab();
+    this.syncWorkspacePosition();
+    this.updateTriggerVisibility(this.tracker.getSnapshot());
+    if (this.isOpen && this.activeView === 'offline') {
+      this.renderActiveView();
     }
   }
 
   setWatchPartyState(state: WatchPartyState): void {
     this.watchPartyState = state;
-    if (this.isOpen && this.activeTab === 'party') {
-      if (!this.updateWatchPartyLiveInPlace()) {
-        this.renderTab();
+    this.sidebarNav.setWatchPartyInfo(state.status, state.members.length);
+    if (this.isOpen && this.activeView === 'party') {
+      if (!updateWatchPartyViewInPlace(this.workspaceBodyEl, state)) {
+        this.renderActiveView();
       }
     }
   }
@@ -1329,12 +1956,70 @@ export class EnhancedPanel {
     if (prefillCode) {
       this.partyJoinDraftCode = prefillCode;
     }
-    this.activeTab = 'party';
-    this.updateTabButtons();
-    if (!this.isOpen) {
-      this.open();
+    this.openView('party');
+  }
+
+  openDebugTab(): void {
+    this.settingsCategory = 'diagnostics';
+    this.openView('settings');
+  }
+
+  openView(view: ActiveView): void {
+    const viewChanged = this.activeView !== view || !this.isOpen;
+    this.activeView = view;
+    this.isOpen = true;
+    this.capturingHotkey = false;
+
+    const isFullPage = view !== 'quick';
+    this.syncWorkspacePosition();
+    this.workspaceEl.classList.toggle('open', isFullPage);
+    this.backdropEl.classList.toggle('open', !isFullPage);
+    this.quickDrawerEl.classList.toggle('open', !isFullPage);
+
+    this.sidebarNav.setActiveView(isFullPage ? view : null);
+    setOverlaySlotVar('--se-drawer-open', '1');
+    this.updateTriggerVisibility(this.tracker.getSnapshot());
+
+    if (view === 'settings') {
+      void this.refreshExtensions();
+      void this.refreshServerStatus();
+    } else if (view === 'quick') {
+      void this.refreshServerStatus();
+    }
+    this.syncDebugPolling();
+    if (view === 'settings' && this.settingsCategory === 'diagnostics') {
+      void this.refreshDebugSnapshot();
+    }
+    this.renderActiveView(viewChanged);
+  }
+
+  open(): void {
+    const snap = this.tracker.getSnapshot();
+    if (snap.isPlayerRoute && !this.activeOfflineFilePath) {
+      this.openView('quick');
     } else {
-      this.renderTab(true);
+      this.openView('settings');
+    }
+  }
+
+  close(): void {
+    this.isOpen = false;
+    this.capturingHotkey = false;
+    this.syncDebugPolling();
+    this.workspaceEl.classList.remove('open');
+    this.backdropEl.classList.remove('open');
+    this.quickDrawerEl.classList.remove('open');
+    this.modalEl.classList.remove('open');
+    this.sidebarNav.setActiveView(null);
+    setOverlaySlotVar('--se-drawer-open', '0');
+    this.updateTriggerVisibility(this.tracker.getSnapshot());
+  }
+
+  toggle(): void {
+    if (this.isOpen) {
+      this.close();
+    } else {
+      this.open();
     }
   }
 
@@ -1363,7 +2048,7 @@ export class EnhancedPanel {
         message: 'Active subtitle is embedded in the video (already synced).',
       };
       this.lastSubSyncResult = res;
-      if (this.isOpen && this.activeTab === 'now') this.renderTab();
+      if (this.isOpen && this.activeView === 'quick') this.renderActiveView();
       return res;
     }
 
@@ -1372,7 +2057,7 @@ export class EnhancedPanel {
     const mediaKeyAtStart = buildMediaEpisodeKey(this.tracker.getSnapshot().media);
 
     this.subSyncRunning = true;
-    if (this.isOpen && this.activeTab === 'now') this.renderTab();
+    if (this.isOpen && this.activeView === 'quick') this.renderActiveView();
     try {
       const snap = this.tracker.getSnapshot();
       const res = await this.bridge.autoSyncSubtitles({
@@ -1444,50 +2129,8 @@ export class EnhancedPanel {
       return res;
     } finally {
       this.subSyncRunning = false;
-      if (this.isOpen && this.activeTab === 'now') this.renderTab();
+      if (this.isOpen && this.activeView === 'quick') this.renderActiveView();
     }
-  }
-
-  openDebugTab(): void {
-    this.activeTab = 'debug';
-    this.updateTabButtons();
-    if (!this.isOpen) {
-      this.open();
-    } else {
-      this.syncDebugPolling();
-      void this.refreshDebugSnapshot();
-      this.renderTab(true);
-    }
-  }
-
-  open(): void {
-    this.isOpen = true;
-    this.backdrop.classList.add('open');
-    this.drawer.classList.add('open');
-    setOverlaySlotVar('--se-drawer-open', '1');
-    void this.refreshExtensions();
-    void this.refreshServerStatus();
-    this.syncDebugPolling();
-    if (this.activeTab === 'debug') {
-      void this.refreshDebugSnapshot();
-    }
-    this.renderTab();
-  }
-
-  close(): void {
-    this.isOpen = false;
-    this.capturingHotkey = false;
-    this.syncDebugPolling();
-    this.backdrop.classList.remove('open');
-    this.drawer.classList.remove('open');
-    this.modalEl.classList.remove('open');
-    setOverlaySlotVar('--se-drawer-open', '0');
-    this.updateFabSubtlety(this.tracker.getSnapshot());
-  }
-
-  toggle(): void {
-    if (this.isOpen) this.close();
-    else this.open();
   }
 
   private attachToViewport(): void {
@@ -1497,21 +2140,44 @@ export class EnhancedPanel {
     }
   }
 
-  private updateFabSubtlety(snapshot: PlaybackSnapshot): void {
-    if (((snapshot.isPlayerRoute && !snapshot.paused) || Boolean(this.activeOfflineFilePath)) && !this.isOpen) {
-      this.fabBtn.classList.add('hidden-for-video');
-    } else {
-      this.fabBtn.classList.remove('hidden-for-video');
-    }
+  private syncWorkspacePosition(): void {
+    const snap = this.tracker.getSnapshot();
+    const shouldFullBleed =
+      !this.sidebarMounted || Boolean(this.activeOfflineFilePath) || snap.isPlayerRoute;
+    this.workspaceEl.classList.toggle('full-bleed', shouldFullBleed);
   }
 
-  private handleGlobalKeyDown = (event: KeyboardEvent): void => {
+  private syncDownloadBadge(): void {
+    const vm = buildOfflineLibraryViewModel(this.downloadsState.items, '', 'all');
+    this.sidebarNav.setActiveDownloadsCount(vm.activeCount);
+  }
+
+  private updateTriggerVisibility(snapshot: PlaybackSnapshot): void {
+    const isWebShell = document.documentElement.hasAttribute('data-se-web-shell');
+    const showPlayerTrigger =
+      snapshot.isPlayerRoute &&
+      snapshot.paused &&
+      !this.activeOfflineFilePath &&
+      !this.isOpen &&
+      !isWebShell;
+    this.playerTriggerBtn.classList.toggle('visible', showPlayerTrigger);
+
+    const showFallbackTrigger =
+      !this.sidebarMounted &&
+      !snapshot.isPlayerRoute &&
+      !this.activeOfflineFilePath &&
+      !this.isOpen &&
+      !isWebShell;
+    this.fallbackTriggerBtn.classList.toggle('visible', showFallbackTrigger);
+  }
+
+  private readonly handleGlobalKeyDown = (event: KeyboardEvent): void => {
     if (this.capturingHotkey && this.isOpen) {
       event.preventDefault();
       event.stopPropagation();
       if (event.key === 'Escape') {
         this.capturingHotkey = false;
-        this.renderTab();
+        this.renderActiveView();
         return;
       }
       if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return;
@@ -1532,7 +2198,11 @@ export class EnhancedPanel {
     if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'd') {
       event.preventDefault();
       event.stopPropagation();
-      if (this.isOpen && this.activeTab === 'debug') {
+      if (
+        this.isOpen &&
+        this.activeView === 'settings' &&
+        this.settingsCategory === 'diagnostics'
+      ) {
         this.close();
       } else {
         this.openDebugTab();
@@ -1550,19 +2220,15 @@ export class EnhancedPanel {
     }
   };
 
-  private updateTabButtons(): void {
-    for (const btn of Array.from(this.shadow.querySelectorAll<HTMLButtonElement>('.tab-btn'))) {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    }
-  }
-
   private async refreshExtensions(): Promise<void> {
     try {
       this.extensions = await this.bridge.listExtensions();
-      if (this.isOpen && (this.activeTab === 'plugins' || this.activeTab === 'themes')) {
-        this.renderTab();
+      if (
+        this.isOpen &&
+        this.activeView === 'settings' &&
+        this.settingsCategory === 'extensions'
+      ) {
+        this.renderActiveView();
       }
     } catch {
       // Ignore transient errors
@@ -1577,8 +2243,12 @@ export class EnhancedPanel {
       ]);
       this.serverStatus = srv;
       this.mpvStatus = mpv;
-      if (this.isOpen && (this.activeTab === 'now' || this.activeTab === 'skip')) {
-        this.renderTab();
+      if (
+        this.isOpen &&
+        this.activeView === 'settings' &&
+        this.settingsCategory === 'player'
+      ) {
+        this.renderActiveView();
       }
     } catch {
       // Ignore
@@ -1587,47 +2257,22 @@ export class EnhancedPanel {
 
   private async saveSettingsPatch(patch: Partial<AppSettings>): Promise<void> {
     this.settings = await this.bridge.updateSettings(patch);
-    if (this.isOpen && this.activeTab !== 'party') {
-      this.renderTab();
+    if (this.isOpen && (this.activeView === 'settings' || this.activeView === 'quick')) {
+      this.renderActiveView();
     }
-  }
-
-  private renderTab(resetScroll = false): void {
-    const prevScroll = resetScroll ? 0 : this.bodyEl.scrollTop;
-    switch (this.activeTab) {
-      case 'now':
-        this.renderNowPlayingTab();
-        break;
-      case 'downloads':
-        this.renderDownloadsTab();
-        break;
-      case 'party':
-        this.renderWatchPartyTab();
-        break;
-      case 'library':
-        this.renderLibraryTab();
-        break;
-      case 'skip':
-        this.renderSkipTab();
-        break;
-      case 'plugins':
-        this.renderExtensionsTab('plugin');
-        break;
-      case 'themes':
-        this.renderExtensionsTab('theme');
-        break;
-      case 'debug':
-        this.renderDebugTab();
-        break;
-    }
-    this.bodyEl.scrollTop = prevScroll;
   }
 
   private syncDebugPolling(): void {
-    const shouldPoll = this.isOpen && this.activeTab === 'debug';
+    const shouldPoll =
+      this.isOpen && this.activeView === 'settings' && this.settingsCategory === 'diagnostics';
     if (shouldPoll && this.debugPollTimer === null) {
       this.debugPollTimer = window.setInterval(() => {
-        if (this.isOpen && this.activeTab === 'debug' && !this.debugBusy) {
+        if (
+          this.isOpen &&
+          this.activeView === 'settings' &&
+          this.settingsCategory === 'diagnostics' &&
+          !this.debugBusy
+        ) {
           void this.refreshDebugSnapshot();
         }
       }, 1500);
@@ -1641,261 +2286,252 @@ export class EnhancedPanel {
     try {
       const snap = await this.bridge.getDebugSnapshot();
       this.debugSnapshot = snap;
-      if (this.isOpen && this.activeTab === 'debug') {
-        this.renderDebugTab(true);
+      if (
+        this.isOpen &&
+        this.activeView === 'settings' &&
+        this.settingsCategory === 'diagnostics'
+      ) {
+        this.renderDiagnosticsIntoCurrentSettings(true);
       }
     } catch {
       // Ignore transient IPC errors
     }
   }
 
-  private buildLibraryItemsHtml(): string {
-    const lib = this.library;
-    const q = this.librarySearch.trim().toLowerCase();
-
-    if (this.librarySubTab === 'addons') {
-      const addons = q
-        ? lib.addons.filter(
-            (a) =>
-              a.name.toLowerCase().includes(q) ||
-              a.id.toLowerCase().includes(q) ||
-              a.types.some((t) => t.toLowerCase().includes(q)),
-          )
-        : lib.addons;
-      if (addons.length === 0) {
-        return `<div class="empty">${q ? 'No addons match your filter.' : 'No addons synced yet.'}</div>`;
-      }
-      return `
-        <div class="section">
-          <div class="divider-list">
-            ${addons
-              .map(
-                (a) => `
-                  <div class="divider-row">
-                    <div class="row">
-                      <div class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</div>
-                      <span class="se-mono" style="font-size:11.5px; color:var(--se-text-muted); flex-shrink:0;">v${escapeHtml(a.version)}</span>
-                    </div>
-                    ${a.description ? `<div class="setting-hint">${escapeHtml(a.description.slice(0, 140))}</div>` : ''}
-                    <div style="font-size:11px; color:var(--se-text-subtle); margin-top:4px; overflow-wrap:break-word;">${escapeHtml(a.types.join(' · ') || a.id)}</div>
-                  </div>
-                `,
-              )
-              .join('')}
-          </div>
-        </div>
-      `;
+  private renderActiveView(resetScroll = false): void {
+    if (this.activeView === 'quick') {
+      const prev = resetScroll ? 0 : this.quickBodyEl.scrollTop;
+      this.renderQuickControlsDrawer();
+      this.quickBodyEl.scrollTop = prev;
+      return;
     }
 
-    const sourceList =
-      this.librarySubTab === 'watching'
-        ? lib.watching
-        : this.librarySubTab === 'watchlist'
-          ? lib.watchlist
-          : lib.watched;
-    const showProgress = this.librarySubTab === 'watching';
-    const filtered = q
-      ? sourceList.filter(
-          (i) =>
-            i.name.toLowerCase().includes(q) ||
-            i.id.toLowerCase().includes(q) ||
-            i.type.toLowerCase().includes(q),
-        )
-      : sourceList;
-
-    if (filtered.length === 0) {
-      return `<div class="empty">${q ? 'No items match your filter.' : 'No items in this list yet.'}</div>`;
+    const prevScroll = resetScroll ? 0 : this.workspaceBodyEl.scrollTop;
+    switch (this.activeView) {
+      case 'offline':
+        this.renderOfflineView();
+        break;
+      case 'party':
+        this.renderPartyView();
+        break;
+      case 'settings':
+        this.renderSettingsView();
+        break;
     }
-
-    return filtered
-      .slice(0, 60)
-      .map((item: StremioLibraryItem) => {
-        const ep =
-          item.state.season !== undefined && item.state.episode !== undefined
-            ? `S${String(item.state.season).padStart(2, '0')}E${String(item.state.episode).padStart(2, '0')}`
-            : '';
-        let timeText = '';
-        if (item.state.timeOffsetMs > 0 && item.state.durationMs > 0) {
-          timeText = `${formatTimestamp(item.state.timeOffsetMs / 1000)} / ${formatTimestamp(item.state.durationMs / 1000)} (${item.state.progressPercent}%)`;
-        } else if (item.state.timeOffsetMs > 0) {
-          timeText = `at ${formatTimestamp(item.state.timeOffsetMs / 1000)}`;
-        } else if (showProgress && item.state.durationMs > 0) {
-          timeText = `0:00 / ${formatTimestamp(item.state.durationMs / 1000)}`;
-        }
-        const lastWatchedStr = item.state.lastWatched
-          ? new Date(item.state.lastWatched).toLocaleDateString(undefined, {
-              month: 'short',
-              day: 'numeric',
-            })
-          : '';
-        const subLine = [ep, timeText || item.type, lastWatchedStr].filter(Boolean).join(' · ');
-        const skipSummary =
-          item.skipSegments && item.skipSegments.length > 0
-            ? `<div class="lib-skips">${item.skipSegments
-                .map(
-                  (s) =>
-                    `${escapeHtml(SEGMENT_LABELS[s.type])} ${formatTimestamp(s.startSec)}–${formatTimestamp(s.endSec)}`,
-                )
-                .join(' · ')}</div>`
-            : '';
-        const initials = item.name.slice(0, 2).toUpperCase();
-        const posterHtml = item.poster
-          ? `<img class="lib-poster" src="${escapeHtml(item.poster)}" alt="${escapeHtml(item.name)}" referrerpolicy="no-referrer" loading="lazy" />`
-          : `<div class="lib-poster" aria-hidden="true">${escapeHtml(initials)}</div>`;
-        const barHtml =
-          item.state.progressPercent > 0
-            ? `<div class="progress-track" style="margin-top:6px; height:3px;"><div class="progress-fill" style="width:${item.state.progressPercent}%"></div></div>`
-            : '';
-
-        return `
-          <div class="lib-item" role="button" tabindex="0" data-open-type="${escapeHtml(item.type)}" data-open-id="${escapeHtml(item.id)}">
-            ${posterHtml}
-            <div class="lib-info">
-              <div class="lib-name">${escapeHtml(item.name)}</div>
-              <div class="lib-sub">${escapeHtml(subLine)}</div>
-              ${barHtml}
-              ${skipSummary}
-            </div>
-          </div>
-        `;
-      })
-      .join('');
+    this.workspaceBodyEl.scrollTop = prevScroll;
   }
 
-  private updateLibraryListOnly(): void {
-    const listEl = this.bodyEl.querySelector<HTMLElement>('[data-lib-list]');
-    if (listEl) {
-      listEl.innerHTML = this.buildLibraryItemsHtml();
-    }
-  }
-
-  private renderLibraryTab(): void {
-    const lib = this.library;
-    const sourceMap: Record<StremioLibrarySnapshot['source'], { label: string; cls: string }> = {
-      cloud: { label: 'Synced (Stremio Cloud)', cls: 'ok' },
-      'local-stremio': { label: 'Local Stremio Cache', cls: 'ok' },
-      'web-session': { label: 'Web Session Cache', cls: 'warn' },
-      none: { label: 'Not Synced', cls: 'muted' },
+  private getOfflineViewState() {
+    return {
+      downloads: this.downloadsState,
+      activeOfflineFilePath: this.activeOfflineFilePath,
+      playError: this.offlinePlayError,
+      searchQuery: this.offlineSearch,
+      filter: this.offlineFilter,
     };
-    const status = sourceMap[lib.source];
-    const userLabel = lib.user?.email || lib.user?.fullname || 'Local Session';
-    const syncedTime = lib.syncedAt ? new Date(lib.syncedAt).toLocaleTimeString() : 'Never';
+  }
 
-    this.bodyEl.innerHTML = `
-      <div class="section">
-        <div class="section-head">
-          <h3 class="section-title">Account Sync</h3>
-          <span class="se-status ${status.cls}">${escapeHtml(status.label)}</span>
-        </div>
-        <div class="section-meta" style="margin-bottom:4px; color:var(--se-text-secondary);">${escapeHtml(userLabel)}</div>
-        <div class="section-meta se-tabular" style="margin-bottom:12px;">
-          Last synced ${escapeHtml(syncedTime)} · ${lib.totalItems} items · ${lib.addons.length} addons${lib.hydratedFromLocal ? ' · Imported locally' : ''}
-        </div>
-        ${lib.error ? `<div class="notice" style="margin-bottom:12px;">${escapeHtml(lib.error)}</div>` : ''}
-        <div class="row-wrap">
-          <button class="btn primary" data-action="sync-library" ${this.librarySyncing ? 'disabled' : ''}>
-            ${SE_ICONS.refresh} ${this.librarySyncing ? 'Syncing...' : 'Sync Now'}
-          </button>
-          <button class="btn" data-action="reimport-local" title="Import profile, addons, settings, and library from local Stremio Desktop">
-            Import Local
-          </button>
-        </div>
-      </div>
-
-      <div class="segmented" role="tablist" aria-label="Library category">
-        <button class="seg-btn ${this.librarySubTab === 'watching' ? 'active' : ''}" data-subtab="watching" type="button">
-          Watching (${lib.watching.length})
-        </button>
-        <button class="seg-btn ${this.librarySubTab === 'watchlist' ? 'active' : ''}" data-subtab="watchlist" type="button">
-          Watchlist (${lib.watchlist.length})
-        </button>
-        <button class="seg-btn ${this.librarySubTab === 'watched' ? 'active' : ''}" data-subtab="watched" type="button">
-          Watched (${lib.watched.length})
-        </button>
-        <button class="seg-btn ${this.librarySubTab === 'addons' ? 'active' : ''}" data-subtab="addons" type="button">
-          Addons (${lib.addons.length})
-        </button>
-      </div>
-
-      <input class="input" type="search" placeholder="Filter ${this.librarySubTab}..." value="${escapeHtml(this.librarySearch)}" data-lib-search aria-label="Filter library items" />
-
-      <div style="display:flex; flex-direction:column; gap:8px;" data-lib-list>
-        ${this.buildLibraryItemsHtml()}
-      </div>
-    `;
-
-    this.bodyEl.querySelector('[data-action="sync-library"]')?.addEventListener('click', async () => {
-      this.librarySyncing = true;
-      if (this.isOpen && this.activeTab === 'library') this.renderTab();
-      try {
-        this.library = await this.bridge.syncLibrary();
-      } finally {
-        this.librarySyncing = false;
-        if (this.isOpen && this.activeTab === 'library') this.renderTab();
-      }
+  private renderOfflineView(): void {
+    renderOfflineLibraryView(this.workspaceBodyEl, this.getOfflineViewState(), {
+      onSearchChanged: (query) => {
+        this.offlineSearch = query;
+        updateOfflineLibraryContentOnly(this.workspaceBodyEl, this.getOfflineViewState());
+      },
+      onFilterChanged: (filter) => {
+        this.offlineFilter = filter;
+        this.renderActiveView(true);
+      },
+      onChooseDirectory: () => {
+        void this.bridge.chooseDownloadDirectory().then((dir) => {
+          if (!dir) return;
+          this.downloadsState = { ...this.downloadsState, directory: dir };
+          void this.bridge.getDownloads().then((d) => {
+            this.downloadsState = d;
+            this.syncDownloadBadge();
+            if (this.isOpen && this.activeView === 'offline') this.renderActiveView();
+          });
+          if (this.isOpen && this.activeView === 'offline') this.renderActiveView();
+        });
+      },
+      onOpenFolder: () => {
+        void this.bridge.openDownloadsFolder();
+      },
+      onPlayItem: (itemId) => {
+        const item = this.downloadsState.items.find((i) => i.id === itemId);
+        if (!item) return;
+        void (async () => {
+          this.offlinePlayError = '';
+          const res = this.onPlayOfflineItem
+            ? await this.onPlayOfflineItem(item)
+            : await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
+          if (res.ok) {
+            this.activeOfflineFilePath = item.filePath;
+            this.close();
+          } else {
+            this.offlinePlayError = res.error || 'Could not start offline playback.';
+            if (this.isOpen && this.activeView === 'offline') this.renderActiveView();
+          }
+        })();
+      },
+      onStopOffline: () => {
+        this.activeOfflineFilePath = null;
+        if (this.onStopOfflineItem) {
+          this.onStopOfflineItem();
+        } else {
+          void this.bridge.mpvStopLocalFile();
+        }
+        this.updateTriggerVisibility(this.tracker.getSnapshot());
+        if (this.isOpen && this.activeView === 'offline') this.renderActiveView();
+      },
+      onPauseDownload: (id) => {
+        void this.bridge.pauseDownload(id);
+      },
+      onResumeDownload: (id) => {
+        void this.bridge.resumeDownload(id);
+      },
+      onCancelDownload: (id) => {
+        void this.bridge.cancelDownload(id);
+      },
+      onDeleteDownload: (id) => {
+        void this.bridge.removeDownload(id, true);
+      },
     });
+  }
 
-    this.bodyEl.querySelector('[data-action="reimport-local"]')?.addEventListener('click', async () => {
-      await this.bridge.reimportLocalStremio();
-    });
-
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-subtab]'))) {
-      btn.addEventListener('click', () => {
-        this.librarySubTab = btn.dataset.subtab as LibrarySubTab;
-        this.renderTab();
-      });
-    }
-
-    const openItem = (row: HTMLElement | null) => {
-      if (!row) return;
-      const type = row.dataset.openType || 'movie';
-      const id = row.dataset.openId;
-      if (!id) return;
-      window.location.hash = `#/detail/${encodeURIComponent(type)}/${encodeURIComponent(id)}`;
-      this.close();
+  private renderPartyView(): void {
+    const setCopyFeedback = (msg: string) => {
+      this.partyCopyFeedback = msg;
+      const fb = this.workspaceBodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
+      if (fb) fb.textContent = msg;
+      window.setTimeout(() => {
+        if (this.partyCopyFeedback === msg) {
+          this.partyCopyFeedback = '';
+          const curFb = this.workspaceBodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
+          if (curFb) curFb.textContent = '';
+        }
+      }, 2200);
     };
 
-    const listEl = this.bodyEl.querySelector<HTMLElement>('[data-lib-list]');
-    listEl?.addEventListener('click', (e) => {
-      openItem((e.target as HTMLElement | null)?.closest<HTMLElement>('[data-open-id]') ?? null);
-    });
-    listEl?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        const row = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-open-id]') ?? null;
-        if (row) {
-          e.preventDefault();
-          openItem(row);
-        }
-      }
-    });
-
-    const searchInput = this.bodyEl.querySelector<HTMLInputElement>('[data-lib-search]');
-    searchInput?.addEventListener('input', () => {
-      this.librarySearch = searchInput.value;
-      this.updateLibraryListOnly();
-    });
+    renderWatchPartyView(
+      this.workspaceBodyEl,
+      {
+        party: this.watchPartyState,
+        defaultNickname: this.settings.watchParty.nickname,
+        defaultHostOnly: this.settings.watchParty.hostOnlyControl,
+        joinDraftCode: this.partyJoinDraftCode,
+        copyFeedback: this.partyCopyFeedback,
+        busy: this.partyBusy,
+      },
+      {
+        onJoinDraftChanged: (code) => {
+          this.partyJoinDraftCode = code;
+        },
+        onCreateRoom: (nickname, hostOnlyControl) => {
+          if (this.partyBusy) return;
+          void (async () => {
+            this.partyBusy = true;
+            this.renderActiveView();
+            try {
+              this.settings = await this.bridge.updateSettings({
+                watchParty: { ...this.settings.watchParty, nickname, hostOnlyControl },
+              });
+              const next = await this.bridge.createWatchParty({ nickname, hostOnlyControl });
+              this.watchPartyState = next;
+              this.sidebarNav.setWatchPartyInfo(next.status, next.members.length);
+            } finally {
+              this.partyBusy = false;
+              if (this.isOpen && this.activeView === 'party') this.renderActiveView();
+            }
+          })();
+        },
+        onJoinRoom: (code, nickname) => {
+          if (this.partyBusy) return;
+          void (async () => {
+            this.partyBusy = true;
+            this.renderActiveView();
+            try {
+              this.settings = await this.bridge.updateSettings({
+                watchParty: { ...this.settings.watchParty, nickname },
+              });
+              this.partyJoinDraftCode = '';
+              const next = await this.bridge.joinWatchParty({ code, nickname });
+              this.watchPartyState = next;
+              this.sidebarNav.setWatchPartyInfo(next.status, next.members.length);
+            } finally {
+              this.partyBusy = false;
+              if (this.isOpen && this.activeView === 'party') this.renderActiveView();
+            }
+          })();
+        },
+        onCopyCode: () => {
+          const code = this.watchPartyState.roomCode;
+          if (!code) return;
+          void navigator.clipboard.writeText(code).catch(() => {});
+          setCopyFeedback(`Copied code ${code}`);
+        },
+        onCopyInviteLink: () => {
+          const link = this.watchPartyState.inviteLink;
+          if (!link) return;
+          void navigator.clipboard.writeText(link).catch(() => {});
+          setCopyFeedback('Copied invite link');
+        },
+        onToggleHostOnly: (hostOnly) => {
+          void this.bridge.setWatchPartyHostOnly(hostOnly).then((next) => {
+            this.watchPartyState = next;
+            if (
+              this.isOpen &&
+              this.activeView === 'party' &&
+              !updateWatchPartyViewInPlace(this.workspaceBodyEl, next)
+            ) {
+              this.renderActiveView();
+            }
+          });
+        },
+        onOpenRemotePlayback: () => {
+          const rp = this.watchPartyState.remotePlayback;
+          if (!rp) return;
+          this.close();
+          if (this.onJoinRemotePlayback) {
+            this.onJoinRemotePlayback();
+            return;
+          }
+          const hash =
+            rp.type === 'series' && rp.videoId && rp.videoId.includes(':')
+              ? `#/detail/series/${encodeURIComponent(rp.imdbId)}/${encodeURIComponent(rp.videoId)}`
+              : `#/detail/${encodeURIComponent(rp.type)}/${encodeURIComponent(rp.imdbId)}`;
+          window.location.hash = hash;
+        },
+        onLeaveRoom: () => {
+          if (this.partyBusy) return;
+          void (async () => {
+            this.partyBusy = true;
+            this.renderActiveView();
+            try {
+              const next = await this.bridge.leaveWatchParty();
+              this.watchPartyState = next;
+              this.sidebarNav.setWatchPartyInfo(next.status, next.members.length);
+            } finally {
+              this.partyBusy = false;
+              if (this.isOpen && this.activeView === 'party') this.renderActiveView();
+            }
+          })();
+        },
+        onSendChat: (text) => {
+          void this.bridge.sendWatchPartyChat(text);
+        },
+      },
+    );
   }
 
-  private renderNowPlayingTab(): void {
+  /* ───────────────────────────────────────────────────────────────────────────
+   * Player-Only Quick Controls Slide-Over
+   * ─────────────────────────────────────────────────────────────────────────── */
+
+  private renderQuickControlsDrawer(): void {
     const snap = this.tracker.getSnapshot();
-    const srv = this.serverStatus;
-    const srvClass = srv?.online ? 'ok' : 'warn';
-    const srvDetails = [
-      srv?.managedByApp ? 'Managed' : null,
-      srv?.keyframeSeekFixActive ? 'Keyframe Fix' : null,
-      srv?.transcodeProfile ? `GPU ${srv.transcodeProfile}` : null,
-    ]
-      .filter(Boolean)
-      .join(' · ');
-    const srvLabel = srv
-      ? srv.online
-        ? `Connected · 127.0.0.1:11470${srvDetails ? ` · ${srvDetails}` : ''}`
-        : `Offline${srv.error ? ` · ${srv.error}` : ''}`
-      : 'Checking...';
-
     const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
 
-    let mediaHtml = `<div class="empty">Not currently playing. Open a movie or episode to view live playback tracking and skip markers.</div>`;
+    let mediaHtml = `<div class="empty">Not currently playing. Open a movie or episode to use live playback controls.</div>`;
     if (snap.isPlayerRoute && snap.media) {
       const m = snap.media;
       const epTag =
@@ -1909,7 +2545,10 @@ export class EnhancedPanel {
       mediaHtml = `
         <div class="media-title">${escapeHtml(m.title || m.rawId)}</div>
         <div class="media-sub">
-          ${[epTag, m.episodeTitle, idText].filter((v): v is string => Boolean(v)).map(escapeHtml).join(' · ')}
+          ${[epTag, m.episodeTitle, idText]
+            .filter((v): v is string => Boolean(v))
+            .map(escapeHtml)
+            .join(' · ')}
         </div>
         <div class="row">
           <span class="time-readout" data-live-time>${formatTimestamp(snap.currentTime)} / ${formatTimestamp(snap.duration)}</span>
@@ -1940,8 +2579,8 @@ export class EnhancedPanel {
                     <div class="seg-time">${formatTimestamp(seg.startSec)} – ${formatTimestamp(seg.endSec)} · ${escapeHtml(seg.source)}${conf}</div>
                   </div>
                   <div class="row-wrap">
-                    <button class="btn compact" data-jump-sec="${seg.startSec}" title="Jump to start">Start</button>
-                    <button class="btn compact primary" data-jump-sec="${seg.endSec}" title="Skip to end">Skip</button>
+                    <button class="btn compact" type="button" data-jump-sec="${seg.startSec}" title="Jump to start">Start</button>
+                    <button class="btn compact primary" type="button" data-jump-sec="${seg.endSec}" title="Skip to end">Skip</button>
                   </div>
                 </div>
               `;
@@ -1951,39 +2590,261 @@ export class EnhancedPanel {
       `;
     }
 
-    const u = this.updateStatus;
-    let updateStatusCls = 'muted';
-    let updateStatusText = `v${u.currentVersion}`;
-    let updateActionText = 'Check Updates';
-    let updateActionId = 'check-updates';
-    let updateActionDisabled = false;
+    const currentDelay =
+      this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind === 'embedded'
+        ? this.embeddedNudgeDelaySec
+        : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
 
-    if (u.phase === 'checking') {
-      updateStatusText = 'Checking GitHub...';
-      updateActionDisabled = true;
-    } else if (u.phase === 'available') {
-      updateStatusCls = 'ok';
-      updateStatusText = `v${u.availableVersion} available`;
-      updateActionText = 'Update & Relaunch';
-      updateActionId = 'install-update';
-    } else if (u.phase === 'downloading') {
-      updateStatusCls = 'warn';
-      updateStatusText = `Downloading ${u.downloadPercent ?? 0}%`;
-      updateActionDisabled = true;
-    } else if (u.phase === 'downloaded') {
-      updateStatusCls = 'ok';
-      updateStatusText = `v${u.availableVersion} ready`;
-      updateActionText = 'Relaunch Now';
-      updateActionId = 'relaunch-update';
-    } else if (u.phase === 'up-to-date') {
-      updateStatusCls = 'ok';
-      updateStatusText = `v${u.currentVersion} · Up to date`;
-    } else if (u.phase === 'unsupported') {
-      updateStatusText = `v${u.currentVersion} · Local build`;
-    } else if (u.phase === 'error') {
-      updateStatusCls = 'warn';
-      updateStatusText = u.error ? u.error.slice(0, 48) : 'Check failed';
+    this.quickBodyEl.innerHTML = `
+      <div class="section">
+        <div class="section-head">
+          <h3 class="section-title">Live Playback</h3>
+        </div>
+        ${mediaHtml}
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h3 class="section-title">Subtitle Sync</h3>
+          <button class="btn compact primary" type="button" data-action="auto-sync-subs" ${this.subSyncRunning ? 'disabled' : ''}>
+            ${this.subSyncRunning ? 'Syncing...' : 'Auto-Sync'}
+          </button>
+        </div>
+        <div class="section-meta" style="margin-bottom:10px;">
+          ${
+            this.lastSubSyncResult
+              ? escapeHtml(this.lastSubSyncResult.message)
+              : 'Aligns external subtitles using embedded reference tracks or speech detection.'
+          }
+        </div>
+        <div class="nudge-row">
+          <button class="btn compact se-mono" type="button" data-sub-nudge="-0.5">-0.5s</button>
+          <button class="btn compact se-mono" type="button" data-sub-nudge="-0.1">-0.1s</button>
+          <button class="btn compact se-mono" type="button" data-sub-reset title="Reset subtitle delay">${currentDelay.toFixed(2)}s</button>
+          <button class="btn compact se-mono" type="button" data-sub-nudge="0.1">+0.1s</button>
+          <button class="btn compact se-mono" type="button" data-sub-nudge="0.5">+0.5s</button>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h3 class="section-title">Anime4K Upscaling</h3>
+          <span class="section-meta se-mono">Ctrl+Shift+U</span>
+        </div>
+        <div class="row">
+          <span class="setting-label" style="font-size:12.5px;">Shader Preset</span>
+          <select class="select" data-quick-anime-preset>
+            <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
+            <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
+            <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
+            <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
+            <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-head">
+          <h3 class="section-title">Skip Markers</h3>
+          <button class="btn compact" type="button" data-action="refetch-segments">${SE_ICONS.refresh} Refetch</button>
+        </div>
+        ${segmentsHtml}
+      </div>
+    `;
+
+    const liveMediaKey = buildMediaEpisodeKey(snap.media);
+    if (liveMediaKey !== this.lastNudgeMediaKey) {
+      this.lastNudgeMediaKey = liveMediaKey;
+      this.embeddedNudgeDelaySec = 0;
     }
+
+    this.quickBodyEl.querySelector('[data-action="auto-sync-subs"]')?.addEventListener('click', () => {
+      void this.runAutoSyncSubtitles();
+    });
+
+    for (const btn of Array.from(
+      this.quickBodyEl.querySelectorAll<HTMLButtonElement>('[data-sub-nudge]'),
+    )) {
+      btn.addEventListener('click', () => {
+        const delta = Number(btn.dataset.subNudge || 0);
+        const activeKind = this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind ?? 'none';
+        const hasRetimed = Boolean(this.subtitleFixer?.getHasRetimedMpvSub());
+        const cur =
+          activeKind === 'embedded' || hasRetimed
+            ? this.embeddedNudgeDelaySec
+            : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
+        const action = resolveSubtitleDelayAction({
+          activeSubKind: activeKind,
+          hasRetimedMpvSub: hasRetimed,
+          requestedDelaySec: cur + delta,
+          isReset: false,
+        });
+        let appliedViaStremio = false;
+        if (action.applyExternalDelay) {
+          appliedViaStremio = Boolean(
+            this.subtitleFixer?.setExternalSubtitleDelaySec(action.delaySec),
+          );
+        }
+        if (
+          action.applyMpvSubDelay ||
+          (action.fallbackToMpvIfExternalUnapplied && !appliedViaStremio)
+        ) {
+          if (activeKind === 'embedded' || hasRetimed) {
+            this.embeddedNudgeDelaySec = action.delaySec;
+          }
+          void this.bridge.mpvSetSubDelay(action.delaySec);
+        }
+        this.renderActiveView();
+      });
+    }
+
+    this.quickBodyEl.querySelector('[data-sub-reset]')?.addEventListener('click', () => {
+      this.embeddedNudgeDelaySec = 0;
+      this.subtitleFixer?.setExternalSubtitleDelaySec(0);
+      void this.bridge.mpvSetSubDelay(0);
+      this.lastSubSyncResult = null;
+      this.renderActiveView();
+    });
+
+    this.quickBodyEl
+      .querySelector<HTMLSelectElement>('[data-quick-anime-preset]')
+      ?.addEventListener('change', (e) => {
+        const animeUpscalePreset = (e.target as HTMLSelectElement).value as AnimeUpscalePreset;
+        void this.bridge.mpvSetAnimeUpscale(animeUpscalePreset);
+        void this.saveSettingsPatch({
+          player: { ...this.settings.player, animeUpscalePreset },
+        });
+      });
+
+    this.quickBodyEl
+      .querySelector('[data-action="refetch-segments"]')
+      ?.addEventListener('click', () => {
+        void this.tracker.refreshSegments();
+      });
+
+    for (const btn of Array.from(
+      this.quickBodyEl.querySelectorAll<HTMLButtonElement>('[data-jump-sec]'),
+    )) {
+      btn.addEventListener('click', () => {
+        const sec = Number(btn.dataset.jumpSec);
+        if (Number.isFinite(sec)) this.tracker.seek(sec);
+      });
+    }
+  }
+
+  private updateLiveQuickMetrics(snap: PlaybackSnapshot): void {
+    const timeEl = this.quickBodyEl.querySelector<HTMLElement>('[data-live-time]');
+    const stateEl = this.quickBodyEl.querySelector<HTMLElement>('[data-live-state]');
+    const barEl = this.quickBodyEl.querySelector<HTMLElement>('[data-live-bar]');
+    if (!timeEl || !stateEl || !barEl) return;
+
+    timeEl.textContent = `${formatTimestamp(snap.currentTime)} / ${formatTimestamp(snap.duration)}`;
+    stateEl.textContent = snap.paused ? 'Paused' : 'Playing';
+    stateEl.className = `se-status ${snap.paused ? 'muted' : 'ok'}`;
+    const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
+    barEl.style.width = `${pct.toFixed(2)}%`;
+  }
+
+  /* ───────────────────────────────────────────────────────────────────────────
+   * Full-Page Two-Column Enhanced Settings
+   * ─────────────────────────────────────────────────────────────────────────── */
+
+  private renderSettingsView(): void {
+    const renderNavButton = (item: {
+      id: SettingsCategory;
+      label: string;
+      icon: keyof typeof SE_ICONS;
+    }) => `
+      <button
+        class="settings-nav-btn ${this.settingsCategory === item.id ? 'active' : ''}"
+        type="button"
+        data-settings-cat="${item.id}"
+        aria-current="${this.settingsCategory === item.id ? 'page' : 'false'}"
+      >
+        ${SE_ICONS[item.icon]}
+        <span>${escapeHtml(item.label)}</span>
+      </button>
+    `;
+
+    this.workspaceBodyEl.innerHTML = `
+      <div class="settings-layout">
+        <aside class="settings-rail" aria-label="Enhanced settings categories">
+          <div class="settings-rail-head">
+            <h2 class="settings-rail-title">Enhanced Settings</h2>
+            <div class="settings-rail-sub se-mono">v${escapeHtml(this.updateStatus.currentVersion)} · Ctrl+Shift+E</div>
+          </div>
+          ${SETTINGS_NAV_PRIMARY.map(renderNavButton).join('')}
+          <div class="settings-rail-spacer"></div>
+          <div class="settings-rail-sep"></div>
+          ${SETTINGS_NAV_SECONDARY.map(renderNavButton).join('')}
+        </aside>
+        <main class="settings-main">
+          <div class="settings-main-inner" data-settings-pane></div>
+        </main>
+      </div>
+    `;
+
+    for (const btn of Array.from(
+      this.workspaceBodyEl.querySelectorAll<HTMLButtonElement>('[data-settings-cat]'),
+    )) {
+      btn.addEventListener('click', () => {
+        const nextCat = btn.dataset.settingsCat as SettingsCategory | undefined;
+        if (!nextCat) return;
+        this.settingsCategory = nextCat;
+        this.capturingHotkey = false;
+        this.syncDebugPolling();
+        if (nextCat === 'diagnostics') {
+          void this.refreshDebugSnapshot();
+        } else if (nextCat === 'extensions') {
+          void this.refreshExtensions();
+        } else if (nextCat === 'player') {
+          void this.refreshServerStatus();
+        }
+        this.renderActiveView(true);
+      });
+    }
+
+    const pane = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-pane]')!;
+    switch (this.settingsCategory) {
+      case 'player':
+        this.renderPlayerCategory(pane);
+        break;
+      case 'skip':
+        this.renderSkipCategory(pane);
+        break;
+      case 'subtitles':
+        this.renderSubtitlesCategory(pane);
+        break;
+      case 'streams':
+        this.renderStreamsCategory(pane);
+        break;
+      case 'home':
+        this.renderHomeCategory(pane);
+        break;
+      case 'extensions':
+        this.renderExtensionsCategory(pane);
+        break;
+      case 'diagnostics':
+        this.renderDiagnosticsCategory(pane, false);
+        break;
+    }
+  }
+
+  private renderPlayerCategory(pane: HTMLElement): void {
+    const srv = this.serverStatus;
+    const srvClass = srv?.online ? 'ok' : 'warn';
+    const srvDetails = [
+      srv?.managedByApp ? 'Managed' : null,
+      srv?.keyframeSeekFixActive ? 'Keyframe Fix' : null,
+      srv?.transcodeProfile ? `GPU ${srv.transcodeProfile}` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const srvLabel = srv
+      ? srv.online
+        ? `Connected · 127.0.0.1:11470${srvDetails ? ` · ${srvDetails}` : ''}`
+        : `Offline${srv.error ? ` · ${srv.error}` : ''}`
+      : 'Checking...';
 
     const mpv = this.mpvStatus;
     const mpvClass = mpv?.initialized ? 'ok' : mpv?.available ? 'muted' : 'warn';
@@ -2016,53 +2877,121 @@ export class EnhancedPanel {
           : 'HTML5 Player (Web mode)'
       : 'Detecting...';
 
-    this.bodyEl.innerHTML = `
-      <div class="section">
-        <div class="section-head">
-          <h3 class="section-title">Live Playback</h3>
-        </div>
-        ${mediaHtml}
+    const u = this.updateStatus;
+    let updateStatusCls = 'muted';
+    let updateStatusText = `v${u.currentVersion}`;
+    let updateActionText = 'Check Updates';
+    let updateActionId = 'check-updates';
+    let updateActionDisabled = false;
+
+    if (u.phase === 'checking') {
+      updateStatusText = 'Checking GitHub...';
+      updateActionDisabled = true;
+    } else if (u.phase === 'available') {
+      updateStatusCls = 'ok';
+      updateStatusText = `v${u.availableVersion} available`;
+      updateActionText = 'Update & Relaunch';
+      updateActionId = 'install-update';
+    } else if (u.phase === 'downloading') {
+      updateStatusCls = 'warn';
+      updateStatusText = `Downloading ${u.downloadPercent ?? 0}%`;
+      updateActionDisabled = true;
+    } else if (u.phase === 'downloaded') {
+      updateStatusCls = 'ok';
+      updateStatusText = `v${u.availableVersion} ready`;
+      updateActionText = 'Relaunch Now';
+      updateActionId = 'relaunch-update';
+    } else if (u.phase === 'up-to-date') {
+      updateStatusCls = 'ok';
+      updateStatusText = `v${u.currentVersion} · Up to date`;
+    } else if (u.phase === 'unsupported') {
+      updateStatusText = `v${u.currentVersion} · Local build`;
+    } else if (u.phase === 'error') {
+      updateStatusCls = 'warn';
+      updateStatusText = u.error ? u.error.slice(0, 56) : 'Check failed';
+    }
+
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Player &amp; Anime4K</h3>
+        <p class="settings-cat-desc">Configure native libmpv playback, GPU shader upscaling, next-episode preloading, and desktop updates.</p>
       </div>
 
-      <div class="section">
-        <div class="section-head">
-          <h3 class="section-title">Skip Markers</h3>
-          <button class="btn compact" data-action="refetch-segments">${SE_ICONS.refresh} Refetch</button>
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Player Engine &amp; Up Next</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Native libmpv Player</div>
+            <div class="setting-hint">Direct MKV playback with HEVC 10-bit, ASS, chapters, and instant seek</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-use-libmpv ${this.settings.player.useLibmpv ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
         </div>
-        ${segmentsHtml}
-      </div>
+        ${
+          this.mpvStatus &&
+          this.mpvStatus.available &&
+          this.mpvStatus.enabled !== this.settings.player.useLibmpv
+            ? `<div class="setting-row">
+                <div class="setting-hint" style="color:var(--se-warn-text);">Restart required to switch player engine</div>
+                <button class="btn compact primary" type="button" data-action="relaunch-app">Relaunch Now</button>
+              </div>`
+            : ''
+        }
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Preload Next Episode</div>
+            <div class="setting-hint">Warms up the next episode stream during the outro or final 90s</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-preload-next ${this.settings.player.preloadNextEpisode ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Play Next Episode</div>
+            <div class="setting-hint">Starts a 10-second countdown on the Up Next card</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-autoplay-next ${this.settings.player.autoPlayNextEpisode ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
 
-      <div class="section">
-        <div class="section-head">
-          <h3 class="section-title">Subtitle Sync</h3>
-          <button class="btn compact primary" data-action="auto-sync-subs" ${this.subSyncRunning ? 'disabled' : ''}>
-            ${this.subSyncRunning ? 'Syncing...' : 'Auto-Sync'}
-          </button>
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Anime4K GPU Upscaling</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Shader Preset</div>
+            <div class="setting-hint">Real-time GLSL shaders on libmpv (toggle anytime with Ctrl+Shift+U)</div>
+          </div>
+          <select class="select" data-anime-upscale-preset>
+            <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
+            <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
+            <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
+            <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
+            <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
+          </select>
         </div>
-        <div class="section-meta" style="margin-bottom:10px;">
-          ${
-            this.lastSubSyncResult
-              ? escapeHtml(this.lastSubSyncResult.message)
-              : 'Aligns external subtitles using embedded reference tracks or speech detection.'
-          }
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Enable for Anime Only</div>
+            <div class="setting-hint">Turns Anime4K on automatically for anime and off for live-action</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-anime-upscale-auto ${this.settings.player.animeUpscaleAutoForAnime ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
         </div>
-        <div class="row-wrap">
-          <button class="btn compact se-mono" data-sub-nudge="-0.5">-0.5s</button>
-          <button class="btn compact se-mono" data-sub-nudge="-0.1">-0.1s</button>
-          <button class="btn compact se-mono" data-sub-reset>Reset (${(
-            (this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind === 'embedded'
-              ? this.embeddedNudgeDelaySec
-              : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0))
-          ).toFixed(2)}s)</button>
-          <button class="btn compact se-mono" data-sub-nudge="0.1">+0.1s</button>
-          <button class="btn compact se-mono" data-sub-nudge="0.5">+0.5s</button>
-        </div>
-      </div>
+      </section>
 
-      <div class="section">
+      <section class="section">
         <div class="section-head">
-          <h3 class="section-title">Runtime &amp; Updates</h3>
-          <button class="btn compact" data-action="probe-server">Recheck</button>
+          <h4 class="section-title">Runtime &amp; Updates</h4>
+          <button class="btn compact" type="button" data-action="probe-server">${SE_ICONS.refresh} Recheck</button>
         </div>
         <div class="kv-row">
           <span class="kv-label">Streaming server</span>
@@ -2075,583 +3004,74 @@ export class EnhancedPanel {
         <div class="kv-row center">
           <span class="kv-label">Release</span>
           <div class="row-wrap" style="flex:1; justify-content:flex-end;">
-            <span class="se-status ${updateStatusCls} se-tabular" style="white-space:normal; text-align:right; overflow-wrap:anywhere;">${escapeHtml(updateStatusText)}</span>
-            <button class="btn compact ${updateActionId !== 'check-updates' ? 'primary' : ''}" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
+            <span class="se-status ${updateStatusCls} se-tabular">${escapeHtml(updateStatusText)}</span>
+            <button class="btn compact ${updateActionId !== 'check-updates' ? 'primary' : ''}" type="button" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
               ${escapeHtml(updateActionText)}
             </button>
           </div>
         </div>
-      </div>
+      </section>
     `;
 
-    const liveMediaKey = buildMediaEpisodeKey(snap.media);
-    if (liveMediaKey !== this.lastNudgeMediaKey) {
-      this.lastNudgeMediaKey = liveMediaKey;
-      this.embeddedNudgeDelaySec = 0;
-    }
-
-    this.bodyEl.querySelector('[data-action="auto-sync-subs"]')?.addEventListener('click', () => {
-      void this.runAutoSyncSubtitles();
-    });
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-sub-nudge]'))) {
-      btn.addEventListener('click', () => {
-        const delta = Number(btn.dataset.subNudge || 0);
-        const activeKind = this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind ?? 'none';
-        const hasRetimed = Boolean(this.subtitleFixer?.getHasRetimedMpvSub());
-        const cur =
-          activeKind === 'embedded' || hasRetimed
-            ? this.embeddedNudgeDelaySec
-            : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
-        const action = resolveSubtitleDelayAction({
-          activeSubKind: activeKind,
-          hasRetimedMpvSub: hasRetimed,
-          requestedDelaySec: cur + delta,
-          isReset: false,
-        });
-        let appliedViaStremio = false;
-        if (action.applyExternalDelay) {
-          appliedViaStremio = Boolean(this.subtitleFixer?.setExternalSubtitleDelaySec(action.delaySec));
-        }
-        if (action.applyMpvSubDelay || (action.fallbackToMpvIfExternalUnapplied && !appliedViaStremio)) {
-          if (activeKind === 'embedded' || hasRetimed) {
-            this.embeddedNudgeDelaySec = action.delaySec;
-          }
-          void this.bridge.mpvSetSubDelay(action.delaySec);
-        }
-        this.renderTab();
+    pane.querySelector<HTMLInputElement>('[data-use-libmpv]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        player: { ...this.settings.player, useLibmpv: (e.target as HTMLInputElement).checked },
       });
-    }
-    this.bodyEl.querySelector('[data-sub-reset]')?.addEventListener('click', () => {
-      this.embeddedNudgeDelaySec = 0;
-      this.subtitleFixer?.setExternalSubtitleDelaySec(0);
-      void this.bridge.mpvSetSubDelay(0);
-      this.lastSubSyncResult = null;
-      this.renderTab();
     });
-
-    this.bodyEl.querySelector('[data-action="probe-server"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="relaunch-app"]')?.addEventListener('click', () => {
+      void this.bridge.relaunchApp();
+    });
+    pane.querySelector<HTMLInputElement>('[data-preload-next]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        player: {
+          ...this.settings.player,
+          preloadNextEpisode: (e.target as HTMLInputElement).checked,
+        },
+      });
+    });
+    pane.querySelector<HTMLInputElement>('[data-autoplay-next]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        player: {
+          ...this.settings.player,
+          autoPlayNextEpisode: (e.target as HTMLInputElement).checked,
+        },
+      });
+    });
+    pane
+      .querySelector<HTMLSelectElement>('[data-anime-upscale-preset]')
+      ?.addEventListener('change', (e) => {
+        const animeUpscalePreset = (e.target as HTMLSelectElement).value as AnimeUpscalePreset;
+        void this.bridge.mpvSetAnimeUpscale(animeUpscalePreset);
+        void this.saveSettingsPatch({
+          player: { ...this.settings.player, animeUpscalePreset },
+        });
+      });
+    pane
+      .querySelector<HTMLInputElement>('[data-anime-upscale-auto]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          player: {
+            ...this.settings.player,
+            animeUpscaleAutoForAnime: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    pane.querySelector('[data-action="probe-server"]')?.addEventListener('click', () => {
       void this.refreshServerStatus();
     });
-    this.bodyEl.querySelector('[data-action="check-updates"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="check-updates"]')?.addEventListener('click', () => {
       void this.bridge.checkForUpdates();
     });
-    this.bodyEl.querySelector('[data-action="install-update"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="install-update"]')?.addEventListener('click', () => {
       void this.bridge.downloadAndInstallUpdate();
     });
-    this.bodyEl.querySelector('[data-action="relaunch-update"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="relaunch-update"]')?.addEventListener('click', () => {
       void this.bridge.quitAndInstallUpdate();
     });
-    this.bodyEl.querySelector('[data-action="refetch-segments"]')?.addEventListener('click', () => {
-      void this.tracker.refreshSegments();
-    });
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-jump-sec]'))) {
-      btn.addEventListener('click', () => {
-        const sec = Number(btn.dataset.jumpSec);
-        if (Number.isFinite(sec)) this.tracker.seek(sec);
-      });
-    }
   }
 
-  private updateLiveNowPlayingMetrics(snap: PlaybackSnapshot): void {
-    const timeEl = this.bodyEl.querySelector<HTMLElement>('[data-live-time]');
-    const stateEl = this.bodyEl.querySelector<HTMLElement>('[data-live-state]');
-    const barEl = this.bodyEl.querySelector<HTMLElement>('[data-live-bar]');
-    if (!timeEl || !stateEl || !barEl) return;
-
-    timeEl.textContent = `${formatTimestamp(snap.currentTime)} / ${formatTimestamp(snap.duration)}`;
-    stateEl.textContent = snap.paused ? 'Paused' : 'Playing';
-    stateEl.className = `se-status ${snap.paused ? 'muted' : 'ok'}`;
-    const pct = snap.duration > 0 ? Math.min(100, (snap.currentTime / snap.duration) * 100) : 0;
-    barEl.style.width = `${pct.toFixed(2)}%`;
-  }
-
-  private updateWatchPartyLiveInPlace(): boolean {
-    const wp = this.watchPartyState;
-    const isActive = wp.status === 'connected' || wp.status === 'connecting';
-    const activeContainer = this.bodyEl.querySelector<HTMLElement>('[data-wp-active-view]');
-    if (!isActive || !activeContainer) return false;
-    if (activeContainer.dataset.wpRoom !== (wp.roomCode || '')) return false;
-    const remoteSig = wp.remotePlayback
-      ? `${wp.remotePlayback.imdbId}:${wp.remotePlayback.videoId || ''}:${wp.remotePlayback.title || ''}`
-      : '';
-    if ((activeContainer.dataset.wpRemote || '') !== remoteSig) return false;
-
-    const statusEl = activeContainer.querySelector<HTMLElement>('[data-wp-status-pill]');
-    if (statusEl) {
-      statusEl.className = `se-status ${wp.status === 'connected' ? 'ok' : 'warn'} se-tabular`;
-      statusEl.textContent =
-        wp.status === 'connected'
-          ? `Connected${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}`
-          : 'Connecting...';
-    }
-
-    const membersCount = activeContainer.querySelector<HTMLElement>('[data-wp-members-count]');
-    if (membersCount) membersCount.textContent = `Members (${wp.members.length})`;
-
-    const membersList = activeContainer.querySelector<HTMLElement>('[data-wp-members-list]');
-    if (membersList) {
-      membersList.innerHTML = wp.members
-        .map(
-          (m) => `
-          <div class="divider-row row">
-            <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
-            <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
-          </div>
-        `,
-        )
-        .join('');
-    }
-
-    const chatScroll = activeContainer.querySelector<HTMLElement>('[data-wp-chat-scroll]');
-    if (chatScroll) {
-      chatScroll.innerHTML =
-        wp.chat.length === 0
-          ? `<div class="empty">No messages yet.</div>`
-          : wp.chat
-              .slice(-25)
-              .map((m) =>
-                m.system
-                  ? `<div class="chat-msg sys">${escapeHtml(m.text)}</div>`
-                  : `<div class="chat-msg"><strong>${escapeHtml(m.nickname)}</strong> ${escapeHtml(m.text)}</div>`,
-              )
-              .join('');
-      chatScroll.scrollTop = chatScroll.scrollHeight;
-    }
-
-    const hostToggle = activeContainer.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]');
-    if (hostToggle) hostToggle.checked = wp.hostOnlyControl;
-    const hostHint = activeContainer.querySelector<HTMLElement>('[data-wp-policy-hint]');
-    if (hostHint) {
-      hostHint.textContent = wp.isHost
-        ? wp.hostOnlyControl
-          ? 'Only Host controls playback'
-          : 'Shared control: anyone can pause or seek'
-        : wp.hostOnlyControl
-          ? 'Host-only control is active.'
-          : 'Shared control is active.';
-    }
-
-    return true;
-  }
-
-  private renderWatchPartyTab(): void {
-    const wp = this.watchPartyState;
-    const isActive = wp.status === 'connected' || wp.status === 'connecting';
-
-    if (!isActive) {
-      this.bodyEl.innerHTML = `
-        <div class="section">
-          <div class="section-head">
-            <h3 class="section-title">Start a Watch Party</h3>
-            <span class="se-status ok">End-to-end encrypted</span>
-          </div>
-          <div class="section-meta" style="margin-bottom:12px;">
-            Create a private room with a 6-character code and invite link. Syncs play, pause, seek, and episode without sharing stream credentials.
-          </div>
-          <div style="display:flex; flex-direction:column; gap:10px; margin-bottom:12px;">
-            <input class="input" type="text" placeholder="Your display name" value="${escapeHtml(this.settings.watchParty.nickname)}" data-wp-nick aria-label="Display name" />
-            <div class="setting-row" style="border-top:none; padding:4px 0;">
-              <div>
-                <div class="setting-label">Host-Only Control</div>
-                <div class="setting-hint">Restrict pause and seek to the host (toggleable live)</div>
-              </div>
-              <label class="switch">
-                <input type="checkbox" data-wp-host-only ${this.settings.watchParty.hostOnlyControl ? 'checked' : ''} />
-                <span class="slider"></span>
-              </label>
-            </div>
-          </div>
-          ${wp.error ? `<div class="notice" style="margin-bottom:12px;">${escapeHtml(wp.error)}</div>` : ''}
-          <button class="btn primary" style="width:100%;" data-wp-create ${this.partyBusy ? 'disabled' : ''}>
-            ${this.partyBusy ? 'Creating room...' : 'Start Watch Party'}
-          </button>
-        </div>
-
-        <div class="section">
-          <div class="section-head">
-            <h3 class="section-title">Join an Existing Room</h3>
-          </div>
-          <div style="display:flex; gap:8px;">
-            <input class="input" type="text" placeholder="Room code (e.g. K7M-4NP) or invite link" value="${escapeHtml(this.partyJoinDraftCode)}" data-wp-join-code aria-label="Room code or invite link" />
-            <button class="btn primary" data-wp-join ${this.partyBusy ? 'disabled' : ''}>Join</button>
-          </div>
-        </div>
-      `;
-
-      const nickInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-nick]');
-      const hostOnlyInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-host-only]');
-      const codeInput = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-join-code]');
-      codeInput?.addEventListener('input', () => {
-        this.partyJoinDraftCode = codeInput.value;
-      });
-
-      this.bodyEl.querySelector('[data-wp-create]')?.addEventListener('click', async () => {
-        if (this.partyBusy) return;
-        this.partyBusy = true;
-        this.renderTab();
-        try {
-          const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
-          const hostOnlyControl = hostOnlyInput?.checked ?? true;
-          await this.saveSettingsPatch({
-            watchParty: { ...this.settings.watchParty, nickname, hostOnlyControl },
-          });
-          const next = await this.bridge.createWatchParty({ nickname, hostOnlyControl });
-          this.watchPartyState = next;
-        } finally {
-          this.partyBusy = false;
-          if (this.isOpen && this.activeTab === 'party') this.renderTab();
-        }
-      });
-
-      this.bodyEl.querySelector('[data-wp-join]')?.addEventListener('click', async () => {
-        if (this.partyBusy) return;
-        const code = codeInput?.value.trim() || '';
-        if (!code) return;
-        this.partyBusy = true;
-        this.renderTab();
-        try {
-          const nickname = nickInput?.value.trim() || this.settings.watchParty.nickname;
-          await this.saveSettingsPatch({
-            watchParty: { ...this.settings.watchParty, nickname },
-          });
-          this.partyJoinDraftCode = '';
-          const next = await this.bridge.joinWatchParty({ code, nickname });
-          this.watchPartyState = next;
-        } finally {
-          this.partyBusy = false;
-          if (this.isOpen && this.activeTab === 'party') this.renderTab();
-        }
-      });
-      return;
-    }
-
-    const membersHtml = wp.members
-      .map(
-        (m) => `
-        <div class="divider-row row">
-          <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
-          <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
-        </div>
-      `,
-      )
-      .join('');
-
-    const chatHtml =
-      wp.chat.length === 0
-        ? `<div class="empty">No messages yet.</div>`
-        : wp.chat
-            .slice(-25)
-            .map((m) =>
-              m.system
-                ? `<div class="chat-msg sys">${escapeHtml(m.text)}</div>`
-                : `<div class="chat-msg"><strong>${escapeHtml(m.nickname)}</strong> ${escapeHtml(m.text)}</div>`,
-            )
-            .join('');
-
-    const remoteSig = wp.remotePlayback
-      ? `${wp.remotePlayback.imdbId}:${wp.remotePlayback.videoId || ''}:${wp.remotePlayback.title || ''}`
-      : '';
-
-    this.bodyEl.innerHTML = `
-      <div data-wp-active-view data-wp-room="${escapeHtml(wp.roomCode || '')}" data-wp-remote="${escapeHtml(remoteSig)}" style="display:flex; flex-direction:column; gap:16px;">
-        <div class="section">
-          <div class="section-head">
-            <h3 class="section-title">Active Room</h3>
-            <span class="se-status ${wp.status === 'connected' ? 'ok' : 'warn'} se-tabular" data-wp-status-pill>${wp.status === 'connected' ? `Connected${wp.latencyMs ? ` · ${wp.latencyMs}ms` : ''}` : 'Connecting...'}</span>
-          </div>
-          <div class="room-code">${escapeHtml(wp.roomCode || '')}</div>
-          <div style="text-align:center; font-size:12px; color:var(--se-ok-text); min-height:18px; margin-bottom:10px;" data-wp-copy-feedback>${escapeHtml(this.partyCopyFeedback)}</div>
-          <div class="row" style="margin-bottom:12px;">
-            <button class="btn primary" style="flex:1; min-width:0;" data-wp-copy-code>${SE_ICONS.copy} <span class="btn-truncate">Copy Code</span></button>
-            <button class="btn" style="flex:1; min-width:0;" data-wp-copy-link><span class="btn-truncate">Copy Invite Link</span></button>
-          </div>
-          ${
-            wp.isHost
-              ? `<div class="setting-row">
-                  <div>
-                    <div class="setting-label">Host-Only Control</div>
-                    <div class="setting-hint" data-wp-policy-hint>${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared control: anyone can pause or seek'}</div>
-                  </div>
-                  <label class="switch">
-                    <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
-                    <span class="slider"></span>
-                  </label>
-                </div>`
-              : `<div class="section-meta" style="margin-bottom:10px;" data-wp-policy-hint>${wp.hostOnlyControl ? 'Host-only control is active.' : 'Shared control is active.'}</div>`
-          }
-          ${
-            wp.remotePlayback
-              ? `<button class="btn primary" style="width:100%; margin-top:8px;" data-wp-open-remote title="${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)}">
-                  <span class="btn-truncate">Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})</span>
-                </button>`
-              : ''
-          }
-          <button class="btn danger" style="width:100%; margin-top:10px;" data-wp-leave>Leave Party</button>
-        </div>
-
-        <div class="section">
-          <div class="section-head">
-            <h3 class="section-title" data-wp-members-count>Members (${wp.members.length})</h3>
-          </div>
-          <div class="divider-list" data-wp-members-list>${membersHtml}</div>
-        </div>
-
-        <div class="section">
-          <div class="section-head">
-            <h3 class="section-title">Encrypted Chat</h3>
-          </div>
-          <div class="chat-scroll" data-wp-chat-scroll>${chatHtml}</div>
-          <form style="display:flex; gap:8px;" data-wp-chat-form>
-            <input class="input" type="text" placeholder="Write a message..." maxlength="240" data-wp-chat-input aria-label="Party chat message" />
-            <button class="btn primary" type="submit">Send</button>
-          </form>
-        </div>
-      </div>
-    `;
-
-    const setCopyFeedback = (msg: string) => {
-      this.partyCopyFeedback = msg;
-      const fb = this.bodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
-      if (fb) fb.textContent = msg;
-      window.setTimeout(() => {
-        if (this.partyCopyFeedback === msg) {
-          this.partyCopyFeedback = '';
-          const curFb = this.bodyEl.querySelector<HTMLElement>('[data-wp-copy-feedback]');
-          if (curFb) curFb.textContent = '';
-        }
-      }, 2200);
-    };
-
-    this.bodyEl.querySelector('[data-wp-copy-code]')?.addEventListener('click', async () => {
-      if (wp.roomCode) {
-        await navigator.clipboard.writeText(wp.roomCode).catch(() => {});
-        setCopyFeedback(`Copied code ${wp.roomCode}`);
-      }
-    });
-    this.bodyEl.querySelector('[data-wp-copy-link]')?.addEventListener('click', async () => {
-      if (wp.inviteLink) {
-        await navigator.clipboard.writeText(wp.inviteLink).catch(() => {});
-        setCopyFeedback('Copied invite link');
-      }
-    });
-    this.bodyEl.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]')?.addEventListener('change', async (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      this.watchPartyState = await this.bridge.setWatchPartyHostOnly(checked);
-      if (this.isOpen && this.activeTab === 'party' && !this.updateWatchPartyLiveInPlace()) {
-        this.renderTab();
-      }
-    });
-    this.bodyEl.querySelector('[data-wp-open-remote]')?.addEventListener('click', () => {
-      const rp = this.watchPartyState.remotePlayback;
-      if (!rp) return;
-      this.close();
-      if (this.onJoinRemotePlayback) {
-        this.onJoinRemotePlayback();
-        return;
-      }
-      const hash =
-        rp.type === 'series' && rp.videoId && rp.videoId.includes(':')
-          ? `#/detail/series/${encodeURIComponent(rp.imdbId)}/${encodeURIComponent(rp.videoId)}`
-          : `#/detail/${encodeURIComponent(rp.type)}/${encodeURIComponent(rp.imdbId)}`;
-      window.location.hash = hash;
-    });
-    this.bodyEl.querySelector('[data-wp-leave]')?.addEventListener('click', async () => {
-      if (this.partyBusy) return;
-      this.partyBusy = true;
-      try {
-        this.watchPartyState = await this.bridge.leaveWatchParty();
-      } finally {
-        this.partyBusy = false;
-        if (this.isOpen && this.activeTab === 'party') this.renderTab();
-      }
-    });
-    const chatForm = this.bodyEl.querySelector<HTMLFormElement>('[data-wp-chat-form]');
-    chatForm?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const input = this.bodyEl.querySelector<HTMLInputElement>('[data-wp-chat-input]');
-      const text = input?.value.trim() ?? '';
-      if (!text) return;
-      if (input) input.value = '';
-      void this.bridge.sendWatchPartyChat(text);
-    });
-    const scrollEl = this.bodyEl.querySelector<HTMLElement>('[data-wp-chat-scroll]');
-    if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
-  }
-
-  private formatBytes(bytes: number): string {
-    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-    return `${bytes} B`;
-  }
-
-  private renderDownloadsTab(): void {
-    const dl = this.downloadsState;
-    const activeCount = dl.items.filter((i) => i.status === 'downloading' || i.status === 'queued').length;
-
-    const itemsHtml =
-      dl.items.length === 0
-        ? `<div class="empty">No offline downloads yet. Choose Offline on any Recommended Stream to save a video locally.</div>`
-        : `<div class="divider-list">${dl.items
-            .map((item) => {
-              const pct =
-                item.totalBytes > 0
-                  ? Math.min(100, Math.round((item.bytesDownloaded / item.totalBytes) * 100))
-                  : item.status === 'completed'
-                    ? 100
-                    : 0;
-              const speedStr =
-                item.status === 'downloading' && item.speedBytesPerSec > 0
-                  ? `${this.formatBytes(item.speedBytesPerSec)}/s`
-                  : '';
-              const etaStr =
-                item.status === 'downloading' && item.etaSeconds
-                  ? `${Math.floor(item.etaSeconds / 60)}m ${item.etaSeconds % 60}s left`
-                  : '';
-              const statusCls =
-                item.status === 'completed'
-                  ? 'ok'
-                  : item.status === 'downloading'
-                    ? 'warn'
-                    : item.status === 'error'
-                      ? 'err'
-                      : 'muted';
-              const isPlayingOffline = this.activeOfflineFilePath === item.filePath;
-              const statsLine = [
-                `${this.formatBytes(item.bytesDownloaded)}${item.totalBytes > 0 ? ` / ${this.formatBytes(item.totalBytes)} (${pct}%)` : ''}`,
-                speedStr,
-                etaStr,
-                item.subtitlePaths.length > 0 ? `${item.subtitlePaths.length} sub saved` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ');
-
-              return `
-                <div class="divider-row">
-                  <div class="row">
-                    <div class="lib-name" style="min-width:0; flex:1;" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
-                    <span class="se-status ${statusCls}" style="flex-shrink:0;">${escapeHtml(item.status)}</span>
-                  </div>
-                  <div class="lib-sub se-tabular">${escapeHtml(statsLine)}</div>
-                  ${item.error ? `<div style="font-size:11.5px; color:var(--se-err-text); margin-top:4px; overflow-wrap:anywhere;">${escapeHtml(item.error)}</div>` : ''}
-                  ${
-                    item.status === 'downloading' || item.status === 'paused'
-                      ? `<div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>`
-                      : ''
-                  }
-                  <div class="row-wrap" style="margin-top:9px;">
-                    ${
-                      item.status === 'completed'
-                        ? isPlayingOffline
-                          ? `<button class="btn compact" data-dl-stop-offline="1">Stop Offline</button>`
-                          : `<button class="btn compact primary" data-dl-play="${escapeHtml(item.id)}">${SE_ICONS.play} Play Offline</button>`
-                        : ''
-                    }
-                    ${
-                      item.status === 'downloading' || item.status === 'queued'
-                        ? `<button class="btn compact" data-dl-pause="${escapeHtml(item.id)}">Pause</button>`
-                        : ''
-                    }
-                    ${
-                      item.status === 'paused' || item.status === 'error'
-                        ? `<button class="btn compact primary" data-dl-resume="${escapeHtml(item.id)}">Resume</button>`
-                        : ''
-                    }
-                    ${
-                      item.status === 'downloading' || item.status === 'queued' || item.status === 'paused'
-                        ? `<button class="btn compact danger" data-dl-cancel="${escapeHtml(item.id)}">Cancel</button>`
-                        : `<button class="btn compact danger" data-dl-delete="${escapeHtml(item.id)}">Delete</button>`
-                    }
-                  </div>
-                </div>
-              `;
-            })
-            .join('')}</div>`;
-
-    this.bodyEl.innerHTML = `
-      <div class="section">
-        <div class="section-head">
-          <h3 class="section-title se-tabular">Offline Downloads (${dl.items.length}${activeCount > 0 ? ` · ${activeCount} active` : ''})</h3>
-          <div class="row-wrap">
-            <button class="btn compact" data-dl-choose-dir>Folder</button>
-            <button class="btn compact" data-dl-open-folder>Open</button>
-          </div>
-        </div>
-        <div class="section-meta se-mono" style="margin-bottom:14px; font-size:11px; word-break:break-all;">${escapeHtml(dl.directory || 'Default Videos folder')}</div>
-        ${
-          this.offlinePlayError
-            ? `<div style="margin-bottom:12px; padding:9px 11px; border-radius:var(--se-radius-sm); background:rgba(239,68,68,0.12); border:1px solid rgba(239,68,68,0.34); color:var(--se-err-text); font-size:12px;">${escapeHtml(this.offlinePlayError)}</div>`
-            : ''
-        }
-        ${itemsHtml}
-      </div>
-    `;
-
-    this.bodyEl.querySelector('[data-dl-open-folder]')?.addEventListener('click', () => {
-      void this.bridge.openDownloadsFolder();
-    });
-    this.bodyEl.querySelector('[data-dl-choose-dir]')?.addEventListener('click', () => {
-      void this.bridge.chooseDownloadDirectory();
-    });
-    this.bodyEl.querySelector('[data-dl-stop-offline]')?.addEventListener('click', () => {
-      this.activeOfflineFilePath = null;
-      this.offlinePlayError = '';
-      if (this.onStopOfflineItem) {
-        this.onStopOfflineItem();
-      } else {
-        void this.bridge.mpvStopLocalFile();
-      }
-      this.updateFabSubtlety(this.tracker.getSnapshot());
-      this.renderTab();
-    });
-
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-play]'))) {
-      btn.addEventListener('click', async () => {
-        const id = btn.dataset.dlPlay;
-        const item = this.downloadsState.items.find((i) => i.id === id);
-        if (!item) return;
-        this.offlinePlayError = '';
-        const res = this.onPlayOfflineItem
-          ? await this.onPlayOfflineItem(item)
-          : await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
-        if (res.ok) {
-          this.activeOfflineFilePath = item.filePath;
-          this.close();
-          this.updateFabSubtlety(this.tracker.getSnapshot());
-        } else {
-          this.offlinePlayError = res.error || 'Could not start offline playback.';
-          this.renderTab();
-        }
-      });
-    }
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-pause]'))) {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.dlPause) void this.bridge.pauseDownload(btn.dataset.dlPause);
-      });
-    }
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-resume]'))) {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.dlResume) void this.bridge.resumeDownload(btn.dataset.dlResume);
-      });
-    }
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-cancel]'))) {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.dlCancel) void this.bridge.cancelDownload(btn.dataset.dlCancel);
-      });
-    }
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dl-delete]'))) {
-      btn.addEventListener('click', () => {
-        if (btn.dataset.dlDelete) void this.bridge.removeDownload(btn.dataset.dlDelete, true);
-      });
-    }
-  }
-
-  private renderSkipTab(): void {
+  private renderSkipCategory(pane: HTMLElement): void {
     const s = this.settings.skip;
-    const sec = this.settingsSection;
-    const show = (id: Exclude<SettingsSection, 'all'>) => sec === 'all' || sec === id;
-
     const rowsHtml = SEGMENT_ORDER.map(
       (type) => `
         <tr>
@@ -2672,529 +3092,93 @@ export class EnhancedPanel {
       `,
     ).join('');
 
-    this.bodyEl.innerHTML = `
-      <div class="segmented" role="tablist" aria-label="Settings category">
-        ${SETTINGS_SECTIONS.map(
-          (item) =>
-            `<button class="seg-btn ${sec === item.id ? 'active' : ''}" data-settings-sec="${item.id}" type="button">${item.label}</button>`,
-        ).join('')}
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Skip Intro &amp; Credits</h3>
+        <p class="settings-cat-desc">Automatically detect intros, recaps, outros, and post-credits using IntroDB and AniSkip.</p>
       </div>
 
-      ${
-        show('skip')
-          ? `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Skip Overlay</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Enable Skip Overlay</div>
-              <div class="setting-hint">Queries IntroDB and AniSkip for segment timestamps</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-skip-master ${s.enabled ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Skip Overlay</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Enable Skip Overlay</div>
+            <div class="setting-hint">Queries IntroDB and AniSkip for segment timestamps</div>
           </div>
-
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Skip Hotkey</div>
-              <div class="setting-hint">Press while the Skip button is visible</div>
-            </div>
-            <button class="btn compact primary se-mono" data-action="bind-hotkey">
-              ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
-            </button>
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Auto-Skip Countdown: <span class="se-mono" data-auto-delay-label>${s.autoSkipDelaySec}s</span></div>
-              <div class="setting-hint">Delay before auto-skipping (0s skips immediately)</div>
-            </div>
-            <input class="slider-input" type="range" min="0" max="10" step="1" value="${s.autoSkipDelaySec}" data-auto-delay />
-          </div>
-
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Show Undo Toast</div>
-              <div class="setting-hint">Allows jumping back if a release is offset</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-undo-toast ${s.showUndoToast ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
+          <label class="switch">
+            <input type="checkbox" data-skip-master ${s.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
         </div>
-
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Segment Rules</h3></div>
-          <table class="seg-table">
-            <thead>
-              <tr>
-                <th>Segment</th>
-                <th>Show Button</th>
-                <th>Auto-Skip</th>
-              </tr>
-            </thead>
-            <tbody>${rowsHtml}</tbody>
-          </table>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Skip Hotkey</div>
+            <div class="setting-hint">Press while the Skip button is visible</div>
+          </div>
+          <button class="btn compact primary se-mono" type="button" data-action="bind-hotkey">
+            ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
+          </button>
         </div>
-      `
-          : ''
-      }
-
-      ${
-        show('player')
-          ? `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Player Engine &amp; Up Next</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Native libmpv Player</div>
-              <div class="setting-hint">Direct MKV playback with HEVC 10-bit, ASS, chapters, and instant seek</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-use-libmpv ${this.settings.player.useLibmpv ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Skip Countdown: <span class="se-mono" data-auto-delay-label>${s.autoSkipDelaySec}s</span></div>
+            <div class="setting-hint">Delay before auto-skipping (0s skips immediately)</div>
           </div>
-          ${
-            this.mpvStatus && this.mpvStatus.available && this.mpvStatus.enabled !== this.settings.player.useLibmpv
-              ? `<div class="setting-row">
-                  <div class="setting-hint" style="color:var(--se-warn-text);">Restart required to switch player engine</div>
-                  <button class="btn compact primary" data-action="relaunch-app">Relaunch Now</button>
-                </div>`
-              : ''
-          }
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Preload Next Episode</div>
-              <div class="setting-hint">Warms up the next episode stream during the outro or final 90s</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-preload-next ${this.settings.player.preloadNextEpisode ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Auto-Play Next Episode</div>
-              <div class="setting-hint">Starts a 10-second countdown on the Up Next card</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-autoplay-next ${this.settings.player.autoPlayNextEpisode ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
+          <input class="slider-input" type="range" min="0" max="10" step="1" value="${s.autoSkipDelaySec}" data-auto-delay />
         </div>
-
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Anime4K GPU Upscaling</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Shader Preset</div>
-              <div class="setting-hint">Real-time GLSL shaders on libmpv (Ctrl+Shift+U)</div>
-            </div>
-            <select class="select" data-anime-upscale-preset>
-              <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
-              <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
-              <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
-              <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
-              <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
-            </select>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Show Undo Toast</div>
+            <div class="setting-hint">Allows jumping back if a release is offset</div>
           </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Auto-Enable for Anime Only</div>
-              <div class="setting-hint">Turns Anime4K on for anime and off for live-action</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-anime-upscale-auto ${this.settings.player.animeUpscaleAutoForAnime ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
+          <label class="switch">
+            <input type="checkbox" data-undo-toast ${s.showUndoToast ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
         </div>
-      `
-          : ''
-      }
+      </section>
 
-      ${
-        show('streams')
-          ? `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Recommended Stream Picker</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Show Recommended Stream Card</div>
-              <div class="setting-hint">Ranks streams by embedded subtitles, cached debrid, seeders, and resolution</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-picker-enabled ${this.settings.streamPicker.enabled ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Preferred Embedded Subtitle</div>
-              <div class="setting-hint">Prioritizes streams containing this subtitle language</div>
-            </div>
-            <select class="select" data-picker-lang>
-              ${SUPPORTED_SUB_LANGUAGES.map(
-                (l) =>
-                  `<option value="${escapeHtml(l.code)}" ${this.settings.streamPicker.preferredSubLang === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`,
-              ).join('')}
-            </select>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Prefer Cached Debrid</div>
-              <div class="setting-hint">Boosts instant cached debrid streams for immediate startup</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-picker-debrid ${this.settings.streamPicker.preferCachedDebrid ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Stop After Verified Matches</div>
-              <div class="setting-hint">Checks hinted streams 1-by-1 and stops as soon as this many verified matches are found</div>
-            </div>
-            <select class="select" data-picker-stop-after>
-              <option value="1" ${this.settings.streamPicker.stopAfterVerifiedCount === 1 ? 'selected' : ''}>1 match (Fastest)</option>
-              <option value="2" ${this.settings.streamPicker.stopAfterVerifiedCount === 2 ? 'selected' : ''}>2 matches</option>
-              <option value="3" ${this.settings.streamPicker.stopAfterVerifiedCount === 3 ? 'selected' : ''}>3 matches</option>
-            </select>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Hint-First Probing on Cached TorBox</div>
-              <div class="setting-hint">Checks hinted [TB+] streams 1-by-1 with early-stop &amp; error breaker; uncached &amp; unhinted links are never touched</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-picker-torbox-hints ${this.settings.streamPicker.probeCachedTorBox ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Max Sequential Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
-              <div class="setting-hint">Upper cap (0–30) if early-stop has not matched yet; cached TorBox is always tightly capped</div>
-            </div>
-            <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
-          </div>
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        show('subtitles')
-          ? `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Subtitles &amp; Smart Assist</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Subtitle Style Preset</div>
-              <div class="setting-hint">Includes bundled Cairo and Tajawal Arabic typography</div>
-            </div>
-            <select class="select" data-sub-style-preset>
-              ${SUBTITLE_PRESET_LIST.map(
-                (p) =>
-                  `<option value="${escapeHtml(p.id)}" ${this.settings.subtitles.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
-              ).join('')}
-            </select>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Auto-Verify Top 10 External Subtitles</div>
-              <div class="setting-hint">Deduplicates, repairs CP1256 encoding and FPS drift, and picks the best synced track</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-sub-auto-verify ${this.settings.subtitles.autoVerifyExternalBatch ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
-              <div class="setting-hint">Selects preferred-language track on play (press V to cycle)</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-sub-smart-pick ${this.settings.subtitles.smartAutoPick ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Fix Overlapping &amp; Positioned Cues</div>
-              <div class="setting-hint">Prevents cue collisions, preserves positioning, and improves RTL punctuation</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-sub-fix ${this.settings.subtitles.fixOverlapsAndPosition ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">ASS Subtitle Size: <span class="se-mono" data-ass-size-label>${this.settings.subtitles.assFontSizePercent}%</span></div>
-              <div class="setting-hint">Live-scales ASS/SSA text</div>
-            </div>
-            <div class="row-wrap">
-              <input class="slider-input" style="width:92px;" type="range" min="50" max="250" step="5" value="${this.settings.subtitles.assFontSizePercent}" data-ass-size-slider />
-              <button class="btn compact se-mono" data-action="reset-ass-size" title="Reset to 100%">100%</button>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Auto-Sync External Subtitles on Load</div>
-              <div class="setting-hint">Aligns newly loaded subtitles using embedded tracks or speech</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-sub-autosync ${this.settings.subtitles.autoSyncExternalOnLoad ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-      `
-          : ''
-      }
-
-      ${
-        show('home')
-          ? `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Home &amp; Discovery</h3></div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Watchlist Row on Home</div>
-              <div class="setting-hint">Displays your Watchlist directly beneath Continue Watching</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-home-watchlist ${this.settings.home.showWatchlistRow ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">Recommended For You Row</div>
-              <div class="setting-hint">Personalized suggestions from AniList and Cinemeta</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-home-recs ${this.settings.home.showRecommendedRow ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-          <div class="setting-row">
-            <div>
-              <div class="setting-label">More Like This on Title Pages</div>
-              <div class="setting-hint">Shows similar movies, series, and anime on every detail view</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" data-home-morelikethis ${this.settings.home.showMoreLikeThis ? 'checked' : ''} />
-              <span class="slider"></span>
-            </label>
-          </div>
-        </div>
-      `
-          : ''
-      }
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Segment Rules</h4></div>
+        <table class="seg-table">
+          <thead>
+            <tr>
+              <th>Segment</th>
+              <th>Show Button</th>
+              <th>Auto-Skip</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </section>
     `;
 
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-settings-sec]'))) {
-      btn.addEventListener('click', () => {
-        this.settingsSection = btn.dataset.settingsSec as SettingsSection;
-        this.renderTab(true);
+    pane.querySelector<HTMLInputElement>('[data-skip-master]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        skip: { ...this.settings.skip, enabled: (e.target as HTMLInputElement).checked },
       });
-    }
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-skip-master]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({ skip: { ...this.settings.skip, enabled: checked } });
     });
-
-    this.bodyEl.querySelector('[data-action="bind-hotkey"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="bind-hotkey"]')?.addEventListener('click', () => {
       this.capturingHotkey = true;
-      this.renderTab();
+      this.renderActiveView();
     });
-
-    const autoDelayInput = this.bodyEl.querySelector<HTMLInputElement>('[data-auto-delay]');
+    const autoDelayInput = pane.querySelector<HTMLInputElement>('[data-auto-delay]');
     autoDelayInput?.addEventListener('input', () => {
-      const lbl = this.bodyEl.querySelector<HTMLElement>('[data-auto-delay-label]');
+      const lbl = pane.querySelector<HTMLElement>('[data-auto-delay-label]');
       if (lbl) lbl.textContent = `${autoDelayInput.value}s`;
     });
     autoDelayInput?.addEventListener('change', () => {
-      const val = Number(autoDelayInput.value);
-      void this.saveSettingsPatch({ skip: { ...this.settings.skip, autoSkipDelaySec: val } });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-undo-toast]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({ skip: { ...this.settings.skip, showUndoToast: checked } });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-use-libmpv]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({ player: { ...this.settings.player, useLibmpv: checked } });
-    });
-
-    this.bodyEl.querySelector('[data-action="relaunch-app"]')?.addEventListener('click', () => {
-      void this.bridge.relaunchApp();
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-preload-next]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
       void this.saveSettingsPatch({
-        player: { ...this.settings.player, preloadNextEpisode: checked },
+        skip: { ...this.settings.skip, autoSkipDelaySec: Number(autoDelayInput.value) },
+      });
+    });
+    pane.querySelector<HTMLInputElement>('[data-undo-toast]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        skip: { ...this.settings.skip, showUndoToast: (e.target as HTMLInputElement).checked },
       });
     });
 
-    this.bodyEl.querySelector<HTMLInputElement>('[data-autoplay-next]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        player: { ...this.settings.player, autoPlayNextEpisode: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-enabled]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, enabled: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLSelectElement>('[data-picker-lang]')?.addEventListener('change', (e) => {
-      const value = (e.target as HTMLSelectElement).value;
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, preferredSubLang: value },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-debrid]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, preferCachedDebrid: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-fix]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, fixOverlapsAndPosition: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-autosync]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, autoSyncExternalOnLoad: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLSelectElement>('[data-sub-style-preset]')?.addEventListener('change', (e) => {
-      const stylePreset = (e.target as HTMLSelectElement).value as SubtitleStylePresetId;
-      void this.bridge.mpvSetSubtitleStylePreset(stylePreset);
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, stylePreset },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-smart-pick]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, smartAutoPick: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-sub-auto-verify]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, autoVerifyExternalBatch: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLSelectElement>('[data-anime-upscale-preset]')?.addEventListener('change', (e) => {
-      const animeUpscalePreset = (e.target as HTMLSelectElement).value as AnimeUpscalePreset;
-      void this.bridge.mpvSetAnimeUpscale(animeUpscalePreset);
-      void this.saveSettingsPatch({
-        player: { ...this.settings.player, animeUpscalePreset },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-anime-upscale-auto]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        player: { ...this.settings.player, animeUpscaleAutoForAnime: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLSelectElement>('[data-picker-stop-after]')?.addEventListener('change', (e) => {
-      const stopAfterVerifiedCount = Number((e.target as HTMLSelectElement).value);
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, stopAfterVerifiedCount },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-picker-torbox-hints]')?.addEventListener('change', (e) => {
-      const probeCachedTorBox = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, probeCachedTorBox },
-      });
-    });
-
-    const probeSlider = this.bodyEl.querySelector<HTMLInputElement>('[data-probe-lookups-slider]');
-    probeSlider?.addEventListener('input', () => {
-      const lbl = this.bodyEl.querySelector<HTMLElement>('[data-probe-lookups-label]');
-      if (lbl) lbl.textContent = probeSlider.value === '0' ? 'Off' : probeSlider.value;
-    });
-    probeSlider?.addEventListener('change', () => {
-      const maxProbeLookups = Number(probeSlider.value);
-      void this.saveSettingsPatch({
-        streamPicker: { ...this.settings.streamPicker, maxProbeLookups },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-home-watchlist]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        home: { ...this.settings.home, showWatchlistRow: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-home-recs]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        home: { ...this.settings.home, showRecommendedRow: checked },
-      });
-    });
-
-    this.bodyEl.querySelector<HTMLInputElement>('[data-home-morelikethis]')?.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      void this.saveSettingsPatch({
-        home: { ...this.settings.home, showMoreLikeThis: checked },
-      });
-    });
-
-    const assSlider = this.bodyEl.querySelector<HTMLInputElement>('[data-ass-size-slider]');
-    assSlider?.addEventListener('input', () => {
-      const val = Number(assSlider.value);
-      const lbl = this.bodyEl.querySelector<HTMLElement>('[data-ass-size-label]');
-      if (lbl) lbl.textContent = `${val}%`;
-    });
-    assSlider?.addEventListener('change', () => {
-      const val = Number(assSlider.value);
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, assFontSizePercent: val },
-      });
-    });
-
-    this.bodyEl.querySelector('[data-action="reset-ass-size"]')?.addEventListener('click', () => {
-      void this.saveSettingsPatch({
-        subtitles: { ...this.settings.subtitles, assFontSizePercent: 100 },
-      });
-    });
-
-    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-seg-show]'))) {
+    for (const input of Array.from(pane.querySelectorAll<HTMLInputElement>('[data-seg-show]'))) {
       input.addEventListener('change', () => {
         const type = input.dataset.segShow as SegmentType;
         void this.saveSettingsPatch({
@@ -3205,8 +3189,7 @@ export class EnhancedPanel {
         });
       });
     }
-
-    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-seg-auto]'))) {
+    for (const input of Array.from(pane.querySelectorAll<HTMLInputElement>('[data-seg-auto]'))) {
       input.addEventListener('change', () => {
         const type = input.dataset.segAuto as SegmentType;
         void this.saveSettingsPatch({
@@ -3219,7 +3202,399 @@ export class EnhancedPanel {
     }
   }
 
-  private renderExtensionsTab(kind: ExtensionKind): void {
+  private renderSubtitlesCategory(pane: HTMLElement): void {
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Subtitles &amp; Smart Assist</h3>
+        <p class="settings-cat-desc">Customize typography presets, automatic track selection, encoding/FPS repair, and ASS scaling.</p>
+      </div>
+
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Appearance &amp; Rendering</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Subtitle Style Preset</div>
+            <div class="setting-hint">Includes bundled Cairo and Tajawal Arabic typography</div>
+          </div>
+          <select class="select" data-sub-style-preset>
+            ${SUBTITLE_PRESET_LIST.map(
+              (p) =>
+                `<option value="${escapeHtml(p.id)}" ${this.settings.subtitles.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
+            ).join('')}
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">ASS Subtitle Size: <span class="se-mono" data-ass-size-label>${this.settings.subtitles.assFontSizePercent}%</span></div>
+            <div class="setting-hint">Live-scales ASS/SSA text</div>
+          </div>
+          <div class="row-wrap">
+            <input class="slider-input" style="width:104px;" type="range" min="50" max="250" step="5" value="${this.settings.subtitles.assFontSizePercent}" data-ass-size-slider />
+            <button class="btn compact se-mono" type="button" data-action="reset-ass-size" title="Reset to 100%">100%</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Fix Overlapping &amp; Positioned Cues</div>
+            <div class="setting-hint">Prevents cue collisions, preserves positioning, and improves RTL punctuation</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-fix ${this.settings.subtitles.fixOverlapsAndPosition ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Auto-Pick &amp; Sync</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Verify Top 10 External Subtitles</div>
+            <div class="setting-hint">Deduplicates, repairs CP1256 encoding and FPS drift, and picks the best synced track</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-auto-verify ${this.settings.subtitles.autoVerifyExternalBatch ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
+            <div class="setting-hint">Selects preferred-language track on play (press V to cycle)</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-smart-pick ${this.settings.subtitles.smartAutoPick ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Sync External Subtitles on Load</div>
+            <div class="setting-hint">Aligns newly loaded subtitles using embedded tracks or speech</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-sub-autosync ${this.settings.subtitles.autoSyncExternalOnLoad ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+    `;
+
+    pane
+      .querySelector<HTMLSelectElement>('[data-sub-style-preset]')
+      ?.addEventListener('change', (e) => {
+        const stylePreset = (e.target as HTMLSelectElement).value as SubtitleStylePresetId;
+        void this.bridge.mpvSetSubtitleStylePreset(stylePreset);
+        void this.saveSettingsPatch({
+          subtitles: { ...this.settings.subtitles, stylePreset },
+        });
+      });
+
+    const assSlider = pane.querySelector<HTMLInputElement>('[data-ass-size-slider]');
+    assSlider?.addEventListener('input', () => {
+      const lbl = pane.querySelector<HTMLElement>('[data-ass-size-label]');
+      if (lbl) lbl.textContent = `${assSlider.value}%`;
+    });
+    assSlider?.addEventListener('change', () => {
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, assFontSizePercent: Number(assSlider.value) },
+      });
+    });
+
+    pane.querySelector('[data-action="reset-ass-size"]')?.addEventListener('click', () => {
+      void this.saveSettingsPatch({
+        subtitles: { ...this.settings.subtitles, assFontSizePercent: 100 },
+      });
+    });
+    pane.querySelector<HTMLInputElement>('[data-sub-fix]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        subtitles: {
+          ...this.settings.subtitles,
+          fixOverlapsAndPosition: (e.target as HTMLInputElement).checked,
+        },
+      });
+    });
+    pane
+      .querySelector<HTMLInputElement>('[data-sub-auto-verify]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          subtitles: {
+            ...this.settings.subtitles,
+            autoVerifyExternalBatch: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    pane
+      .querySelector<HTMLInputElement>('[data-sub-smart-pick]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          subtitles: {
+            ...this.settings.subtitles,
+            smartAutoPick: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    pane.querySelector<HTMLInputElement>('[data-sub-autosync]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        subtitles: {
+          ...this.settings.subtitles,
+          autoSyncExternalOnLoad: (e.target as HTMLInputElement).checked,
+        },
+      });
+    });
+  }
+
+  private renderStreamsCategory(pane: HTMLElement): void {
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Recommended Stream Picker</h3>
+        <p class="settings-cat-desc">Rank streams automatically by embedded subtitles, cached debrid availability, seeders, and resolution.</p>
+      </div>
+
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Ranking &amp; Probing</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Show Recommended Stream Card</div>
+            <div class="setting-hint">Displays the top-ranked stream with one-click Play and Offline save buttons</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-picker-enabled ${this.settings.streamPicker.enabled ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Preferred Embedded Subtitle</div>
+            <div class="setting-hint">Prioritizes streams containing this subtitle language</div>
+          </div>
+          <select class="select" data-picker-lang>
+            ${SUPPORTED_SUB_LANGUAGES.map(
+              (l) =>
+                `<option value="${escapeHtml(l.code)}" ${this.settings.streamPicker.preferredSubLang === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`,
+            ).join('')}
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Prefer Cached Debrid</div>
+            <div class="setting-hint">Boosts instant cached debrid streams for immediate startup</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-picker-debrid ${this.settings.streamPicker.preferCachedDebrid ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Stop After Verified Matches</div>
+            <div class="setting-hint">Checks hinted streams 1-by-1 and stops as soon as this many verified matches are found</div>
+          </div>
+          <select class="select" data-picker-stop-after>
+            <option value="1" ${this.settings.streamPicker.stopAfterVerifiedCount === 1 ? 'selected' : ''}>1 match (Fastest)</option>
+            <option value="2" ${this.settings.streamPicker.stopAfterVerifiedCount === 2 ? 'selected' : ''}>2 matches</option>
+            <option value="3" ${this.settings.streamPicker.stopAfterVerifiedCount === 3 ? 'selected' : ''}>3 matches</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Hint-First Probing on Cached TorBox</div>
+            <div class="setting-hint">Checks hinted [TB+] streams 1-by-1 with early-stop &amp; error breaker; uncached &amp; unhinted links are never touched</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-picker-torbox-hints ${this.settings.streamPicker.probeCachedTorBox ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Max Sequential Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
+            <div class="setting-hint">Upper cap (0–30) if early-stop has not matched yet; cached TorBox is always tightly capped</div>
+          </div>
+          <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
+        </div>
+      </section>
+    `;
+
+    pane
+      .querySelector<HTMLInputElement>('[data-picker-enabled]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          streamPicker: {
+            ...this.settings.streamPicker,
+            enabled: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    pane
+      .querySelector<HTMLSelectElement>('[data-picker-lang]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          streamPicker: {
+            ...this.settings.streamPicker,
+            preferredSubLang: (e.target as HTMLSelectElement).value,
+          },
+        });
+      });
+    pane
+      .querySelector<HTMLInputElement>('[data-picker-debrid]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          streamPicker: {
+            ...this.settings.streamPicker,
+            preferCachedDebrid: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    pane
+      .querySelector<HTMLSelectElement>('[data-picker-stop-after]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          streamPicker: {
+            ...this.settings.streamPicker,
+            stopAfterVerifiedCount: Number((e.target as HTMLSelectElement).value),
+          },
+        });
+      });
+    pane
+      .querySelector<HTMLInputElement>('[data-picker-torbox-hints]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          streamPicker: {
+            ...this.settings.streamPicker,
+            probeCachedTorBox: (e.target as HTMLInputElement).checked,
+          },
+        });
+      });
+    const probeSlider = pane.querySelector<HTMLInputElement>('[data-probe-lookups-slider]');
+    probeSlider?.addEventListener('input', () => {
+      const lbl = pane.querySelector<HTMLElement>('[data-probe-lookups-label]');
+      if (lbl) lbl.textContent = probeSlider.value === '0' ? 'Off' : probeSlider.value;
+    });
+    probeSlider?.addEventListener('change', () => {
+      void this.saveSettingsPatch({
+        streamPicker: {
+          ...this.settings.streamPicker,
+          maxProbeLookups: Number(probeSlider.value),
+        },
+      });
+    });
+  }
+
+  private renderHomeCategory(pane: HTMLElement): void {
+    const lib = this.library;
+    const sourceMap: Record<StremioLibrarySnapshot['source'], { label: string; cls: string }> = {
+      cloud: { label: 'Synced (Stremio Cloud)', cls: 'ok' },
+      'local-stremio': { label: 'Local Stremio Cache', cls: 'ok' },
+      'web-session': { label: 'Web Session Cache', cls: 'warn' },
+      none: { label: 'Not Synced', cls: 'muted' },
+    };
+    const status = sourceMap[lib.source];
+    const userLabel = lib.user?.email || lib.user?.fullname || 'Local Session';
+    const syncedTime = lib.syncedAt ? new Date(lib.syncedAt).toLocaleTimeString() : 'Never';
+
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Home &amp; Account</h3>
+        <p class="settings-cat-desc">Customize discovery rows on your Stremio Board and manage local account sync.</p>
+      </div>
+
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Home &amp; Discovery</h4></div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Watchlist Row on Home</div>
+            <div class="setting-hint">Displays your Watchlist directly beneath Continue Watching</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-watchlist ${this.settings.home.showWatchlistRow ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Recommended For You Row</div>
+            <div class="setting-hint">Personalized suggestions from AniList and Cinemeta</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-recs ${this.settings.home.showRecommendedRow ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">More Like This on Title Pages</div>
+            <div class="setting-hint">Shows similar movies, series, and anime on every detail view</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" data-home-morelikethis ${this.settings.home.showMoreLikeThis ? 'checked' : ''} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <h4 class="section-title">Account Sync &amp; Local Import</h4>
+          <span class="se-status ${status.cls}">${escapeHtml(status.label)}</span>
+        </div>
+        <div class="section-meta" style="margin-bottom:4px; color:var(--se-text-secondary);">${escapeHtml(userLabel)}</div>
+        <div class="section-meta se-tabular" style="margin-bottom:14px;">
+          Last synced ${escapeHtml(syncedTime)} · ${lib.totalItems} library items · ${lib.addons.length} addons${lib.hydratedFromLocal ? ' · Imported locally' : ''}
+        </div>
+        ${lib.error ? `<div class="notice" style="margin-bottom:14px;">${escapeHtml(lib.error)}</div>` : ''}
+        <div class="row-wrap">
+          <button class="btn primary" type="button" data-action="sync-library" ${this.librarySyncing ? 'disabled' : ''}>
+            ${SE_ICONS.refresh} ${this.librarySyncing ? 'Syncing...' : 'Sync Now'}
+          </button>
+          <button class="btn" type="button" data-action="reimport-local" title="Import profile, addons, settings, and library from local Stremio Desktop">
+            Import Local Stremio
+          </button>
+        </div>
+      </section>
+    `;
+
+    pane
+      .querySelector<HTMLInputElement>('[data-home-watchlist]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          home: { ...this.settings.home, showWatchlistRow: (e.target as HTMLInputElement).checked },
+        });
+      });
+    pane.querySelector<HTMLInputElement>('[data-home-recs]')?.addEventListener('change', (e) => {
+      void this.saveSettingsPatch({
+        home: { ...this.settings.home, showRecommendedRow: (e.target as HTMLInputElement).checked },
+      });
+    });
+    pane
+      .querySelector<HTMLInputElement>('[data-home-morelikethis]')
+      ?.addEventListener('change', (e) => {
+        void this.saveSettingsPatch({
+          home: { ...this.settings.home, showMoreLikeThis: (e.target as HTMLInputElement).checked },
+        });
+      });
+
+    pane.querySelector('[data-action="sync-library"]')?.addEventListener('click', async () => {
+      this.librarySyncing = true;
+      this.renderActiveView();
+      try {
+        this.library = await this.bridge.syncLibrary();
+      } finally {
+        this.librarySyncing = false;
+        if (this.isOpen && this.activeView === 'settings' && this.settingsCategory === 'home') {
+          this.renderActiveView();
+        }
+      }
+    });
+    pane.querySelector('[data-action="reimport-local"]')?.addEventListener('click', async () => {
+      await this.bridge.reimportLocalStremio();
+    });
+  }
+
+  private renderExtensionsCategory(pane: HTMLElement): void {
+    const kind = this.extensionSubKind;
+    const pluginsCount = this.extensions?.plugins.length ?? 0;
+    const themesCount = this.extensions?.themes.length ?? 0;
     const items: ExtensionMetadata[] =
       kind === 'plugin' ? (this.extensions?.plugins ?? []) : (this.extensions?.themes ?? []);
     const dirLabel = kind === 'plugin' ? this.extensions?.pluginsDir : this.extensions?.themesDir;
@@ -3231,8 +3606,8 @@ export class EnhancedPanel {
 
     const listHtml =
       items.length === 0
-        ? `<div class="empty">No local ${isPlugin ? '.js plugins' : '.css themes'} found yet.</div>`
-        : `<div class="section"><div class="divider-list">${items
+        ? `<section class="section"><div class="empty">No local ${isPlugin ? '.js plugins' : '.css themes'} found yet.</div></section>`
+        : `<section class="section"><div class="divider-list">${items
             .map((item) => {
               let statusText = item.enabled ? 'Active' : 'Disabled';
               let statusCls = item.enabled ? 'ok' : 'muted';
@@ -3266,42 +3641,68 @@ export class EnhancedPanel {
                   </div>
                   <div class="setting-hint" style="margin-top:6px;">${escapeHtml(item.description)}</div>
                   <div class="row" style="justify-content:flex-end; margin-top:8px;">
-                    <button class="btn compact" data-ext-source="${escapeHtml(item.id)}">View Source</button>
+                    <button class="btn compact" type="button" data-ext-source="${escapeHtml(item.id)}">View Source</button>
                   </div>
                 </div>
               `;
             })
-            .join('')}</div></div>`;
+            .join('')}</div></section>`;
 
-    this.bodyEl.innerHTML = `
-      ${noticeHtml}
-      <div class="row-wrap">
-        <button class="btn primary" data-action="open-folder">Open ${isPlugin ? 'Plugins' : 'Themes'} Folder</button>
-        <button class="btn" data-action="refresh-ext">${SE_ICONS.refresh} Refresh</button>
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Extensions</h3>
+        <p class="settings-cat-desc">Manage local JavaScript plugins and hot-reloading CSS themes.</p>
       </div>
-      ${dirLabel ? `<div class="section-meta se-mono" style="font-size:11px; word-break:break-all;">${escapeHtml(dirLabel)}</div>` : ''}
+
+      <div class="row" style="flex-wrap:wrap; gap:10px;">
+        <div class="segmented" role="tablist" aria-label="Extension type">
+          <button class="seg-btn ${isPlugin ? 'active' : ''}" type="button" data-ext-kind="plugin">Plugins (${pluginsCount})</button>
+          <button class="seg-btn ${!isPlugin ? 'active' : ''}" type="button" data-ext-kind="theme">Themes (${themesCount})</button>
+        </div>
+        <div class="row-wrap">
+          <button class="btn primary" type="button" data-action="open-folder">${SE_ICONS.folder} Open ${isPlugin ? 'Plugins' : 'Themes'} Folder</button>
+          <button class="btn" type="button" data-action="refresh-ext">${SE_ICONS.refresh} Refresh</button>
+        </div>
+      </div>
+
+      ${noticeHtml}
+      ${dirLabel ? `<div class="section-meta se-mono" style="font-size:11.5px; word-break:break-all;">${escapeHtml(dirLabel)}</div>` : ''}
       ${listHtml}
     `;
 
-    this.bodyEl.querySelector('[data-action="open-folder"]')?.addEventListener('click', () => {
+    for (const btn of Array.from(pane.querySelectorAll<HTMLButtonElement>('[data-ext-kind]'))) {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.extKind as ExtensionKind | undefined;
+        if (!next) return;
+        this.extensionSubKind = next;
+        this.renderActiveView(true);
+      });
+    }
+
+    pane.querySelector('[data-action="open-folder"]')?.addEventListener('click', () => {
       void this.bridge.openExtensionsFolder(kind);
     });
-    this.bodyEl.querySelector('[data-action="refresh-ext"]')?.addEventListener('click', () => {
+    pane.querySelector('[data-action="refresh-ext"]')?.addEventListener('click', () => {
       void this.refreshExtensions();
     });
 
-    for (const input of Array.from(this.bodyEl.querySelectorAll<HTMLInputElement>('[data-ext-toggle]'))) {
+    for (const input of Array.from(pane.querySelectorAll<HTMLInputElement>('[data-ext-toggle]'))) {
       input.addEventListener('change', () => {
         const id = input.dataset.extToggle!;
         void this.bridge.toggleExtension(kind, id, input.checked).then((updated) => {
           this.extensions = updated;
-          const expectedTab = kind === 'plugin' ? 'plugins' : 'themes';
-          if (this.isOpen && this.activeTab === expectedTab) this.renderTab();
+          if (
+            this.isOpen &&
+            this.activeView === 'settings' &&
+            this.settingsCategory === 'extensions'
+          ) {
+            this.renderActiveView();
+          }
         });
       });
     }
 
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-ext-source]'))) {
+    for (const btn of Array.from(pane.querySelectorAll<HTMLButtonElement>('[data-ext-source]'))) {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.extSource!;
         try {
@@ -3320,18 +3721,30 @@ export class EnhancedPanel {
     }
   }
 
-  private renderDebugTab(preserveLogScroll = false): void {
+  private renderDiagnosticsIntoCurrentSettings(preserveLogScroll: boolean): void {
+    const pane = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-pane]');
+    if (!pane) {
+      this.renderActiveView();
+      return;
+    }
+    this.renderDiagnosticsCategory(pane, preserveLogScroll);
+  }
+
+  private renderDiagnosticsCategory(pane: HTMLElement, preserveLogScroll: boolean): void {
     const prevLogScroll = preserveLogScroll
-      ? (this.bodyEl.querySelector<HTMLDivElement>('.debug-log-box')?.scrollTop ?? 0)
+      ? (pane.querySelector<HTMLDivElement>('.debug-log-box')?.scrollTop ?? 0)
       : 0;
     const snap = this.debugSnapshot;
 
     if (!snap) {
-      this.bodyEl.innerHTML = `
-        <div class="section">
-          <div class="section-head"><h3 class="section-title">Playback Diagnostics</h3></div>
-          <div class="empty">Loading live playback diagnostics...</div>
+      pane.innerHTML = `
+        <div class="settings-cat-head">
+          <h3 class="settings-cat-title">Diagnostics</h3>
+          <p class="settings-cat-desc">Inspect live playback engine status, proxy routing, and redacted event logs.</p>
         </div>
+        <section class="section">
+          <div class="empty">Loading live playback diagnostics...</div>
+        </section>
       `;
       void this.refreshDebugSnapshot();
       return;
@@ -3417,9 +3830,10 @@ export class EnhancedPanel {
             )
             .join('');
 
-    this.bodyEl.innerHTML = `
-      <div class="notice">
-        Try playing a movie or show, then click <strong>Copy Debug Report</strong> and paste it to diagnose the exact cause. Shortcut: <code>Ctrl+Shift+D</code>. API keys and Debrid tokens are automatically redacted.
+    pane.innerHTML = `
+      <div class="settings-cat-head">
+        <h3 class="settings-cat-title">Diagnostics</h3>
+        <p class="settings-cat-desc">Shortcut: Ctrl+Shift+D · API keys and Debrid tokens are automatically redacted in reports.</p>
       </div>
 
       <div class="row-wrap">
@@ -3456,8 +3870,8 @@ export class EnhancedPanel {
         </div>
       </div>
 
-      <div class="section">
-        <div class="section-head"><h3 class="section-title">Diagnostic Switches</h3></div>
+      <section class="section">
+        <div class="section-head"><h4 class="section-title">Diagnostic Switches</h4></div>
         <div class="setting-row">
           <div>
             <div class="setting-label">Bypass Local Stream Proxy (Direct Mode)</div>
@@ -3478,11 +3892,11 @@ export class EnhancedPanel {
             <span class="slider"></span>
           </label>
         </div>
-      </div>
+      </section>
 
-      <div class="section">
+      <section class="section">
         <div class="section-head">
-          <h3 class="section-title">Live Event Log</h3>
+          <h4 class="section-title">Live Event Log</h4>
           <span class="section-meta">Auto-updating · newest first</span>
         </div>
         <div class="debug-filters">
@@ -3494,75 +3908,99 @@ export class EnhancedPanel {
             .join('')}
         </div>
         <div class="debug-log-box">${logRowsHtml}</div>
-      </div>
+      </section>
     `;
 
-    const logBox = this.bodyEl.querySelector<HTMLDivElement>('.debug-log-box');
+    const logBox = pane.querySelector<HTMLDivElement>('.debug-log-box');
     if (logBox && preserveLogScroll) {
       logBox.scrollTop = prevLogScroll;
     }
 
-    this.bodyEl.querySelector('[data-dbg-copy]')?.addEventListener('click', async () => {
+    pane.querySelector('[data-dbg-copy]')?.addEventListener('click', async () => {
       try {
         const latest = await this.bridge.getDebugSnapshot();
         this.debugSnapshot = latest;
         const report = formatDiagnosticReport(latest);
         await navigator.clipboard.writeText(report);
         this.debugCopyFeedback = 'Copied Report ✓';
-        this.renderDebugTab(true);
+        this.renderDiagnosticsIntoCurrentSettings(true);
         window.setTimeout(() => {
           this.debugCopyFeedback = '';
-          if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+          if (
+            this.isOpen &&
+            this.activeView === 'settings' &&
+            this.settingsCategory === 'diagnostics'
+          ) {
+            this.renderDiagnosticsIntoCurrentSettings(true);
+          }
         }, 2200);
       } catch {
         this.debugCopyFeedback = 'Copy Failed';
-        this.renderDebugTab(true);
+        this.renderDiagnosticsIntoCurrentSettings(true);
       }
     });
 
-    this.bodyEl.querySelector('[data-dbg-health]')?.addEventListener('click', async () => {
+    pane.querySelector('[data-dbg-health]')?.addEventListener('click', async () => {
       if (this.debugBusy) return;
       this.debugBusy = true;
-      this.renderDebugTab(true);
+      this.renderDiagnosticsIntoCurrentSettings(true);
       try {
         this.debugSnapshot = await this.bridge.runDebugHealthCheck();
       } finally {
         this.debugBusy = false;
-        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(false);
+        if (
+          this.isOpen &&
+          this.activeView === 'settings' &&
+          this.settingsCategory === 'diagnostics'
+        ) {
+          this.renderDiagnosticsIntoCurrentSettings(false);
+        }
       }
     });
 
-    this.bodyEl.querySelector('[data-dbg-open-file]')?.addEventListener('click', () => {
+    pane.querySelector('[data-dbg-open-file]')?.addEventListener('click', () => {
       void this.bridge.openDebugLogFile();
     });
 
-    this.bodyEl.querySelector('[data-dbg-clear]')?.addEventListener('click', async () => {
+    pane.querySelector('[data-dbg-clear]')?.addEventListener('click', async () => {
       await this.bridge.clearDebugLogs();
       await this.refreshDebugSnapshot();
     });
 
-    this.bodyEl
+    pane
       .querySelector<HTMLInputElement>('[data-dbg-bypass]')
       ?.addEventListener('change', async (e) => {
         const checked = (e.currentTarget as HTMLInputElement).checked;
         this.debugSnapshot = await this.bridge.setDebugOptions({ bypassLocalProxy: checked });
-        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+        if (
+          this.isOpen &&
+          this.activeView === 'settings' &&
+          this.settingsCategory === 'diagnostics'
+        ) {
+          this.renderDiagnosticsIntoCurrentSettings(true);
+        }
       });
 
-    this.bodyEl
+    pane
       .querySelector<HTMLInputElement>('[data-dbg-verbose]')
       ?.addEventListener('change', async (e) => {
         const checked = (e.currentTarget as HTMLInputElement).checked;
         this.debugSnapshot = await this.bridge.setDebugOptions({ verboseMpvLogs: checked });
-        if (this.isOpen && this.activeTab === 'debug') this.renderDebugTab(true);
+        if (
+          this.isOpen &&
+          this.activeView === 'settings' &&
+          this.settingsCategory === 'diagnostics'
+        ) {
+          this.renderDiagnosticsIntoCurrentSettings(true);
+        }
       });
 
-    for (const btn of Array.from(this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-dbg-filter]'))) {
+    for (const btn of Array.from(pane.querySelectorAll<HTMLButtonElement>('[data-dbg-filter]'))) {
       btn.addEventListener('click', () => {
         const next = btn.dataset.dbgFilter as DebugFilter | undefined;
         if (!next) return;
         this.debugFilter = next;
-        this.renderDebugTab(false);
+        this.renderDiagnosticsIntoCurrentSettings(false);
       });
     }
   }

@@ -49,8 +49,57 @@ function renderPreviewHtml(): string {
         font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         -webkit-font-smoothing: antialiased;
       }
-      .stage {
+      .preview-shell {
+        display: flex;
         min-height: 100vh;
+      }
+      .vertical-nav-bar-demo {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: 82px;
+        background: #0e1017;
+        border-right: 1px solid rgba(255, 255, 255, 0.08);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 16px 0;
+        gap: 2px;
+        z-index: 10;
+      }
+      .nav-tab-button-demo {
+        width: 100%;
+        min-height: 62px;
+        padding: 10px 6px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        color: rgba(255, 255, 255, 0.68);
+        text-decoration: none;
+        font-size: 11px;
+        font-weight: 600;
+        transition: background 140ms ease, color 140ms ease;
+      }
+      .nav-tab-button-demo:hover,
+      .nav-tab-button-demo.selected-demo {
+        color: #ffffff;
+        background: rgba(255, 255, 255, 0.06);
+      }
+      .nav-tab-button-demo svg {
+        width: 22px;
+        height: 22px;
+      }
+      .nav-tab-label-demo {
+        font-size: 11px;
+        line-height: 1.2;
+      }
+      .stage {
+        flex: 1;
+        min-height: 100vh;
+        margin-left: 82px;
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -131,34 +180,58 @@ function renderPreviewHtml(): string {
     </style>
   </head>
   <body>
-    <main class="stage">
-      <div class="card">
-        <h1>Stremio Enhanced — Electron Overlay Preview</h1>
-        <p>
-          Live preview harness mounting your compiled Electron renderer bundle
-          (<code>dist/renderer.iife.js</code>). Use the controls below or click
-          <strong>Enhanced</strong> in the top-right corner to inspect each redesigned overlay.
-        </p>
+    <div class="preview-shell">
+      <nav class="vertical-nav-bar-demo" aria-label="Stremio Navigation">
+        <a class="nav-tab-button-demo selected-demo" href="#/" title="Board">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <div class="nav-tab-label-demo">Board</div>
+        </a>
+        <a class="nav-tab-button-demo" href="#/discover" title="Discover">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+          <div class="nav-tab-label-demo">Discover</div>
+        </a>
+        <a class="nav-tab-button-demo" href="#/library" title="Library">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <div class="nav-tab-label-demo">Library</div>
+        </a>
+        <a class="nav-tab-button-demo" href="#/addons" title="Addons">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <div class="nav-tab-label-demo">Addons</div>
+        </a>
+        <a class="nav-tab-button-demo" href="#/settings" title="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <div class="nav-tab-label-demo">Settings</div>
+        </a>
+      </nav>
+      <main class="stage">
+        <div class="card">
+          <h1>Stremio Enhanced — Electron Overlay Preview</h1>
+          <p>
+            Live preview harness mounting your compiled Electron renderer bundle
+            (<code>dist/renderer.iife.js</code>). Use the injected left sidebar buttons
+            (<strong>Offline</strong>, <strong>Party</strong>, <strong>Enhanced</strong>) or the controls below.
+          </p>
 
-        <div class="section-label">Route &amp; Overlay Scenarios</div>
-        <div class="btn-row">
-          <button type="button" class="primary" id="btn-open-panel">Open Enhanced Panel</button>
-          <button type="button" id="btn-scene-home">Home Route</button>
-          <button type="button" id="btn-scene-detail">Detail (Stream Picker + More Like This)</button>
-          <button type="button" id="btn-scene-intro">Player (Intro Skip Overlay)</button>
-          <button type="button" id="btn-scene-outro">Player (Outro Skip + Next Episode)</button>
+          <div class="section-label">Route &amp; Overlay Scenarios</div>
+          <div class="btn-row">
+            <button type="button" class="primary" id="btn-open-panel">Open Enhanced Settings</button>
+            <button type="button" id="btn-scene-home">Home Route</button>
+            <button type="button" id="btn-scene-detail">Detail (Stream Picker + More Like This)</button>
+            <button type="button" id="btn-scene-intro">Player (Intro Skip Overlay)</button>
+            <button type="button" id="btn-scene-outro">Player (Outro Skip + Next Episode)</button>
+          </div>
+
+          <div class="section-label">Overlay Triggers</div>
+          <div class="btn-row">
+            <button type="button" id="btn-watch-party">Toggle Watch Party Bar</button>
+            <button type="button" id="btn-update-banner">Show Update Banner</button>
+            <button type="button" id="btn-tap-sync">Trigger Tap-to-Sync (Shift+S)</button>
+          </div>
+
+          <div class="status-line" id="harness-status">Route: #/ · Idle</div>
         </div>
-
-        <div class="section-label">Overlay Triggers</div>
-        <div class="btn-row">
-          <button type="button" id="btn-watch-party">Toggle Watch Party Bar</button>
-          <button type="button" id="btn-update-banner">Show Update Banner</button>
-          <button type="button" id="btn-tap-sync">Trigger Tap-to-Sync (Shift+S)</button>
-        </div>
-
-        <div class="status-line" id="harness-status">Route: #/ · Idle</div>
-      </div>
-    </main>
+      </main>
+    </div>
 
     <script>
       (function () {
@@ -289,12 +362,30 @@ function renderPreviewHtml(): string {
           items: [
             {
               id: 'dl-1',
-              title: 'Breaking Bad S01E02',
+              title: 'Breaking Bad - S01E01 - Pilot',
+              imdbId: 'tt0903747',
+              type: 'series',
+              season: 1,
+              episode: 1,
+              sourceUrl: 'https://example.invalid/s01e01.mkv',
+              filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\S01E01.mkv',
+              fileName: 'Breaking.Bad.S01E01.1080p.HEVC.mkv',
+              subtitlePaths: ['S01E01.ara.ass', 'S01E01.eng.vtt'],
+              status: 'completed',
+              bytesDownloaded: 1810000000,
+              totalBytes: 1810000000,
+              speedBytesPerSec: 0,
+              createdAt: Date.now() - 7200000,
+              completedAt: Date.now() - 6000000,
+            },
+            {
+              id: 'dl-2',
+              title: "Breaking Bad - S01E02 - Cat's in the Bag...",
               imdbId: 'tt0903747',
               type: 'series',
               season: 1,
               episode: 2,
-              sourceUrl: 'https://example.invalid/stream.mkv',
+              sourceUrl: 'https://example.invalid/s01e02.mkv',
               filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\S01E02.mkv',
               fileName: 'Breaking.Bad.S01E02.1080p.HEVC.mkv',
               subtitlePaths: ['S01E02.ara.ass'],
@@ -304,6 +395,40 @@ function renderPreviewHtml(): string {
               speedBytesPerSec: 0,
               createdAt: Date.now() - 3600000,
               completedAt: Date.now() - 3000000,
+            },
+            {
+              id: 'dl-3',
+              title: 'Dune: Part Two',
+              imdbId: 'tt15239678',
+              type: 'movie',
+              sourceUrl: 'https://example.invalid/dune2.mkv',
+              filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\Dune2.mkv',
+              fileName: 'Dune.Part.Two.2024.2160p.HEVC.mkv',
+              subtitlePaths: ['Dune2.eng.vtt'],
+              status: 'completed',
+              bytesDownloaded: 5420000000,
+              totalBytes: 5420000000,
+              speedBytesPerSec: 0,
+              createdAt: Date.now() - 1800000,
+              completedAt: Date.now() - 1200000,
+            },
+            {
+              id: 'dl-4',
+              title: 'Severance - S02E01',
+              imdbId: 'tt11280740',
+              type: 'series',
+              season: 2,
+              episode: 1,
+              sourceUrl: 'https://example.invalid/sev.mkv',
+              filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\Severance.S02E01.mkv',
+              fileName: 'Severance.S02E01.1080p.mkv',
+              subtitlePaths: [],
+              status: 'downloading',
+              bytesDownloaded: 640000000,
+              totalBytes: 1520000000,
+              speedBytesPerSec: 18500000,
+              etaSeconds: 48,
+              createdAt: Date.now() - 60000,
             },
           ],
         };
@@ -523,6 +648,29 @@ function renderPreviewHtml(): string {
           onWatchPartyInvite: (fn) => sub('partyInvite', fn),
           onDownloadsChanged: (fn) => sub('downloads', fn),
           onStreamsUpdated: (fn) => sub('streams', fn),
+          getDebugSnapshot: async () => ({
+            generatedAt: Date.now(),
+            appVersion: ${JSON.stringify(PKG_VERSION)},
+            platform: 'win32',
+            arch: 'x64',
+            electronVersion: '36.9.5',
+            mpvStatus: { available: true, enabled: true, initialized: true, mpvVersion: '0.39.0', hwdec: 'd3d11va', streamMode: 'direct-proxy', lastLoadMs: 280 },
+            serverStatus: { online: true, url: 'http://127.0.0.1:11470', checkedAt: Date.now(), managedByApp: true, transcodeProfile: 'nvenc' },
+            proxyPort: 11479,
+            bypassLocalProxy: false,
+            verboseMpvLogs: false,
+            mpvProps: { 'hwdec-current': 'd3d11va', 'vo-configured': 'gpu-next' },
+            logFilePath: 'C:\\\\Users\\\\Viewer\\\\AppData\\\\Roaming\\\\stremio-enhanced\\\\debug.log',
+            entries: [
+              { id: 1, ts: Date.now() - 4000, level: 'info', source: 'mpv', message: 'libmpv initialized with d3d11va hardware decoding' },
+              { id: 2, ts: Date.now() - 1200, level: 'info', source: 'proxy', message: 'Local stream proxy listening on 127.0.0.1:11479' },
+            ],
+          }),
+          clearDebugLogs: async () => {},
+          runDebugHealthCheck: async () => window.__stremioEnhancedIPC.getDebugSnapshot(),
+          setDebugOptions: async () => window.__stremioEnhancedIPC.getDebugSnapshot(),
+          openDebugLogFile: async () => {},
+          reportDebugLog: async () => {},
         };
 
         function updateStatusText() {
