@@ -39,6 +39,7 @@ import {
 import type { PlaybackTracker } from './playbackTracker';
 import type { PluginRuntime } from './pluginRuntime';
 import { SidebarNavInjector, type SidebarViewId } from './sidebarNav';
+import { StremioThemeSync } from './stremioThemeSync';
 import type { SubtitleFixer } from './subtitleFixer';
 import {
   ensureStudioFontsLoaded,
@@ -74,24 +75,72 @@ type DebugFilter = 'all' | 'error' | DebugLogSource;
 
 const SEGMENT_ORDER: SegmentType[] = ['intro', 'recap', 'outro', 'post_credits'];
 
-const SETTINGS_NAV_PRIMARY: Array<{
+interface SettingsNavItem {
   id: SettingsCategory;
   label: string;
   icon: keyof typeof SE_ICONS;
-}> = [
-  { id: 'player', label: 'Player & Anime4K', icon: 'play' },
-  { id: 'skip', label: 'Skip Intro', icon: 'skipForward' },
-  { id: 'subtitles', label: 'Subtitles', icon: 'subtitles' },
-  { id: 'streams', label: 'Stream Picker', icon: 'zap' },
-  { id: 'home', label: 'Home & Account', icon: 'home' },
-  { id: 'extensions', label: 'Extensions', icon: 'puzzle' },
-];
+  keywords: string;
+}
 
-const SETTINGS_NAV_SECONDARY: Array<{
-  id: SettingsCategory;
-  label: string;
-  icon: keyof typeof SE_ICONS;
-}> = [{ id: 'diagnostics', label: 'Diagnostics', icon: 'terminal' }];
+const SETTINGS_NAV_GROUPS: Array<{ title: string; items: SettingsNavItem[] }> = [
+  {
+    title: 'PREFERENCES',
+    items: [
+      {
+        id: 'player',
+        label: 'Player & Anime4K',
+        icon: 'play',
+        keywords: 'libmpv mpv anime4k shader upscale preload autoplay next episode updates streaming server',
+      },
+      {
+        id: 'skip',
+        label: 'Skip Intro',
+        icon: 'skipForward',
+        keywords: 'skip intro outro recap post credits hotkey countdown undo introdb aniskip',
+      },
+      {
+        id: 'subtitles',
+        label: 'Subtitles',
+        icon: 'subtitles',
+        keywords: 'subtitles arabic cairo tajawal ass size font overlap sync cp1256 auto pick',
+      },
+      {
+        id: 'streams',
+        label: 'Stream Picker',
+        icon: 'zap',
+        keywords: 'recommended stream picker debrid torbox cached probe language resolution',
+      },
+    ],
+  },
+  {
+    title: 'EXPERIENCE',
+    items: [
+      {
+        id: 'home',
+        label: 'Home & Account',
+        icon: 'home',
+        keywords: 'home board watchlist recommended more like this account sync local import',
+      },
+      {
+        id: 'extensions',
+        label: 'Extensions',
+        icon: 'puzzle',
+        keywords: 'plugins themes css js extensions folder',
+      },
+    ],
+  },
+  {
+    title: 'SYSTEM',
+    items: [
+      {
+        id: 'diagnostics',
+        label: 'Diagnostics',
+        icon: 'terminal',
+        keywords: 'debug diagnostics logs proxy health check report mpv verbose',
+      },
+    ],
+  },
+];
 
 export class EnhancedPanel {
   private readonly bridge: EnhancedBridgeAPI;
@@ -99,6 +148,7 @@ export class EnhancedPanel {
   private readonly pluginRuntime: PluginRuntime;
   private readonly subtitleFixer?: SubtitleFixer;
   private readonly sidebarNav: SidebarNavInjector;
+  private readonly themeSync: StremioThemeSync;
 
   private settings: AppSettings;
   private library: StremioLibrarySnapshot;
@@ -117,6 +167,7 @@ export class EnhancedPanel {
   private activeOfflineFilePath: string | null = null;
   private offlineSearch = '';
   private offlineFilter: OfflineFilterMode = 'all';
+  private offlineSelectedSeriesKey: string | null = null;
   private offlinePlayError = '';
   private onPlayOfflineItem:
     | ((item: DownloadItem) => Promise<{ ok: boolean; error?: string }>)
@@ -137,6 +188,7 @@ export class EnhancedPanel {
   private isOpen = false;
   private activeView: ActiveView = 'settings';
   private settingsCategory: SettingsCategory = 'player';
+  private settingsSearchQuery = '';
   private extensionSubKind: ExtensionKind = 'plugin';
   private librarySyncing = false;
   private capturingHotkey = false;
@@ -207,6 +259,14 @@ export class EnhancedPanel {
       },
     });
 
+    this.themeSync = new StremioThemeSync({
+      onTopBarClicked: () => {
+        if (this.isOpen && this.activeView !== 'quick') {
+          this.close();
+        }
+      },
+    });
+
     this.host = document.createElement('div');
     this.host.id = 'se-enhanced-panel-host';
     Object.assign(this.host.style, {
@@ -216,7 +276,7 @@ export class EnhancedPanel {
       zIndex: '2147483646',
     });
 
-    this.shadow = this.host.attachShadow({ mode: 'closed' });
+    this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
       <style>
         ${UI_BASE_CSS}
@@ -226,31 +286,29 @@ export class EnhancedPanel {
           position: fixed;
           top: 16px;
           right: 20px;
-          height: 36px;
+          height: 38px;
           display: none;
           align-items: center;
-          gap: 7px;
-          padding: 0 13px;
-          border-radius: var(--se-radius-md);
-          border: 1px solid var(--se-border-strong);
-          background: rgba(18, 22, 31, 0.9);
+          gap: 8px;
+          padding: 0 16px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: rgba(16, 20, 24, 0.82);
           color: var(--se-text);
-          font-size: 12.5px;
+          font-size: 13px;
           font-weight: 600;
-          letter-spacing: 0.01em;
           white-space: nowrap;
           cursor: pointer;
           pointer-events: auto;
           box-shadow: var(--se-shadow-md);
-          backdrop-filter: blur(12px);
-          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease), transform 150ms var(--se-ease);
+          backdrop-filter: blur(14px);
+          transition: background 150ms var(--se-ease), transform 150ms var(--se-ease);
         }
         .player-trigger.visible {
           display: inline-flex;
         }
         .player-trigger:hover {
-          background: var(--se-bg-elevated);
-          border-color: var(--se-accent-border);
+          background: rgba(255, 255, 255, 0.16);
           transform: translateY(-1px);
         }
         .player-trigger svg {
@@ -263,66 +321,69 @@ export class EnhancedPanel {
           position: fixed;
           bottom: 18px;
           left: 16px;
-          height: 36px;
+          height: 38px;
           display: none;
           align-items: center;
-          gap: 7px;
-          padding: 0 13px;
-          border-radius: var(--se-radius-md);
-          border: 1px solid var(--se-border-strong);
-          background: rgba(18, 22, 31, 0.94);
+          gap: 8px;
+          padding: 0 16px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: rgba(16, 20, 24, 0.9);
           color: var(--se-text);
-          font-size: 12.5px;
+          font-size: 13px;
           font-weight: 600;
           white-space: nowrap;
           cursor: pointer;
           pointer-events: auto;
           box-shadow: var(--se-shadow-md);
-          backdrop-filter: blur(12px);
-          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease);
+          backdrop-filter: blur(14px);
+          transition: background 150ms var(--se-ease);
         }
         .fallback-trigger.visible {
           display: inline-flex;
         }
         .fallback-trigger:hover {
-          background: var(--se-bg-elevated);
-          border-color: var(--se-accent-border);
+          background: rgba(255, 255, 255, 0.16);
         }
         .fallback-trigger svg {
           color: var(--se-accent);
           flex-shrink: 0;
         }
 
-        /* ── Full-Page Workspace (Offline Library, Watch Party, Enhanced Settings) ── */
+        /* ── Full-Page Workspace (Preserves Stremio top bar + left sidebar 1:1) ── */
         .workspace-page {
           position: fixed;
-          top: 0;
+          top: var(--se-topbar-height, 0px);
           right: 0;
           bottom: 0;
           left: var(--se-sidebar-width, 0px);
           background: var(--se-bg-canvas);
-          border-left: 1px solid var(--se-border);
           display: flex;
           flex-direction: column;
           opacity: 0;
           pointer-events: none;
-          transform: translateY(6px);
-          transition: opacity 170ms var(--se-ease), transform 170ms var(--se-ease);
+          transform: translateY(4px);
+          transition: opacity 160ms var(--se-ease), transform 160ms var(--se-ease);
         }
         .workspace-page.full-bleed {
+          top: 0;
           left: 0;
-          border-left: none;
         }
         .workspace-page.open {
           opacity: 1;
           pointer-events: auto;
           transform: translateY(0);
         }
-        .workspace-close {
+        /* Only show close button in full-bleed fallback (when Stremio sidebar is absent) */
+        .workspace-page .workspace-close {
           position: absolute;
-          top: 18px;
+          top: 16px;
           right: 20px;
           z-index: 6;
+          display: none;
+        }
+        .workspace-page.full-bleed .workspace-close {
+          display: inline-flex;
         }
         .workspace-body {
           flex: 1;
@@ -331,11 +392,10 @@ export class EnhancedPanel {
           overflow-x: hidden;
         }
 
-        /* ── Full-Page Shell (Offline & Watch Party) ── */
+        /* ── Full-Page Shell (Watch Party) ── */
         .page-shell {
-          max-width: 1180px;
-          margin: 0 auto;
-          padding: 28px 68px 56px 36px;
+          max-width: 1120px;
+          padding: 20px 44px 56px 32px;
         }
         .page-head {
           display: flex;
@@ -343,9 +403,7 @@ export class EnhancedPanel {
           justify-content: space-between;
           flex-wrap: wrap;
           gap: 14px 20px;
-          margin-bottom: 22px;
-          padding-bottom: 18px;
-          border-bottom: 1px solid var(--se-border);
+          margin-bottom: 24px;
         }
         .page-head-main {
           min-width: 0;
@@ -354,8 +412,8 @@ export class EnhancedPanel {
         .page-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 24px;
-          font-weight: 700;
+          font-size: 28px;
+          font-weight: 600;
           letter-spacing: -0.02em;
           color: var(--se-text);
           line-height: 1.2;
@@ -367,113 +425,364 @@ export class EnhancedPanel {
           line-height: 1.45;
         }
 
-        /* ── Offline Library Styles ── */
-        .off-toolbar {
+        /* ── Stremio Native Section Headings (Placed OUTSIDE & ABOVE borderless cards) ── */
+        .st-group {
+          display: flex;
+          flex-direction: column;
+          gap: 10px;
+          min-width: 0;
+        }
+        .st-group-head {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 12px;
+          padding: 0 2px;
+        }
+        .st-group-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 14.5px;
+          font-weight: 600;
+          color: var(--se-text);
+          letter-spacing: -0.005em;
+        }
+
+        /* ── Offline Library (1:1 Stremio Native Library Replica) ── */
+        .st-library-shell {
+          padding: 16px 36px 56px 26px;
+        }
+        .st-filter-bar {
           display: flex;
           align-items: center;
           justify-content: space-between;
           flex-wrap: wrap;
-          gap: 12px 16px;
+          gap: 12px 18px;
           margin-bottom: 12px;
         }
-        .off-search-wrap {
-          position: relative;
-          width: 300px;
-          max-width: 100%;
-          flex: 0 1 300px;
+        .st-filter-tabs {
+          display: flex;
+          align-items: center;
+          flex-wrap: wrap;
+          gap: 6px;
         }
-        .off-search-icon {
+        .st-filter-pill {
+          height: 36px;
+          padding: 0 18px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: transparent;
+          color: rgba(255, 255, 255, 0.72);
+          font-size: 13.5px;
+          font-weight: 500;
+          white-space: nowrap;
+          cursor: pointer;
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
+        }
+        .st-filter-pill:hover {
+          background: var(--se-bg-surface);
+          color: #ffffff;
+        }
+        .st-filter-pill.active {
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-weight: 600;
+        }
+        .st-filter-right {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .st-search-pill-wrap {
+          position: relative;
+          width: 240px;
+          max-width: 100%;
+        }
+        .st-search-pill-icon {
           position: absolute;
-          left: 11px;
+          left: 14px;
           top: 50%;
           transform: translateY(-50%);
-          color: var(--se-text-subtle);
+          color: var(--se-text-muted);
           display: inline-flex;
           pointer-events: none;
         }
-        .off-search-input {
-          padding-left: 34px !important;
+        .st-search-pill-input {
+          width: 100%;
           height: 36px;
+          padding: 0 14px 0 38px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: var(--se-bg-elevated);
+          color: var(--se-text);
+          font-size: 13px;
+          outline: none;
+          transition: background 140ms var(--se-ease);
+        }
+        .st-search-pill-input:focus {
+          background: var(--se-bg-hover);
+        }
+        .st-search-pill-input::placeholder {
+          color: var(--se-text-muted);
         }
         .off-dir-line {
-          font-size: 11.5px;
-          color: var(--se-text-subtle);
-          margin-bottom: 20px;
+          font-size: 12px;
+          color: var(--se-text-muted);
+          margin-bottom: 22px;
+          padding-left: 4px;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
         }
         .off-error-banner {
           margin-bottom: 18px;
-          padding: 12px 14px;
-          border-radius: var(--se-radius-md);
-          background: rgba(239, 68, 68, 0.12);
-          border: 1px solid rgba(239, 68, 68, 0.34);
+          padding: 13px 18px;
+          border-radius: var(--se-radius-lg);
+          background: rgba(239, 68, 68, 0.14);
           color: var(--se-err-text);
-          font-size: 12.5px;
+          font-size: 13px;
           line-height: 1.45;
         }
         .off-content {
           display: flex;
           flex-direction: column;
-          gap: 28px;
+          gap: 26px;
         }
         .off-block {
           display: flex;
           flex-direction: column;
-          gap: 14px;
-        }
-        .off-block-head {
-          display: flex;
-          align-items: baseline;
-          justify-content: space-between;
-          gap: 12px;
-        }
-        .off-block-title {
-          margin: 0;
-          font-family: var(--se-font-display);
-          font-size: 16px;
-          font-weight: 700;
-          letter-spacing: -0.01em;
-          color: var(--se-text);
+          gap: 10px;
         }
         .off-block-meta {
-          font-size: 12px;
+          font-size: 12.5px;
           color: var(--se-text-muted);
         }
-        .off-series-grid {
+
+        /* ── Stremio Native 2:3 Poster Card Grid ── */
+        .st-poster-grid {
           display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(390px, 1fr));
-          gap: 16px;
+          grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+          gap: 26px 18px;
         }
-        .off-series-card {
+        .st-poster-card {
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          min-width: 0;
+        }
+        .st-poster-frame {
+          position: relative;
+          width: 100%;
+          aspect-ratio: 2 / 3;
+          border-radius: 12px;
+          overflow: hidden;
           background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
+          box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+          transition: transform 160ms var(--se-ease), box-shadow 160ms var(--se-ease);
+        }
+        .st-poster-card:hover .st-poster-frame,
+        .st-poster-card.selected .st-poster-frame {
+          box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9), 0 12px 28px rgba(0, 0, 0, 0.42);
+        }
+        .st-poster-img {
+          width: 100%;
+          height: 100%;
+          object-fit: cover;
+          display: block;
+        }
+        .st-poster-fallback {
+          width: 100%;
+          height: 100%;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          justify-content: center;
+          gap: 12px;
+          padding: 18px 14px;
+          text-align: center;
+          color: rgba(255, 255, 255, 0.46);
+          background: linear-gradient(160deg, rgba(255, 255, 255, 0.08) 0%, rgba(0, 0, 0, 0.24) 100%);
+        }
+        .st-poster-fallback span {
+          font-family: var(--se-font-display);
+          font-size: 13px;
+          font-weight: 600;
+          color: rgba(255, 255, 255, 0.84);
+          line-height: 1.35;
+          overflow-wrap: break-word;
+          display: -webkit-box;
+          -webkit-line-clamp: 3;
+          -webkit-box-orient: vertical;
+          overflow: hidden;
+        }
+        .st-badge-check {
+          position: absolute;
+          top: 9px;
+          left: 9px;
+          width: 24px;
+          height: 24px;
+          border-radius: 50%;
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+          pointer-events: none;
+        }
+        .st-badge-count {
+          position: absolute;
+          top: 9px;
+          right: 9px;
+          height: 22px;
+          padding: 0 8px;
+          border-radius: var(--se-radius-pill);
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-size: 11px;
+          font-weight: 700;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+          pointer-events: none;
+        }
+        .st-poster-delete {
+          position: absolute;
+          bottom: 12px;
+          right: 9px;
+          width: 30px;
+          height: 30px;
+          border-radius: 50%;
+          border: none;
+          background: rgba(12, 16, 20, 0.78);
+          color: rgba(255, 255, 255, 0.82);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          opacity: 0;
+          transition: opacity 140ms var(--se-ease), background 140ms var(--se-ease), color 140ms var(--se-ease);
+        }
+        .st-poster-card:hover .st-poster-delete,
+        .st-poster-delete:focus-visible {
+          opacity: 1;
+        }
+        .st-poster-delete:hover {
+          background: rgba(224, 67, 78, 0.92);
+          color: #ffffff;
+        }
+        .st-play-circle {
+          position: absolute;
+          top: 50%;
+          left: 50%;
+          transform: translate(-50%, -50%);
+          width: 48px;
+          height: 48px;
+          border-radius: 50%;
+          border: 2px solid rgba(255, 255, 255, 0.92);
+          background: rgba(10, 14, 18, 0.56);
+          color: #ffffff;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          backdrop-filter: blur(4px);
+          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease), transform 150ms var(--se-ease);
+        }
+        .st-poster-card:hover .st-play-circle {
+          background: var(--se-toggle-on);
+          border-color: var(--se-toggle-on);
+          transform: translate(-50%, -50%) scale(1.06);
+        }
+        .st-play-circle.playing {
+          background: var(--se-accent);
+          border-color: var(--se-accent);
+          color: var(--se-accent-ink);
+        }
+        .st-poster-progress {
+          position: absolute;
+          left: 10px;
+          right: 10px;
+          bottom: 8px;
+          height: 4px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.25);
+          overflow: hidden;
+          pointer-events: none;
+        }
+        .st-poster-progress-fill {
+          height: 100%;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.88);
+        }
+        .st-poster-title-btn {
+          width: 100%;
+          margin-top: 10px;
+          padding: 0 4px;
+          border: none;
+          background: transparent;
+          color: inherit;
+          text-align: center;
+          cursor: pointer;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 3px;
+        }
+        .st-poster-title {
+          font-family: var(--se-font-display);
+          font-size: 13.5px;
+          font-weight: 600;
+          color: #ffffff;
+          line-height: 1.3;
+          display: -webkit-box;
+          -webkit-line-clamp: 2;
+          -webkit-box-orient: vertical;
+          overflow: hidden;
+          width: 100%;
+        }
+        .st-poster-sub {
+          font-size: 11.5px;
+          color: var(--se-text-muted);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          max-width: 100%;
+        }
+
+        /* ── Expanded Series Episodes Drawer (Stremio Translucent Card) ── */
+        .off-series-drawer {
+          background: var(--se-bg-surface);
           border-radius: var(--se-radius-lg);
-          padding: 16px;
+          padding: 18px 22px;
           display: flex;
           flex-direction: column;
           gap: 14px;
-          min-width: 0;
         }
-        .off-series-top {
+        .off-series-drawer-head {
           display: flex;
           align-items: center;
-          gap: 14px;
-          min-width: 0;
+          gap: 16px;
         }
-        .off-series-top .off-poster-wrap {
-          width: 56px;
-          height: 82px;
+        .off-series-drawer-thumb {
+          width: 52px;
+          height: 76px;
+          border-radius: 8px;
+          overflow: hidden;
           flex-shrink: 0;
-          border-radius: var(--se-radius-sm);
+          background: var(--se-bg-elevated);
         }
-        .off-series-top .off-poster-fallback span {
+        .off-series-drawer-thumb .st-poster-fallback span {
           display: none;
         }
-        .off-series-meta {
-          min-width: 0;
-          flex: 1;
+        .off-series-drawer-title {
+          margin: 0;
+          font-family: var(--se-font-display);
+          font-size: 17px;
+          font-weight: 600;
+          color: #ffffff;
         }
         .off-ep-list {
           display: flex;
@@ -485,7 +794,7 @@ export class EnhancedPanel {
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          padding: 10px 4px;
+          padding: 11px 6px;
           border-bottom: 1px solid var(--se-border);
           min-width: 0;
           transition: background 120ms var(--se-ease);
@@ -496,28 +805,28 @@ export class EnhancedPanel {
         }
         .off-ep-row.playing {
           background: var(--se-accent-soft);
-          border-radius: var(--se-radius-sm);
-          padding-left: 8px;
-          padding-right: 8px;
+          border-radius: 10px;
+          padding-left: 12px;
+          padding-right: 12px;
         }
         .off-ep-info {
           min-width: 0;
           flex: 1;
           display: flex;
           align-items: baseline;
-          gap: 9px;
+          gap: 10px;
           overflow: hidden;
         }
         .off-ep-code {
-          font-size: 11.5px;
+          font-size: 12px;
           font-weight: 700;
-          color: var(--se-accent-hover);
+          color: var(--se-accent);
           flex-shrink: 0;
         }
         .off-ep-name {
-          font-size: 13px;
+          font-size: 13.5px;
           font-weight: 500;
-          color: var(--se-text);
+          color: #ffffff;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -525,7 +834,7 @@ export class EnhancedPanel {
           flex: 1;
         }
         .off-ep-size {
-          font-size: 11.5px;
+          font-size: 12px;
           color: var(--se-text-muted);
           white-space: nowrap;
           flex-shrink: 0;
@@ -533,103 +842,13 @@ export class EnhancedPanel {
         .off-ep-actions {
           display: flex;
           align-items: center;
-          gap: 6px;
+          gap: 8px;
           flex-shrink: 0;
-        }
-        .off-movie-grid {
-          display: grid;
-          grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-          gap: 16px;
-        }
-        .off-movie-card {
-          background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
-          border-radius: var(--se-radius-lg);
-          overflow: hidden;
-          display: flex;
-          flex-direction: column;
-          min-width: 0;
-          transition: border-color 150ms var(--se-ease), transform 150ms var(--se-ease);
-        }
-        .off-movie-card:hover {
-          border-color: var(--se-border-strong);
-          transform: translateY(-2px);
-        }
-        .off-movie-card.playing {
-          border-color: var(--se-accent-border);
-        }
-        .off-movie-card .off-poster-wrap {
-          width: 100%;
-          aspect-ratio: 3 / 4;
-        }
-        .off-poster-wrap {
-          position: relative;
-          background: var(--se-bg-elevated);
-          overflow: hidden;
-        }
-        .off-poster-img {
-          width: 100%;
-          height: 100%;
-          object-fit: cover;
-          display: block;
-        }
-        .off-poster-fallback {
-          width: 100%;
-          height: 100%;
-          display: flex;
-          flex-direction: column;
-          align-items: center;
-          justify-content: center;
-          gap: 10px;
-          padding: 16px;
-          text-align: center;
-          color: var(--se-text-muted);
-          background: linear-gradient(155deg, rgba(245, 158, 11, 0.08) 0%, rgba(24, 29, 41, 0.96) 100%);
-        }
-        .off-poster-fallback span {
-          font-family: var(--se-font-display);
-          font-size: 13px;
-          font-weight: 600;
-          color: var(--se-text-secondary);
-          line-height: 1.3;
-          overflow-wrap: break-word;
-        }
-        .off-movie-body {
-          padding: 13px 14px 14px;
-          display: flex;
-          flex-direction: column;
-          gap: 6px;
-          flex: 1;
-        }
-        .off-card-title {
-          margin: 0;
-          font-family: var(--se-font-display);
-          font-size: 14px;
-          font-weight: 700;
-          color: var(--se-text);
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-        .off-card-sub {
-          font-size: 12px;
-          color: var(--se-text-muted);
-          white-space: nowrap;
-          overflow: hidden;
-          text-overflow: ellipsis;
-        }
-        .off-card-actions {
-          display: flex;
-          align-items: center;
-          gap: 7px;
-          margin-top: auto;
-          padding-top: 8px;
         }
         .off-empty-state {
           background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
           border-radius: var(--se-radius-lg);
-          padding: 56px 24px;
+          padding: 64px 24px;
           text-align: center;
           display: flex;
           flex-direction: column;
@@ -637,11 +856,10 @@ export class EnhancedPanel {
           gap: 10px;
         }
         .off-empty-icon {
-          width: 44px;
-          height: 44px;
-          border-radius: var(--se-radius-md);
-          background: var(--se-accent-soft);
-          border: 1px solid var(--se-accent-border);
+          width: 48px;
+          height: 48px;
+          border-radius: 50%;
+          background: var(--se-bg-elevated);
           color: var(--se-accent);
           display: inline-flex;
           align-items: center;
@@ -651,14 +869,14 @@ export class EnhancedPanel {
         .off-empty-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 17px;
-          font-weight: 700;
-          color: var(--se-text);
+          font-size: 18px;
+          font-weight: 600;
+          color: #ffffff;
         }
         .off-empty-copy {
           margin: 0;
           max-width: 460px;
-          font-size: 13px;
+          font-size: 13.5px;
           line-height: 1.55;
           color: var(--se-text-muted);
         }
@@ -667,7 +885,7 @@ export class EnhancedPanel {
         .wp-two-col {
           display: grid;
           grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
-          gap: 20px;
+          gap: 24px;
           align-items: start;
         }
         .wp-card {
@@ -677,120 +895,172 @@ export class EnhancedPanel {
         .wp-field {
           display: flex;
           flex-direction: column;
-          gap: 6px;
+          gap: 8px;
         }
         .wp-chat-panel {
           display: flex;
           flex-direction: column;
-          min-height: 440px;
+          min-height: 430px;
         }
         .wp-chat-scroll-tall {
           flex: 1;
-          min-height: 310px;
-          max-height: 520px;
+          min-height: 300px;
+          max-height: 500px;
         }
 
-        /* ── Enhanced Settings Full-Page Two-Column Layout ── */
+        /* ── Enhanced Settings (1:1 Stremio Native Settings Replica) ── */
         .settings-layout {
           display: grid;
-          grid-template-columns: 236px minmax(0, 1fr);
+          grid-template-columns: 272px minmax(0, 1fr);
+          gap: 44px;
           min-height: 100%;
+          padding: 18px 44px 64px 22px;
         }
         .settings-rail {
           position: sticky;
-          top: 0;
-          height: 100vh;
-          border-right: 1px solid var(--se-border);
-          background: rgba(18, 22, 31, 0.52);
-          padding: 24px 14px 20px;
+          top: 18px;
+          align-self: start;
           display: flex;
           flex-direction: column;
           gap: 4px;
-          overflow-y: auto;
+          min-width: 0;
         }
         .settings-rail-head {
-          padding: 0 10px 16px;
-          margin-bottom: 6px;
-          border-bottom: 1px solid var(--se-border);
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          padding: 6px 10px 14px;
+        }
+        .settings-rail-avatar {
+          width: 38px;
+          height: 38px;
+          border-radius: 50%;
+          background: var(--se-bg-elevated);
+          color: var(--se-accent);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          flex-shrink: 0;
         }
         .settings-rail-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 16px;
-          font-weight: 700;
-          letter-spacing: -0.01em;
-          color: var(--se-text);
+          font-size: 14.5px;
+          font-weight: 600;
+          color: #ffffff;
+          line-height: 1.25;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
         }
         .settings-rail-sub {
-          margin-top: 3px;
-          font-size: 11.5px;
+          margin-top: 2px;
+          font-size: 12px;
           color: var(--se-text-muted);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .settings-search-wrap {
+          position: relative;
+          margin-bottom: 10px;
+        }
+        .settings-search-icon {
+          position: absolute;
+          left: 15px;
+          top: 50%;
+          transform: translateY(-50%);
+          color: var(--se-text-muted);
+          display: inline-flex;
+          pointer-events: none;
+        }
+        .settings-search-input {
+          width: 100%;
+          height: 40px;
+          padding: 0 16px 0 40px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: var(--se-bg-surface);
+          color: #ffffff;
+          font-size: 13.5px;
+          outline: none;
+          transition: background 140ms var(--se-ease);
+        }
+        .settings-search-input:focus {
+          background: var(--se-bg-elevated);
+        }
+        .settings-search-input::placeholder {
+          color: var(--se-text-muted);
+        }
+        .settings-group-label {
+          font-size: 11px;
+          font-weight: 700;
+          letter-spacing: 0.08em;
+          text-transform: uppercase;
+          color: var(--se-text-subtle);
+          padding: 14px 16px 6px;
         }
         .settings-nav-btn {
           width: 100%;
+          height: 42px;
           display: flex;
           align-items: center;
-          gap: 10px;
-          padding: 9px 11px;
-          border-radius: var(--se-radius-sm);
-          border: 1px solid transparent;
+          gap: 12px;
+          padding: 0 16px;
+          border-radius: var(--se-radius-pill);
+          border: none;
           background: transparent;
-          color: var(--se-text-secondary);
-          font-size: 13px;
-          font-weight: 600;
+          color: rgba(255, 255, 255, 0.62);
+          font-size: 14px;
+          font-weight: 500;
           text-align: left;
           cursor: pointer;
-          transition: background 130ms var(--se-ease), color 130ms var(--se-ease), border-color 130ms var(--se-ease);
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
         }
         .settings-nav-btn svg {
-          color: var(--se-text-muted);
+          color: rgba(255, 255, 255, 0.5);
           flex-shrink: 0;
-          transition: color 130ms var(--se-ease);
+          transition: color 140ms var(--se-ease);
         }
         .settings-nav-btn:hover {
-          background: var(--se-bg-hover);
-          color: var(--se-text);
+          background: var(--se-bg-surface);
+          color: rgba(255, 255, 255, 0.92);
+        }
+        .settings-nav-btn:hover svg {
+          color: rgba(255, 255, 255, 0.85);
         }
         .settings-nav-btn.active {
-          background: var(--se-accent-soft);
-          border-color: var(--se-accent-border);
-          color: var(--se-text);
+          background: var(--se-bg-elevated);
+          color: #ffffff;
+          font-weight: 600;
         }
         .settings-nav-btn.active svg {
-          color: var(--se-accent);
-        }
-        .settings-rail-spacer {
-          flex: 1;
-          min-height: 16px;
-        }
-        .settings-rail-sep {
-          height: 1px;
-          background: var(--se-border);
-          margin: 8px 6px;
+          color: #ffffff;
         }
         .settings-main {
           min-width: 0;
-          padding: 28px 68px 56px 40px;
+          padding-top: 4px;
         }
         .settings-main-inner {
-          max-width: 780px;
+          max-width: 680px;
           display: flex;
           flex-direction: column;
-          gap: 18px;
+          gap: 24px;
         }
         .settings-cat-head {
-          margin-bottom: 4px;
+          margin-bottom: 2px;
         }
         .settings-cat-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 21px;
-          font-weight: 700;
+          font-size: 28px;
+          font-weight: 600;
           letter-spacing: -0.02em;
-          color: var(--se-text);
+          color: #ffffff;
+          line-height: 1.2;
         }
         .settings-cat-desc {
-          margin: 5px 0 0;
+          margin: 6px 0 0;
           font-size: 13px;
           color: var(--se-text-muted);
           line-height: 1.45;
@@ -818,7 +1088,6 @@ export class EnhancedPanel {
           max-width: 94vw;
           height: 100vh;
           background: var(--se-bg-canvas);
-          border-left: 1px solid var(--se-border);
           display: flex;
           flex-direction: column;
           pointer-events: none;
@@ -837,20 +1106,19 @@ export class EnhancedPanel {
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          padding: 16px 18px 14px;
-          border-bottom: 1px solid var(--se-border);
+          padding: 18px 20px 14px;
           flex-shrink: 0;
         }
         .quick-title {
           margin: 0;
           font-family: var(--se-font-display);
-          font-size: 15.5px;
-          font-weight: 700;
-          color: var(--se-text);
+          font-size: 17px;
+          font-weight: 600;
+          color: #ffffff;
         }
         .quick-sub {
           margin-top: 2px;
-          font-size: 11.5px;
+          font-size: 12px;
           color: var(--se-text-muted);
         }
         .quick-body {
@@ -858,53 +1126,54 @@ export class EnhancedPanel {
           min-height: 0;
           overflow-y: auto;
           overflow-x: hidden;
-          padding: 16px 18px 20px;
+          padding: 4px 20px 20px;
           display: flex;
           flex-direction: column;
-          gap: 14px;
+          gap: 18px;
         }
         .quick-body > * {
           flex-shrink: 0;
         }
         .quick-footer {
-          padding: 12px 18px;
-          border-top: 1px solid var(--se-border);
+          padding: 14px 20px;
           background: var(--se-bg-surface);
           display: flex;
           align-items: center;
-          gap: 8px;
+          gap: 10px;
           flex-shrink: 0;
         }
 
-        /* ── Shared Surface, Controls, Inputs & Tables ── */
+        /* ── Shared Stremio Surfaces, Pill Controls, Inputs & Tables ── */
         .icon-close {
-          width: 34px;
-          height: 34px;
-          border-radius: var(--se-radius-sm);
-          border: 1px solid var(--se-border);
-          background: rgba(18, 22, 31, 0.85);
+          width: 36px;
+          height: 36px;
+          border-radius: 50%;
+          border: none;
+          background: var(--se-bg-elevated);
           color: var(--se-text-secondary);
           cursor: pointer;
           display: inline-flex;
           align-items: center;
           justify-content: center;
           flex-shrink: 0;
-          transition: background 140ms var(--se-ease), color 140ms var(--se-ease), border-color 140ms var(--se-ease);
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
         }
         .icon-close:hover {
           background: var(--se-bg-hover);
-          border-color: var(--se-border-strong);
-          color: var(--se-text);
+          color: #ffffff;
         }
 
         .section {
           background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
+          border: none;
           border-radius: var(--se-radius-lg);
-          padding: 18px;
+          padding: 18px 22px;
           min-width: 0;
           flex-shrink: 0;
           overflow: hidden;
+        }
+        .section.compact-pad {
+          padding: 8px 22px;
         }
         .section-head {
           display: flex;
@@ -917,17 +1186,17 @@ export class EnhancedPanel {
         }
         .section-title {
           font-family: var(--se-font-display);
-          font-size: 14px;
-          font-weight: 700;
-          color: var(--se-text);
+          font-size: 14.5px;
+          font-weight: 600;
+          color: #ffffff;
           margin: 0;
           min-width: 0;
           overflow-wrap: break-word;
         }
         .section-meta {
-          font-size: 12.5px;
+          font-size: 13px;
           color: var(--se-text-muted);
-          line-height: 1.45;
+          line-height: 1.5;
           overflow-wrap: break-word;
           word-break: break-word;
         }
@@ -936,7 +1205,7 @@ export class EnhancedPanel {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          gap: 10px;
+          gap: 12px;
           min-width: 0;
         }
         .row-wrap {
@@ -948,14 +1217,14 @@ export class EnhancedPanel {
         }
 
         .btn {
-          height: 34px;
+          height: 38px;
           max-width: 100%;
-          padding: 0 13px;
-          border-radius: var(--se-radius-sm);
-          border: 1px solid var(--se-border-strong);
+          padding: 0 18px;
+          border-radius: var(--se-radius-pill);
+          border: none;
           background: var(--se-bg-elevated);
-          color: var(--se-text);
-          font-size: 12.5px;
+          color: #ffffff;
+          font-size: 13px;
           font-weight: 600;
           white-space: nowrap;
           overflow: hidden;
@@ -964,9 +1233,9 @@ export class EnhancedPanel {
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          gap: 6px;
+          gap: 7px;
           cursor: pointer;
-          transition: background 140ms var(--se-ease), border-color 140ms var(--se-ease), color 140ms var(--se-ease);
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease), transform 140ms var(--se-ease);
         }
         .btn-truncate {
           min-width: 0;
@@ -975,116 +1244,136 @@ export class EnhancedPanel {
           white-space: nowrap;
         }
         .btn:hover:not(:disabled) {
-          background: rgba(255, 255, 255, 0.1);
-          border-color: rgba(255, 255, 255, 0.24);
+          background: var(--se-bg-hover);
         }
         .btn:disabled {
-          opacity: 0.48;
+          opacity: 0.45;
           cursor: not-allowed;
         }
         .btn.primary {
           background: var(--se-accent);
-          border-color: var(--se-accent);
           color: var(--se-accent-ink);
-          font-weight: 700;
+          font-weight: 600;
         }
         .btn.primary:hover:not(:disabled) {
           background: var(--se-accent-hover);
-          border-color: var(--se-accent-hover);
         }
         .btn.danger {
-          background: rgba(239, 68, 68, 0.1);
-          border-color: rgba(239, 68, 68, 0.32);
-          color: var(--se-err-text);
+          background: rgba(224, 67, 78, 0.16);
+          color: #fda4af;
         }
         .btn.danger:hover:not(:disabled) {
-          background: rgba(239, 68, 68, 0.2);
-          border-color: rgba(239, 68, 68, 0.5);
+          background: rgba(224, 67, 78, 0.28);
+          color: #ffffff;
         }
         .btn.compact {
-          height: 29px;
-          padding: 0 10px;
-          font-size: 11.5px;
+          height: 32px;
+          padding: 0 14px;
+          font-size: 12.5px;
         }
         .btn.icon-only {
-          width: 29px;
+          width: 32px;
           padding: 0;
         }
 
         .segmented {
           display: inline-flex;
           align-items: center;
-          gap: 3px;
-          padding: 3px;
-          background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
-          border-radius: var(--se-radius-md);
+          gap: 6px;
           flex-wrap: wrap;
         }
         .seg-btn {
-          height: 29px;
-          padding: 0 12px;
-          border-radius: 7px;
+          height: 34px;
+          padding: 0 16px;
+          border-radius: var(--se-radius-pill);
           border: none;
           background: transparent;
-          color: var(--se-text-muted);
-          font-size: 12px;
-          font-weight: 600;
+          color: rgba(255, 255, 255, 0.68);
+          font-size: 13px;
+          font-weight: 500;
           white-space: nowrap;
           cursor: pointer;
           transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
         }
         .seg-btn:hover {
-          color: var(--se-text);
+          background: var(--se-bg-surface);
+          color: #ffffff;
         }
         .seg-btn.active {
-          background: var(--se-bg-elevated);
-          color: var(--se-text);
-          box-shadow: inset 0 0 0 1px var(--se-border-strong);
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
+          font-weight: 600;
         }
 
         .input {
           width: 100%;
           min-width: 0;
-          height: 36px;
-          padding: 0 12px;
-          border-radius: var(--se-radius-sm);
-          border: 1px solid var(--se-border-strong);
-          background: var(--se-bg-canvas);
-          color: var(--se-text);
-          font-size: 13px;
+          height: 42px;
+          padding: 0 18px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background: var(--se-bg-elevated);
+          color: #ffffff;
+          font-size: 13.5px;
           outline: none;
-          transition: border-color 140ms var(--se-ease);
+          transition: background 140ms var(--se-ease);
         }
         .input:focus {
-          border-color: var(--se-accent);
+          background: var(--se-bg-hover);
         }
         .input::placeholder {
-          color: var(--se-text-subtle);
+          color: var(--se-text-muted);
         }
 
         .select {
-          height: 33px;
-          max-width: 210px;
-          min-width: 0;
+          height: 40px;
+          min-width: 180px;
+          max-width: 240px;
           flex-shrink: 0;
-          padding: 0 10px;
-          border-radius: var(--se-radius-sm);
-          border: 1px solid var(--se-border-strong);
-          background: var(--se-bg-canvas);
-          color: var(--se-text);
-          font-size: 12.5px;
+          padding: 0 38px 0 18px;
+          border-radius: var(--se-radius-pill);
+          border: none;
+          background-color: var(--se-bg-elevated);
+          background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='rgba(255,255,255,0.72)' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+          background-repeat: no-repeat;
+          background-position: right 14px center;
+          appearance: none;
+          color: #ffffff;
+          font-size: 13px;
           font-weight: 500;
           text-overflow: ellipsis;
           cursor: pointer;
+          transition: background-color 140ms var(--se-ease);
+        }
+        .select:hover {
+          background-color: var(--se-bg-hover);
+        }
+        .select option {
+          background: #141c1b;
+          color: #ffffff;
         }
 
         .slider-input {
-          width: 124px;
+          -webkit-appearance: none;
+          appearance: none;
+          width: 148px;
           max-width: 100%;
+          height: 12px;
+          border-radius: var(--se-radius-pill);
+          background: var(--se-bg-elevated);
           flex-shrink: 0;
-          accent-color: var(--se-accent);
           cursor: pointer;
+        }
+        .slider-input::-webkit-slider-thumb {
+          -webkit-appearance: none;
+          appearance: none;
+          width: 16px;
+          height: 16px;
+          border-radius: 50%;
+          background: var(--se-accent);
+          border: 2px solid #141414;
+          cursor: pointer;
+          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
         }
 
         .divider-list {
@@ -1092,7 +1381,7 @@ export class EnhancedPanel {
           flex-direction: column;
         }
         .divider-row {
-          padding: 11px 0;
+          padding: 12px 0;
           border-top: 1px solid var(--se-border);
         }
         .divider-row:first-child {
@@ -1105,37 +1394,35 @@ export class EnhancedPanel {
 
         .kv-row {
           display: flex;
-          align-items: flex-start;
+          align-items: center;
           justify-content: space-between;
-          gap: 12px;
-          padding: 9px 0;
-          border-top: 1px solid var(--se-border);
+          gap: 14px;
+          padding: 11px 0;
           min-width: 0;
         }
         .kv-row.center {
           align-items: center;
         }
         .kv-row:first-child {
-          border-top: none;
-          padding-top: 0;
+          padding-top: 2px;
         }
         .kv-row:last-child {
-          padding-bottom: 0;
+          padding-bottom: 2px;
         }
         .kv-label {
-          font-size: 12.5px;
+          font-size: 13.5px;
           line-height: 1.4;
-          color: var(--se-text-muted);
+          color: var(--se-text-secondary);
           white-space: nowrap;
           flex-shrink: 0;
         }
         .kv-val {
           flex: 1;
           min-width: 0;
-          font-size: 12.5px;
-          font-weight: 600;
+          font-size: 13px;
+          font-weight: 500;
           line-height: 1.4;
-          color: var(--se-text);
+          color: #ffffff;
           text-align: right;
           white-space: normal;
           overflow-wrap: anywhere;
@@ -1150,8 +1437,8 @@ export class EnhancedPanel {
         .media-title {
           font-family: var(--se-font-display);
           font-size: 15px;
-          font-weight: 700;
-          color: var(--se-text);
+          font-weight: 600;
+          color: #ffffff;
           margin-bottom: 3px;
           overflow-wrap: break-word;
           word-break: break-word;
@@ -1168,13 +1455,13 @@ export class EnhancedPanel {
           font-variant-numeric: tabular-nums;
           font-size: 13.5px;
           font-weight: 600;
-          color: var(--se-accent-hover);
+          color: var(--se-accent);
         }
         .progress-track {
           margin-top: 8px;
-          height: 4px;
+          height: 5px;
           border-radius: 999px;
-          background: rgba(255, 255, 255, 0.1);
+          background: rgba(255, 255, 255, 0.12);
           overflow: hidden;
         }
         .progress-fill {
@@ -1203,12 +1490,12 @@ export class EnhancedPanel {
         .seg-item:first-child { border-top: none; padding-top: 0; }
         .seg-item:last-child { padding-bottom: 0; }
         .seg-item.active .seg-name {
-          color: var(--se-accent-hover);
+          color: var(--se-accent);
         }
         .seg-name {
-          font-size: 13px;
+          font-size: 13.5px;
           font-weight: 600;
-          color: var(--se-text);
+          color: #ffffff;
           overflow-wrap: break-word;
         }
         .seg-time {
@@ -1223,7 +1510,7 @@ export class EnhancedPanel {
         .lib-name {
           font-size: 13.5px;
           font-weight: 600;
-          color: var(--se-text);
+          color: #ffffff;
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
@@ -1237,11 +1524,12 @@ export class EnhancedPanel {
           word-break: break-word;
         }
 
+        /* ── Stremio Native Toggle Switch (44x24 pill, crisp white knob, theme toggle accent) ── */
         .switch {
           position: relative;
           display: inline-block;
-          width: 38px;
-          height: 22px;
+          width: 44px;
+          height: 24px;
           flex-shrink: 0;
         }
         .switch input {
@@ -1252,30 +1540,29 @@ export class EnhancedPanel {
         .slider {
           position: absolute;
           inset: 0;
-          border-radius: 999px;
-          background: rgba(255, 255, 255, 0.14);
-          border: 1px solid rgba(255, 255, 255, 0.12);
+          border-radius: 9999px;
+          background: rgba(255, 255, 255, 0.16);
           cursor: pointer;
-          transition: background 150ms var(--se-ease), border-color 150ms var(--se-ease);
+          transition: background 160ms var(--se-ease);
         }
         .slider::before {
           content: '';
           position: absolute;
-          width: 16px;
-          height: 16px;
-          left: 2px;
-          top: 2px;
+          width: 18px;
+          height: 18px;
+          left: 3px;
+          top: 3px;
           border-radius: 50%;
-          background: #fff;
-          transition: transform 150ms var(--se-ease);
+          background: #ffffff;
+          box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+          transition: transform 160ms var(--se-ease);
         }
         .switch input:checked + .slider {
-          background: var(--se-accent);
-          border-color: var(--se-accent);
+          background: var(--se-toggle-on);
         }
         .switch input:checked + .slider::before {
-          transform: translateX(16px);
-          background: var(--se-accent-ink);
+          transform: translateX(20px);
+          background: var(--se-toggle-knob);
         }
         .switch input:focus-visible + .slider {
           outline: 2px solid var(--se-accent);
@@ -1286,21 +1573,20 @@ export class EnhancedPanel {
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 12px 0;
-          border-top: 1px solid var(--se-border);
-          gap: 16px;
+          padding: 13px 0;
+          gap: 18px;
           min-width: 0;
         }
         .setting-row > div:first-child {
           min-width: 0;
           flex: 1;
         }
-        .setting-row:first-of-type { border-top: none; padding-top: 2px; }
-        .setting-row:last-child { padding-bottom: 0; }
+        .setting-row:first-of-type { padding-top: 4px; }
+        .setting-row:last-child { padding-bottom: 4px; }
         .setting-label {
-          font-size: 13.5px;
-          font-weight: 600;
-          color: var(--se-text);
+          font-size: 14px;
+          font-weight: 500;
+          color: #ffffff;
           overflow-wrap: break-word;
           word-break: break-word;
         }
@@ -1316,19 +1602,19 @@ export class EnhancedPanel {
         .seg-table {
           width: 100%;
           border-collapse: collapse;
-          font-size: 13px;
+          font-size: 13.5px;
         }
         .seg-table th {
           text-align: left;
           font-size: 12px;
           color: var(--se-text-muted);
-          padding-bottom: 10px;
+          padding-bottom: 12px;
           font-weight: 600;
         }
         .seg-table td {
-          padding: 10px 0;
+          padding: 11px 0;
           border-top: 1px solid var(--se-border);
-          color: var(--se-text);
+          color: #ffffff;
         }
         .seg-table th:not(:first-child),
         .seg-table td:not(:first-child) {
@@ -1336,18 +1622,17 @@ export class EnhancedPanel {
         }
 
         .notice {
-          font-size: 12.5px;
+          font-size: 13px;
           line-height: 1.5;
-          padding: 12px 14px;
-          border-radius: var(--se-radius-md);
+          padding: 14px 18px;
+          border-radius: var(--se-radius-lg);
           background: var(--se-accent-soft);
-          border: 1px solid var(--se-accent-border);
-          color: var(--se-text);
+          color: #ffffff;
         }
         .notice code {
           font-family: var(--se-font-mono);
-          font-size: 11.5px;
-          color: var(--se-accent-hover);
+          font-size: 12px;
+          color: var(--se-accent);
         }
 
         .room-code {
@@ -1357,7 +1642,7 @@ export class EnhancedPanel {
           font-weight: 700;
           letter-spacing: 0.08em;
           text-align: center;
-          color: var(--se-accent-hover);
+          color: var(--se-accent);
           padding: 10px 4px 4px;
           overflow-wrap: anywhere;
           user-select: all;
@@ -1369,29 +1654,29 @@ export class EnhancedPanel {
           align-items: center;
         }
         .nudge-row .btn {
-          padding: 0 8px;
+          padding: 0 9px;
           font-size: 11.5px;
         }
 
         .chat-scroll {
           max-height: 220px;
           overflow-y: auto;
-          margin-bottom: 12px;
+          margin-bottom: 14px;
           display: flex;
           flex-direction: column;
-          gap: 7px;
+          gap: 8px;
         }
         .chat-scroll > * {
           flex-shrink: 0;
         }
         .chat-msg {
-          font-size: 13px;
+          font-size: 13.5px;
           line-height: 1.45;
           color: var(--se-text-secondary);
           word-break: break-word;
         }
         .chat-msg strong {
-          color: var(--se-text);
+          color: #ffffff;
           font-weight: 600;
         }
         .chat-msg.sys {
@@ -1400,10 +1685,10 @@ export class EnhancedPanel {
         }
 
         .empty {
-          font-size: 13px;
+          font-size: 13.5px;
           color: var(--se-text-muted);
           text-align: center;
-          padding: 22px 12px;
+          padding: 24px 12px;
           line-height: 1.5;
         }
 
@@ -1412,6 +1697,7 @@ export class EnhancedPanel {
           position: fixed;
           inset: 0;
           background: rgba(5, 7, 11, 0.78);
+          backdrop-filter: blur(4px);
           display: flex;
           align-items: center;
           justify-content: center;
@@ -1429,7 +1715,7 @@ export class EnhancedPanel {
           width: 760px;
           max-width: 92vw;
           max-height: 82vh;
-          background: var(--se-bg-surface);
+          background: var(--se-bg-canvas);
           border: 1px solid var(--se-border-strong);
           border-radius: var(--se-radius-lg);
           display: flex;
@@ -1442,11 +1728,11 @@ export class EnhancedPanel {
           align-items: center;
           justify-content: space-between;
           gap: 12px;
-          padding: 13px 16px;
-          border-bottom: 1px solid var(--se-border);
+          padding: 14px 18px;
+          background: var(--se-bg-surface);
           font-family: var(--se-font-display);
-          font-size: 13.5px;
-          font-weight: 700;
+          font-size: 14px;
+          font-weight: 600;
           min-width: 0;
         }
         .modal-title {
@@ -1458,49 +1744,50 @@ export class EnhancedPanel {
         }
         .modal-code {
           margin: 0;
-          padding: 16px;
+          padding: 18px;
           overflow: auto;
           font-family: var(--se-font-mono);
           font-size: 12px;
           line-height: 1.55;
           color: var(--se-text-secondary);
-          background: var(--se-bg-canvas);
+          background: rgba(0, 0, 0, 0.25);
           white-space: pre;
         }
 
-        /* ── Diagnostics Styles ── */
+        /* ── Diagnostics (1:1 Stremio Card & Pill Aesthetic) ── */
         .debug-grid {
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 10px;
+          gap: 12px;
         }
         .debug-stat {
           background: var(--se-bg-surface);
-          border: 1px solid var(--se-border);
-          border-radius: var(--se-radius-md);
-          padding: 12px 14px;
+          border: none;
+          border-radius: var(--se-radius-lg);
+          padding: 14px 18px;
           min-width: 0;
         }
         .debug-stat-label {
           font-size: 11px;
+          font-weight: 600;
           color: var(--se-text-muted);
           text-transform: uppercase;
-          letter-spacing: 0.04em;
+          letter-spacing: 0.06em;
         }
         .debug-stat-val {
-          margin-top: 5px;
-          font-size: 13px;
+          margin-top: 6px;
+          font-size: 14px;
           font-weight: 600;
-          color: var(--se-text);
+          color: #ffffff;
           display: flex;
           align-items: center;
-          gap: 6px;
+          gap: 7px;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
         }
         .debug-stat-sub {
-          margin-top: 3px;
+          margin-top: 4px;
           font-size: 11.5px;
           color: var(--se-text-muted);
           font-family: var(--se-font-mono);
@@ -1521,41 +1808,45 @@ export class EnhancedPanel {
           display: flex;
           flex-wrap: wrap;
           gap: 6px;
-          margin-bottom: 10px;
+          margin-bottom: 12px;
         }
         .debug-filter-btn {
-          border: 1px solid var(--se-border);
-          background: var(--se-bg-canvas);
-          color: var(--se-text-secondary);
-          border-radius: 6px;
-          padding: 5px 9px;
-          font-size: 11.5px;
+          height: 30px;
+          border: none;
+          background: transparent;
+          color: rgba(255, 255, 255, 0.68);
+          border-radius: var(--se-radius-pill);
+          padding: 0 13px;
+          font-size: 12px;
           font-weight: 600;
           cursor: pointer;
+          transition: background 140ms var(--se-ease), color 140ms var(--se-ease);
+        }
+        .debug-filter-btn:hover {
+          background: var(--se-bg-elevated);
+          color: #ffffff;
         }
         .debug-filter-btn.active {
-          background: var(--se-accent-soft);
-          border-color: var(--se-accent-border);
-          color: var(--se-accent-hover);
+          background: var(--se-accent);
+          color: var(--se-accent-ink);
         }
         .debug-log-box {
-          max-height: 420px;
+          max-height: 400px;
           overflow-y: auto;
-          background: var(--se-bg-canvas);
-          border: 1px solid var(--se-border);
-          border-radius: var(--se-radius-md);
+          background: rgba(0, 0, 0, 0.24);
+          border-radius: 12px;
           font-family: var(--se-font-mono);
           font-size: 11.5px;
-          line-height: 1.48;
+          line-height: 1.5;
         }
         .debug-row {
-          padding: 8px 11px;
+          padding: 8px 12px;
           border-bottom: 1px solid var(--se-border);
           word-break: break-word;
         }
         .debug-row:last-child { border-bottom: none; }
-        .debug-row.level-error { background: rgba(248, 113, 113, 0.09); }
-        .debug-row.level-warn { background: rgba(251, 191, 36, 0.07); }
+        .debug-row.level-error { background: rgba(248, 113, 113, 0.1); }
+        .debug-row.level-warn { background: rgba(251, 191, 36, 0.08); }
         .debug-row-head {
           display: flex;
           align-items: baseline;
@@ -1570,19 +1861,19 @@ export class EnhancedPanel {
         .debug-src {
           font-size: 10px;
           font-weight: 700;
-          padding: 1px 5px;
-          border-radius: 4px;
+          padding: 1px 6px;
+          border-radius: 999px;
           text-transform: uppercase;
-          background: rgba(255, 255, 255, 0.08);
+          background: rgba(255, 255, 255, 0.1);
           color: var(--se-text-secondary);
           flex-shrink: 0;
         }
-        .debug-src.src-mpv { color: #93c5fd; background: rgba(59, 130, 246, 0.16); }
-        .debug-src.src-shell { color: #c4b5fd; background: rgba(139, 92, 246, 0.16); }
-        .debug-src.src-proxy { color: #6ee7b7; background: rgba(16, 185, 129, 0.16); }
-        .debug-src.src-server { color: #fcd34d; background: rgba(245, 158, 11, 0.16); }
-        .debug-src.src-renderer { color: #fda4af; background: rgba(244, 63, 94, 0.16); }
-        .debug-msg { color: var(--se-text); }
+        .debug-src.src-mpv { color: #93c5fd; background: rgba(59, 130, 246, 0.18); }
+        .debug-src.src-shell { color: #c4b5fd; background: rgba(139, 92, 246, 0.18); }
+        .debug-src.src-proxy { color: #6ee7b7; background: rgba(16, 185, 129, 0.18); }
+        .debug-src.src-server { color: #fcd34d; background: rgba(245, 158, 11, 0.18); }
+        .debug-src.src-renderer { color: #fda4af; background: rgba(244, 63, 94, 0.18); }
+        .debug-msg { color: #ffffff; }
         .debug-row.level-error .debug-msg { color: #fca5a5; }
         .debug-row.level-warn .debug-msg { color: #fde68a; }
         .debug-details {
@@ -1599,32 +1890,18 @@ export class EnhancedPanel {
           }
           .settings-layout {
             grid-template-columns: 1fr;
+            gap: 20px;
+            padding: 18px 20px 48px;
           }
           .settings-rail {
             position: static;
-            height: auto;
-            border-right: none;
-            border-bottom: 1px solid var(--se-border);
-            flex-direction: row;
-            flex-wrap: wrap;
-            padding: 14px 56px 14px 18px;
           }
-          .settings-rail-head,
-          .settings-rail-spacer,
-          .settings-rail-sep {
-            display: none;
-          }
-          .settings-nav-btn {
-            width: auto;
-          }
-          .settings-main {
-            padding: 22px 24px 48px;
-          }
+          .st-library-shell,
           .page-shell {
-            padding: 24px 24px 48px;
+            padding: 16px 20px 48px;
           }
-          .off-series-grid {
-            grid-template-columns: 1fr;
+          .st-poster-grid {
+            grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
           }
         }
       </style>
@@ -1761,6 +2038,7 @@ export class EnhancedPanel {
   mount(): void {
     this.attachToViewport();
     this.sidebarNav.mount();
+    this.themeSync.mount();
     this.sidebarNav.setWatchPartyInfo(
       this.watchPartyState.status,
       this.watchPartyState.members.length,
@@ -1971,6 +2249,7 @@ export class EnhancedPanel {
     this.capturingHotkey = false;
 
     const isFullPage = view !== 'quick';
+    this.themeSync.syncNow();
     this.syncWorkspacePosition();
     this.workspaceEl.classList.toggle('open', isFullPage);
     this.backdropEl.classList.toggle('open', !isFullPage);
@@ -2328,6 +2607,7 @@ export class EnhancedPanel {
       playError: this.offlinePlayError,
       searchQuery: this.offlineSearch,
       filter: this.offlineFilter,
+      selectedSeriesKey: this.offlineSelectedSeriesKey,
     };
   }
 
@@ -2339,7 +2619,12 @@ export class EnhancedPanel {
       },
       onFilterChanged: (filter) => {
         this.offlineFilter = filter;
+        this.offlineSelectedSeriesKey = null;
         this.renderActiveView(true);
+      },
+      onSelectSeries: (seriesKey) => {
+        this.offlineSelectedSeriesKey = seriesKey;
+        updateOfflineLibraryContentOnly(this.workspaceBodyEl, this.getOfflineViewState());
       },
       onChooseDirectory: () => {
         void this.bridge.chooseDownloadDirectory().then((dir) => {
@@ -2750,33 +3035,72 @@ export class EnhancedPanel {
    * ─────────────────────────────────────────────────────────────────────────── */
 
   private renderSettingsView(): void {
-    const renderNavButton = (item: {
-      id: SettingsCategory;
-      label: string;
-      icon: keyof typeof SE_ICONS;
-    }) => `
-      <button
-        class="settings-nav-btn ${this.settingsCategory === item.id ? 'active' : ''}"
-        type="button"
-        data-settings-cat="${item.id}"
-        aria-current="${this.settingsCategory === item.id ? 'page' : 'false'}"
-      >
-        ${SE_ICONS[item.icon]}
-        <span>${escapeHtml(item.label)}</span>
-      </button>
-    `;
+    const buildNavHtml = (query: string) => {
+      const q = query.trim().toLowerCase();
+      const matchedGroups = SETTINGS_NAV_GROUPS.map((group) => ({
+        title: group.title,
+        items: group.items.filter(
+          (item) =>
+            !q ||
+            item.label.toLowerCase().includes(q) ||
+            item.keywords.toLowerCase().includes(q) ||
+            group.title.toLowerCase().includes(q),
+        ),
+      })).filter((g) => g.items.length > 0);
+
+      if (matchedGroups.length === 0) {
+        return `<div class="empty" style="padding:18px 14px; font-size:12.5px;">No matching settings</div>`;
+      }
+
+      return matchedGroups
+        .map(
+          (group) => `
+            <div class="settings-group-label">${escapeHtml(group.title)}</div>
+            ${group.items
+              .map(
+                (item) => `
+                  <button
+                    class="settings-nav-btn ${this.settingsCategory === item.id ? 'active' : ''}"
+                    type="button"
+                    data-settings-cat="${item.id}"
+                    aria-current="${this.settingsCategory === item.id ? 'page' : 'false'}"
+                  >
+                    ${SE_ICONS[item.icon]}
+                    <span>${escapeHtml(item.label)}</span>
+                  </button>
+                `,
+              )
+              .join('')}
+          `,
+        )
+        .join('');
+    };
+
+    const userLabel =
+      this.library.user?.fullname || this.library.user?.email || 'Stremio Enhanced';
 
     this.workspaceBodyEl.innerHTML = `
       <div class="settings-layout">
         <aside class="settings-rail" aria-label="Enhanced settings categories">
           <div class="settings-rail-head">
-            <h2 class="settings-rail-title">Enhanced Settings</h2>
-            <div class="settings-rail-sub se-mono">v${escapeHtml(this.updateStatus.currentVersion)} · Ctrl+Shift+E</div>
+            <div class="settings-rail-avatar" aria-hidden="true">${SE_ICONS.sliders}</div>
+            <div style="min-width:0;">
+              <h2 class="settings-rail-title">${escapeHtml(userLabel)}</h2>
+              <div class="settings-rail-sub se-mono">v${escapeHtml(this.updateStatus.currentVersion)} · Ctrl+Shift+E</div>
+            </div>
           </div>
-          ${SETTINGS_NAV_PRIMARY.map(renderNavButton).join('')}
-          <div class="settings-rail-spacer"></div>
-          <div class="settings-rail-sep"></div>
-          ${SETTINGS_NAV_SECONDARY.map(renderNavButton).join('')}
+          <div class="settings-search-wrap">
+            <span class="settings-search-icon" aria-hidden="true">${SE_ICONS.search}</span>
+            <input
+              class="settings-search-input"
+              type="search"
+              placeholder="Search settings"
+              value="${escapeHtml(this.settingsSearchQuery)}"
+              data-settings-search
+              aria-label="Search settings"
+            />
+          </div>
+          <div data-settings-nav-list>${buildNavHtml(this.settingsSearchQuery)}</div>
         </aside>
         <main class="settings-main">
           <div class="settings-main-inner" data-settings-pane></div>
@@ -2784,50 +3108,94 @@ export class EnhancedPanel {
       </div>
     `;
 
-    for (const btn of Array.from(
-      this.workspaceBodyEl.querySelectorAll<HTMLButtonElement>('[data-settings-cat]'),
-    )) {
-      btn.addEventListener('click', () => {
-        const nextCat = btn.dataset.settingsCat as SettingsCategory | undefined;
-        if (!nextCat) return;
-        this.settingsCategory = nextCat;
-        this.capturingHotkey = false;
-        this.syncDebugPolling();
-        if (nextCat === 'diagnostics') {
-          void this.refreshDebugSnapshot();
-        } else if (nextCat === 'extensions') {
-          void this.refreshExtensions();
-        } else if (nextCat === 'player') {
-          void this.refreshServerStatus();
-        }
-        this.renderActiveView(true);
-      });
-    }
+    const renderSelectedCategoryPane = () => {
+      const pane = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-pane]');
+      if (!pane) return;
+      switch (this.settingsCategory) {
+        case 'player':
+          this.renderPlayerCategory(pane);
+          break;
+        case 'skip':
+          this.renderSkipCategory(pane);
+          break;
+        case 'subtitles':
+          this.renderSubtitlesCategory(pane);
+          break;
+        case 'streams':
+          this.renderStreamsCategory(pane);
+          break;
+        case 'home':
+          this.renderHomeCategory(pane);
+          break;
+        case 'extensions':
+          this.renderExtensionsCategory(pane);
+          break;
+        case 'diagnostics':
+          this.renderDiagnosticsCategory(pane, false);
+          break;
+      }
+    };
 
-    const pane = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-pane]')!;
-    switch (this.settingsCategory) {
-      case 'player':
-        this.renderPlayerCategory(pane);
-        break;
-      case 'skip':
-        this.renderSkipCategory(pane);
-        break;
-      case 'subtitles':
-        this.renderSubtitlesCategory(pane);
-        break;
-      case 'streams':
-        this.renderStreamsCategory(pane);
-        break;
-      case 'home':
-        this.renderHomeCategory(pane);
-        break;
-      case 'extensions':
-        this.renderExtensionsCategory(pane);
-        break;
-      case 'diagnostics':
-        this.renderDiagnosticsCategory(pane, false);
-        break;
-    }
+    const bindNavButtons = () => {
+      for (const btn of Array.from(
+        this.workspaceBodyEl.querySelectorAll<HTMLButtonElement>('[data-settings-cat]'),
+      )) {
+        btn.addEventListener('click', () => {
+          const nextCat = btn.dataset.settingsCat as SettingsCategory | undefined;
+          if (!nextCat) return;
+          this.settingsCategory = nextCat;
+          this.capturingHotkey = false;
+          this.syncDebugPolling();
+          if (nextCat === 'diagnostics') {
+            void this.refreshDebugSnapshot();
+          } else if (nextCat === 'extensions') {
+            void this.refreshExtensions();
+          } else if (nextCat === 'player') {
+            void this.refreshServerStatus();
+          }
+          const navList = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-nav-list]');
+          if (navList) {
+            navList.innerHTML = buildNavHtml(this.settingsSearchQuery);
+            bindNavButtons();
+          }
+          renderSelectedCategoryPane();
+          this.workspaceBodyEl.scrollTop = 0;
+        });
+      }
+    };
+
+    bindNavButtons();
+
+    const searchInput = this.workspaceBodyEl.querySelector<HTMLInputElement>('[data-settings-search]');
+    searchInput?.addEventListener('input', () => {
+      this.settingsSearchQuery = searchInput.value;
+      const q = this.settingsSearchQuery.trim().toLowerCase();
+      const allMatched = SETTINGS_NAV_GROUPS.flatMap((g) =>
+        g.items.filter(
+          (item) =>
+            !q ||
+            item.label.toLowerCase().includes(q) ||
+            item.keywords.toLowerCase().includes(q) ||
+            g.title.toLowerCase().includes(q),
+        ),
+      );
+      let categorySwitched = false;
+      if (allMatched.length > 0 && !allMatched.some((item) => item.id === this.settingsCategory)) {
+        this.settingsCategory = allMatched[0].id;
+        this.syncDebugPolling();
+        categorySwitched = true;
+      }
+      const navList = this.workspaceBodyEl.querySelector<HTMLElement>('[data-settings-nav-list]');
+      if (navList) {
+        navList.innerHTML = buildNavHtml(this.settingsSearchQuery);
+        bindNavButtons();
+      }
+      if (categorySwitched) {
+        renderSelectedCategoryPane();
+      }
+    });
+
+    renderSelectedCategoryPane();
   }
 
   private renderPlayerCategory(pane: HTMLElement): void {
@@ -2914,103 +3282,109 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Player &amp; Anime4K</h3>
-        <p class="settings-cat-desc">Configure native libmpv playback, GPU shader upscaling, next-episode preloading, and desktop updates.</p>
+        <p class="settings-cat-desc">Saved on this device · Configure native libmpv playback, GPU shader upscaling, and updates.</p>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Player Engine &amp; Up Next</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Native libmpv Player</div>
-            <div class="setting-hint">Direct MKV playback with HEVC 10-bit, ASS, chapters, and instant seek</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Player engine &amp; Up Next</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Native libmpv Player</div>
+              <div class="setting-hint">Direct MKV playback with HEVC 10-bit, ASS, chapters, and instant seek</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-use-libmpv ${this.settings.player.useLibmpv ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-use-libmpv ${this.settings.player.useLibmpv ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        ${
-          this.mpvStatus &&
-          this.mpvStatus.available &&
-          this.mpvStatus.enabled !== this.settings.player.useLibmpv
-            ? `<div class="setting-row">
-                <div class="setting-hint" style="color:var(--se-warn-text);">Restart required to switch player engine</div>
-                <button class="btn compact primary" type="button" data-action="relaunch-app">Relaunch Now</button>
-              </div>`
-            : ''
-        }
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Preload Next Episode</div>
-            <div class="setting-hint">Warms up the next episode stream during the outro or final 90s</div>
+          ${
+            this.mpvStatus &&
+            this.mpvStatus.available &&
+            this.mpvStatus.enabled !== this.settings.player.useLibmpv
+              ? `<div class="setting-row">
+                  <div class="setting-hint" style="color:var(--se-warn-text);">Restart required to switch player engine</div>
+                  <button class="btn compact primary" type="button" data-action="relaunch-app">Relaunch Now</button>
+                </div>`
+              : ''
+          }
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Preload Next Episode</div>
+              <div class="setting-hint">Warms up the next episode stream during the outro or final 90s</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-preload-next ${this.settings.player.preloadNextEpisode ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-preload-next ${this.settings.player.preloadNextEpisode ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Auto-Play Next Episode</div>
-            <div class="setting-hint">Starts a 10-second countdown on the Up Next card</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Auto-Play Next Episode</div>
+              <div class="setting-hint">Starts a 10-second countdown on the Up Next card</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-autoplay-next ${this.settings.player.autoPlayNextEpisode ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-autoplay-next ${this.settings.player.autoPlayNextEpisode ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Anime4K GPU Upscaling</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Shader Preset</div>
-            <div class="setting-hint">Real-time GLSL shaders on libmpv (toggle anytime with Ctrl+Shift+U)</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Anime4K GPU upscaling</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Shader Preset</div>
+              <div class="setting-hint">Real-time GLSL shaders on libmpv (toggle anytime with Ctrl+Shift+U)</div>
+            </div>
+            <select class="select" data-anime-upscale-preset>
+              <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
+              <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
+              <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
+              <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
+              <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
+            </select>
           </div>
-          <select class="select" data-anime-upscale-preset>
-            <option value="off" ${this.settings.player.animeUpscalePreset === 'off' ? 'selected' : ''}>Off</option>
-            <option value="mode_a" ${this.settings.player.animeUpscalePreset === 'mode_a' ? 'selected' : ''}>Mode A (Fast)</option>
-            <option value="mode_aa" ${this.settings.player.animeUpscalePreset === 'mode_aa' ? 'selected' : ''}>Mode A+A (Quality)</option>
-            <option value="mode_b" ${this.settings.player.animeUpscalePreset === 'mode_b' ? 'selected' : ''}>Mode B (Soft/Deblur)</option>
-            <option value="mode_ca" ${this.settings.player.animeUpscalePreset === 'mode_ca' ? 'selected' : ''}>Mode C+A (Denoise)</option>
-          </select>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Auto-Enable for Anime Only</div>
-            <div class="setting-hint">Turns Anime4K on automatically for anime and off for live-action</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Auto-Enable for Anime Only</div>
+              <div class="setting-hint">Turns Anime4K on automatically for anime and off for live-action</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-anime-upscale-auto ${this.settings.player.animeUpscaleAutoForAnime ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-anime-upscale-auto ${this.settings.player.animeUpscaleAutoForAnime ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head">
-          <h4 class="section-title">Runtime &amp; Updates</h4>
+      <div class="st-group">
+        <div class="st-group-head">
+          <h4 class="st-group-title">Runtime &amp; updates</h4>
           <button class="btn compact" type="button" data-action="probe-server">${SE_ICONS.refresh} Recheck</button>
         </div>
-        <div class="kv-row">
-          <span class="kv-label">Streaming server</span>
-          <span class="kv-val se-status ${srvClass}" title="${escapeHtml(srvLabel)}">${escapeHtml(srvLabel)}</span>
-        </div>
-        <div class="kv-row">
-          <span class="kv-label">Video engine</span>
-          <span class="kv-val se-status ${mpvClass}" title="${escapeHtml(mpvLabel)}">${escapeHtml(mpvLabel)}</span>
-        </div>
-        <div class="kv-row center">
-          <span class="kv-label">Release</span>
-          <div class="row-wrap" style="flex:1; justify-content:flex-end;">
-            <span class="se-status ${updateStatusCls} se-tabular">${escapeHtml(updateStatusText)}</span>
-            <button class="btn compact ${updateActionId !== 'check-updates' ? 'primary' : ''}" type="button" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
-              ${escapeHtml(updateActionText)}
-            </button>
+        <section class="section compact-pad">
+          <div class="kv-row">
+            <span class="kv-label">Streaming server</span>
+            <span class="kv-val se-status ${srvClass}" title="${escapeHtml(srvLabel)}">${escapeHtml(srvLabel)}</span>
           </div>
-        </div>
-      </section>
+          <div class="kv-row">
+            <span class="kv-label">Video engine</span>
+            <span class="kv-val se-status ${mpvClass}" title="${escapeHtml(mpvLabel)}">${escapeHtml(mpvLabel)}</span>
+          </div>
+          <div class="kv-row center">
+            <span class="kv-label">Release</span>
+            <div class="row-wrap" style="flex:1; justify-content:flex-end;">
+              <span class="se-status ${updateStatusCls} se-tabular">${escapeHtml(updateStatusText)}</span>
+              <button class="btn compact ${updateActionId !== 'check-updates' ? 'primary' : ''}" type="button" data-action="${updateActionId}" ${updateActionDisabled ? 'disabled' : ''}>
+                ${escapeHtml(updateActionText)}
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
     `;
 
     pane.querySelector<HTMLInputElement>('[data-use-libmpv]')?.addEventListener('change', (e) => {
@@ -3095,62 +3469,66 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Skip Intro &amp; Credits</h3>
-        <p class="settings-cat-desc">Automatically detect intros, recaps, outros, and post-credits using IntroDB and AniSkip.</p>
+        <p class="settings-cat-desc">Saved on this device · Automatically detect intros, recaps, outros, and post-credits using IntroDB and AniSkip.</p>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Skip Overlay</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Enable Skip Overlay</div>
-            <div class="setting-hint">Queries IntroDB and AniSkip for segment timestamps</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Skip overlay</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Enable Skip Overlay</div>
+              <div class="setting-hint">Queries IntroDB and AniSkip for segment timestamps</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-skip-master ${s.enabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-skip-master ${s.enabled ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Skip Hotkey</div>
-            <div class="setting-hint">Press while the Skip button is visible</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Skip Hotkey</div>
+              <div class="setting-hint">Press while the Skip button is visible</div>
+            </div>
+            <button class="btn compact primary se-mono" type="button" data-action="bind-hotkey">
+              ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
+            </button>
           </div>
-          <button class="btn compact primary se-mono" type="button" data-action="bind-hotkey">
-            ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
-          </button>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Auto-Skip Countdown: <span class="se-mono" data-auto-delay-label>${s.autoSkipDelaySec}s</span></div>
-            <div class="setting-hint">Delay before auto-skipping (0s skips immediately)</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Auto-Skip Countdown: <span class="se-mono" data-auto-delay-label>${s.autoSkipDelaySec}s</span></div>
+              <div class="setting-hint">Delay before auto-skipping (0s skips immediately)</div>
+            </div>
+            <input class="slider-input" type="range" min="0" max="10" step="1" value="${s.autoSkipDelaySec}" data-auto-delay />
           </div>
-          <input class="slider-input" type="range" min="0" max="10" step="1" value="${s.autoSkipDelaySec}" data-auto-delay />
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Show Undo Toast</div>
-            <div class="setting-hint">Allows jumping back if a release is offset</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Show Undo Toast</div>
+              <div class="setting-hint">Allows jumping back if a release is offset</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-undo-toast ${s.showUndoToast ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-undo-toast ${s.showUndoToast ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Segment Rules</h4></div>
-        <table class="seg-table">
-          <thead>
-            <tr>
-              <th>Segment</th>
-              <th>Show Button</th>
-              <th>Auto-Skip</th>
-            </tr>
-          </thead>
-          <tbody>${rowsHtml}</tbody>
-        </table>
-      </section>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Segment rules</h4></div>
+        <section class="section">
+          <table class="seg-table">
+            <thead>
+              <tr>
+                <th>Segment</th>
+                <th>Show Button</th>
+                <th>Auto-Skip</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </section>
+      </div>
     `;
 
     pane.querySelector<HTMLInputElement>('[data-skip-master]')?.addEventListener('change', (e) => {
@@ -3206,78 +3584,82 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Subtitles &amp; Smart Assist</h3>
-        <p class="settings-cat-desc">Customize typography presets, automatic track selection, encoding/FPS repair, and ASS scaling.</p>
+        <p class="settings-cat-desc">Saved on this device · Customize typography presets, automatic track selection, and ASS scaling.</p>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Appearance &amp; Rendering</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Subtitle Style Preset</div>
-            <div class="setting-hint">Includes bundled Cairo and Tajawal Arabic typography</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Appearance &amp; rendering</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Subtitle Style Preset</div>
+              <div class="setting-hint">Includes bundled Cairo and Tajawal Arabic typography</div>
+            </div>
+            <select class="select" data-sub-style-preset>
+              ${SUBTITLE_PRESET_LIST.map(
+                (p) =>
+                  `<option value="${escapeHtml(p.id)}" ${this.settings.subtitles.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
+              ).join('')}
+            </select>
           </div>
-          <select class="select" data-sub-style-preset>
-            ${SUBTITLE_PRESET_LIST.map(
-              (p) =>
-                `<option value="${escapeHtml(p.id)}" ${this.settings.subtitles.stylePreset === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`,
-            ).join('')}
-          </select>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">ASS Subtitle Size: <span class="se-mono" data-ass-size-label>${this.settings.subtitles.assFontSizePercent}%</span></div>
-            <div class="setting-hint">Live-scales ASS/SSA text</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">ASS Subtitle Size: <span class="se-mono" data-ass-size-label>${this.settings.subtitles.assFontSizePercent}%</span></div>
+              <div class="setting-hint">Live-scales ASS/SSA text</div>
+            </div>
+            <div class="row-wrap">
+              <input class="slider-input" style="width:104px;" type="range" min="50" max="250" step="5" value="${this.settings.subtitles.assFontSizePercent}" data-ass-size-slider />
+              <button class="btn compact se-mono" type="button" data-action="reset-ass-size" title="Reset to 100%">100%</button>
+            </div>
           </div>
-          <div class="row-wrap">
-            <input class="slider-input" style="width:104px;" type="range" min="50" max="250" step="5" value="${this.settings.subtitles.assFontSizePercent}" data-ass-size-slider />
-            <button class="btn compact se-mono" type="button" data-action="reset-ass-size" title="Reset to 100%">100%</button>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Fix Overlapping &amp; Positioned Cues</div>
+              <div class="setting-hint">Prevents cue collisions, preserves positioning, and improves RTL punctuation</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-sub-fix ${this.settings.subtitles.fixOverlapsAndPosition ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Fix Overlapping &amp; Positioned Cues</div>
-            <div class="setting-hint">Prevents cue collisions, preserves positioning, and improves RTL punctuation</div>
-          </div>
-          <label class="switch">
-            <input type="checkbox" data-sub-fix ${this.settings.subtitles.fixOverlapsAndPosition ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Auto-Pick &amp; Sync</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Auto-Verify Top 10 External Subtitles</div>
-            <div class="setting-hint">Deduplicates, repairs CP1256 encoding and FPS drift, and picks the best synced track</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Auto-pick &amp; sync</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Auto-Verify Top 10 External Subtitles</div>
+              <div class="setting-hint">Deduplicates, repairs CP1256 encoding and FPS drift, and picks the best synced track</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-sub-auto-verify ${this.settings.subtitles.autoVerifyExternalBatch ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-sub-auto-verify ${this.settings.subtitles.autoVerifyExternalBatch ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
-            <div class="setting-hint">Selects preferred-language track on play (press V to cycle)</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Smart Auto-Pick Best Subtitle</div>
+              <div class="setting-hint">Selects preferred-language track on play (press V to cycle)</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-sub-smart-pick ${this.settings.subtitles.smartAutoPick ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-sub-smart-pick ${this.settings.subtitles.smartAutoPick ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Auto-Sync External Subtitles on Load</div>
-            <div class="setting-hint">Aligns newly loaded subtitles using embedded tracks or speech</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Auto-Sync External Subtitles on Load</div>
+              <div class="setting-hint">Aligns newly loaded subtitles using embedded tracks or speech</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-sub-autosync ${this.settings.subtitles.autoSyncExternalOnLoad ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-sub-autosync ${this.settings.subtitles.autoSyncExternalOnLoad ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
     `;
 
     pane
@@ -3348,72 +3730,74 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Recommended Stream Picker</h3>
-        <p class="settings-cat-desc">Rank streams automatically by embedded subtitles, cached debrid availability, seeders, and resolution.</p>
+        <p class="settings-cat-desc">Saved on this device · Rank streams automatically by embedded subtitles, cached debrid, seeders, and resolution.</p>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Ranking &amp; Probing</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Show Recommended Stream Card</div>
-            <div class="setting-hint">Displays the top-ranked stream with one-click Play and Offline save buttons</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Ranking &amp; probing</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Show Recommended Stream Card</div>
+              <div class="setting-hint">Displays the top-ranked stream with one-click Play and Offline save buttons</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-picker-enabled ${this.settings.streamPicker.enabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-picker-enabled ${this.settings.streamPicker.enabled ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Preferred Embedded Subtitle</div>
-            <div class="setting-hint">Prioritizes streams containing this subtitle language</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Preferred Embedded Subtitle</div>
+              <div class="setting-hint">Prioritizes streams containing this subtitle language</div>
+            </div>
+            <select class="select" data-picker-lang>
+              ${SUPPORTED_SUB_LANGUAGES.map(
+                (l) =>
+                  `<option value="${escapeHtml(l.code)}" ${this.settings.streamPicker.preferredSubLang === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`,
+              ).join('')}
+            </select>
           </div>
-          <select class="select" data-picker-lang>
-            ${SUPPORTED_SUB_LANGUAGES.map(
-              (l) =>
-                `<option value="${escapeHtml(l.code)}" ${this.settings.streamPicker.preferredSubLang === l.code ? 'selected' : ''}>${escapeHtml(l.label)}</option>`,
-            ).join('')}
-          </select>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Prefer Cached Debrid</div>
-            <div class="setting-hint">Boosts instant cached debrid streams for immediate startup</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Prefer Cached Debrid</div>
+              <div class="setting-hint">Boosts instant cached debrid streams for immediate startup</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-picker-debrid ${this.settings.streamPicker.preferCachedDebrid ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-picker-debrid ${this.settings.streamPicker.preferCachedDebrid ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Stop After Verified Matches</div>
-            <div class="setting-hint">Checks hinted streams 1-by-1 and stops as soon as this many verified matches are found</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Stop After Verified Matches</div>
+              <div class="setting-hint">Checks hinted streams 1-by-1 and stops as soon as this many verified matches are found</div>
+            </div>
+            <select class="select" data-picker-stop-after>
+              <option value="1" ${this.settings.streamPicker.stopAfterVerifiedCount === 1 ? 'selected' : ''}>1 match (Fastest)</option>
+              <option value="2" ${this.settings.streamPicker.stopAfterVerifiedCount === 2 ? 'selected' : ''}>2 matches</option>
+              <option value="3" ${this.settings.streamPicker.stopAfterVerifiedCount === 3 ? 'selected' : ''}>3 matches</option>
+            </select>
           </div>
-          <select class="select" data-picker-stop-after>
-            <option value="1" ${this.settings.streamPicker.stopAfterVerifiedCount === 1 ? 'selected' : ''}>1 match (Fastest)</option>
-            <option value="2" ${this.settings.streamPicker.stopAfterVerifiedCount === 2 ? 'selected' : ''}>2 matches</option>
-            <option value="3" ${this.settings.streamPicker.stopAfterVerifiedCount === 3 ? 'selected' : ''}>3 matches</option>
-          </select>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Hint-First Probing on Cached TorBox</div>
-            <div class="setting-hint">Checks hinted [TB+] streams 1-by-1 with early-stop &amp; error breaker; uncached &amp; unhinted links are never touched</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Hint-First Probing on Cached TorBox</div>
+              <div class="setting-hint">Checks hinted [TB+] streams 1-by-1 with early-stop &amp; error breaker; uncached &amp; unhinted links are never touched</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-picker-torbox-hints ${this.settings.streamPicker.probeCachedTorBox ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-picker-torbox-hints ${this.settings.streamPicker.probeCachedTorBox ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Max Sequential Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
-            <div class="setting-hint">Upper cap (0–30) if early-stop has not matched yet; cached TorBox is always tightly capped</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Max Sequential Lookups: <span class="se-mono" data-probe-lookups-label>${this.settings.streamPicker.maxProbeLookups === 0 ? 'Off' : this.settings.streamPicker.maxProbeLookups}</span></div>
+              <div class="setting-hint">Upper cap (0–30) if early-stop has not matched yet; cached TorBox is always tightly capped</div>
+            </div>
+            <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
           </div>
-          <input class="slider-input" type="range" min="0" max="30" step="5" value="${this.settings.streamPicker.maxProbeLookups}" data-probe-lookups-slider />
-        </div>
-      </section>
+        </section>
+      </div>
     `;
 
     pane
@@ -3496,62 +3880,66 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Home &amp; Account</h3>
-        <p class="settings-cat-desc">Customize discovery rows on your Stremio Board and manage local account sync.</p>
+        <p class="settings-cat-desc">Saved on this device · Customize discovery rows on your Stremio Board and manage local account sync.</p>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Home &amp; Discovery</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Watchlist Row on Home</div>
-            <div class="setting-hint">Displays your Watchlist directly beneath Continue Watching</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Board</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Watchlist Row on Home</div>
+              <div class="setting-hint">Displays your Watchlist directly beneath Continue Watching</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-home-watchlist ${this.settings.home.showWatchlistRow ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-home-watchlist ${this.settings.home.showWatchlistRow ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Recommended For You Row</div>
-            <div class="setting-hint">Personalized suggestions from AniList and Cinemeta</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Recommended For You Row</div>
+              <div class="setting-hint">Personalized suggestions from AniList and Cinemeta</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-home-recs ${this.settings.home.showRecommendedRow ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-home-recs ${this.settings.home.showRecommendedRow ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">More Like This on Title Pages</div>
-            <div class="setting-hint">Shows similar movies, series, and anime on every detail view</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">More Like This on Title Pages</div>
+              <div class="setting-hint">Shows similar movies, series, and anime on every detail view</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-home-morelikethis ${this.settings.home.showMoreLikeThis ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-home-morelikethis ${this.settings.home.showMoreLikeThis ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head">
-          <h4 class="section-title">Account Sync &amp; Local Import</h4>
+      <div class="st-group">
+        <div class="st-group-head">
+          <h4 class="st-group-title">Account sync &amp; local import</h4>
           <span class="se-status ${status.cls}">${escapeHtml(status.label)}</span>
         </div>
-        <div class="section-meta" style="margin-bottom:4px; color:var(--se-text-secondary);">${escapeHtml(userLabel)}</div>
-        <div class="section-meta se-tabular" style="margin-bottom:14px;">
-          Last synced ${escapeHtml(syncedTime)} · ${lib.totalItems} library items · ${lib.addons.length} addons${lib.hydratedFromLocal ? ' · Imported locally' : ''}
-        </div>
-        ${lib.error ? `<div class="notice" style="margin-bottom:14px;">${escapeHtml(lib.error)}</div>` : ''}
-        <div class="row-wrap">
-          <button class="btn primary" type="button" data-action="sync-library" ${this.librarySyncing ? 'disabled' : ''}>
-            ${SE_ICONS.refresh} ${this.librarySyncing ? 'Syncing...' : 'Sync Now'}
-          </button>
-          <button class="btn" type="button" data-action="reimport-local" title="Import profile, addons, settings, and library from local Stremio Desktop">
-            Import Local Stremio
-          </button>
-        </div>
-      </section>
+        <section class="section">
+          <div class="section-meta" style="margin-bottom:4px; color:#ffffff; font-weight:500;">${escapeHtml(userLabel)}</div>
+          <div class="section-meta se-tabular" style="margin-bottom:14px;">
+            Last synced ${escapeHtml(syncedTime)} · ${lib.totalItems} library items · ${lib.addons.length} addons${lib.hydratedFromLocal ? ' · Imported locally' : ''}
+          </div>
+          ${lib.error ? `<div class="notice" style="margin-bottom:14px;">${escapeHtml(lib.error)}</div>` : ''}
+          <div class="row-wrap">
+            <button class="btn primary" type="button" data-action="sync-library" ${this.librarySyncing ? 'disabled' : ''}>
+              ${SE_ICONS.refresh} ${this.librarySyncing ? 'Syncing...' : 'Sync Now'}
+            </button>
+            <button class="btn" type="button" data-action="reimport-local" title="Import profile, addons, settings, and library from local Stremio Desktop">
+              Import Local Stremio
+            </button>
+          </div>
+        </section>
+      </div>
     `;
 
     pane
@@ -3651,7 +4039,7 @@ export class EnhancedPanel {
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Extensions</h3>
-        <p class="settings-cat-desc">Manage local JavaScript plugins and hot-reloading CSS themes.</p>
+        <p class="settings-cat-desc">Saved on this device · Manage local JavaScript plugins and hot-reloading CSS themes.</p>
       </div>
 
       <div class="row" style="flex-wrap:wrap; gap:10px;">
@@ -3667,7 +4055,10 @@ export class EnhancedPanel {
 
       ${noticeHtml}
       ${dirLabel ? `<div class="section-meta se-mono" style="font-size:11.5px; word-break:break-all;">${escapeHtml(dirLabel)}</div>` : ''}
-      ${listHtml}
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Installed ${isPlugin ? 'plugins' : 'themes'}</h4></div>
+        ${listHtml}
+      </div>
     `;
 
     for (const btn of Array.from(pane.querySelectorAll<HTMLButtonElement>('[data-ext-kind]'))) {
@@ -3847,68 +4238,75 @@ export class EnhancedPanel {
         <button class="btn compact" type="button" data-dbg-clear>Clear</button>
       </div>
 
-      <div class="debug-grid">
-        <div class="debug-stat">
-          <div class="debug-stat-label">libmpv Engine</div>
-          <div class="debug-stat-val"><span class="debug-dot ${mpvDot}"></span>${escapeHtml(mpvLabel)}</div>
-          <div class="debug-stat-sub" title="${escapeHtml(mpvSub)}">${escapeHtml(mpvSub)}</div>
-        </div>
-        <div class="debug-stat">
-          <div class="debug-stat-label">Local Stream Proxy</div>
-          <div class="debug-stat-val"><span class="debug-dot ${proxyDot}"></span>${escapeHtml(proxyLabel)}</div>
-          <div class="debug-stat-sub" title="${escapeHtml(proxySub)}">${escapeHtml(proxySub)}</div>
-        </div>
-        <div class="debug-stat">
-          <div class="debug-stat-label">Streaming Server</div>
-          <div class="debug-stat-val"><span class="debug-dot ${srvDot}"></span>${escapeHtml(srvLabel)}</div>
-          <div class="debug-stat-sub" title="${escapeHtml(srvSub)}">${escapeHtml(srvSub)}</div>
-        </div>
-        <div class="debug-stat">
-          <div class="debug-stat-label">Player Window</div>
-          <div class="debug-stat-val"><span class="debug-dot ${modeDot}"></span>${escapeHtml(modeLabel)}</div>
-          <div class="debug-stat-sub">${escapeHtml(modeSub)}</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Runtime health</h4></div>
+        <div class="debug-grid">
+          <div class="debug-stat">
+            <div class="debug-stat-label">libmpv Engine</div>
+            <div class="debug-stat-val"><span class="debug-dot ${mpvDot}"></span>${escapeHtml(mpvLabel)}</div>
+            <div class="debug-stat-sub" title="${escapeHtml(mpvSub)}">${escapeHtml(mpvSub)}</div>
+          </div>
+          <div class="debug-stat">
+            <div class="debug-stat-label">Local Stream Proxy</div>
+            <div class="debug-stat-val"><span class="debug-dot ${proxyDot}"></span>${escapeHtml(proxyLabel)}</div>
+            <div class="debug-stat-sub" title="${escapeHtml(proxySub)}">${escapeHtml(proxySub)}</div>
+          </div>
+          <div class="debug-stat">
+            <div class="debug-stat-label">Streaming Server</div>
+            <div class="debug-stat-val"><span class="debug-dot ${srvDot}"></span>${escapeHtml(srvLabel)}</div>
+            <div class="debug-stat-sub" title="${escapeHtml(srvSub)}">${escapeHtml(srvSub)}</div>
+          </div>
+          <div class="debug-stat">
+            <div class="debug-stat-label">Player Window</div>
+            <div class="debug-stat-val"><span class="debug-dot ${modeDot}"></span>${escapeHtml(modeLabel)}</div>
+            <div class="debug-stat-sub">${escapeHtml(modeSub)}</div>
+          </div>
         </div>
       </div>
 
-      <section class="section">
-        <div class="section-head"><h4 class="section-title">Diagnostic Switches</h4></div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Bypass Local Stream Proxy (Direct Mode)</div>
-            <div class="setting-hint">Sends raw stream URLs directly to libmpv to test whether the local proxy is causing playback errors</div>
+      <div class="st-group">
+        <div class="st-group-head"><h4 class="st-group-title">Diagnostic switches</h4></div>
+        <section class="section compact-pad">
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Bypass Local Stream Proxy (Direct Mode)</div>
+              <div class="setting-hint">Sends raw stream URLs directly to libmpv to test whether the local proxy is causing playback errors</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-dbg-bypass ${snap.bypassLocalProxy ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-dbg-bypass ${snap.bypassLocalProxy ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-        <div class="setting-row">
-          <div>
-            <div class="setting-label">Verbose libmpv &amp; FFmpeg Logs</div>
-            <div class="setting-hint">Captures detailed demuxer, HTTP, and decoder messages from libmpv</div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Verbose libmpv &amp; FFmpeg Logs</div>
+              <div class="setting-hint">Captures detailed demuxer, HTTP, and decoder messages from libmpv</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-dbg-verbose ${snap.verboseMpvLogs ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
           </div>
-          <label class="switch">
-            <input type="checkbox" data-dbg-verbose ${snap.verboseMpvLogs ? 'checked' : ''} />
-            <span class="slider"></span>
-          </label>
-        </div>
-      </section>
+        </section>
+      </div>
 
-      <section class="section">
-        <div class="section-head">
-          <h4 class="section-title">Live Event Log</h4>
+      <div class="st-group">
+        <div class="st-group-head">
+          <h4 class="st-group-title">Live event log</h4>
           <span class="section-meta">Auto-updating · newest first</span>
         </div>
-        <div class="debug-filters">
-          ${filterItems
-            .map(
-              (f) =>
-                `<button class="debug-filter-btn ${this.debugFilter === f.id ? 'active' : ''}" type="button" data-dbg-filter="${f.id}">${escapeHtml(f.label)}</button>`,
-            )
-            .join('')}
-        </div>
-        <div class="debug-log-box">${logRowsHtml}</div>
-      </section>
+        <section class="section">
+          <div class="debug-filters">
+            ${filterItems
+              .map(
+                (f) =>
+                  `<button class="debug-filter-btn ${this.debugFilter === f.id ? 'active' : ''}" type="button" data-dbg-filter="${f.id}">${escapeHtml(f.label)}</button>`,
+              )
+              .join('')}
+          </div>
+          <div class="debug-log-box">${logRowsHtml}</div>
+        </section>
+      </div>
     `;
 
     const logBox = pane.querySelector<HTMLDivElement>('.debug-log-box');

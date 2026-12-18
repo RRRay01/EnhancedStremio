@@ -10,13 +10,27 @@ export interface SidebarNavCallbacks {
 
 const STYLE_ELEMENT_ID = 'se-native-sidebar-styles';
 
-const SIDEBAR_ICONS: Record<SidebarViewId, string> = {
+/**
+ * Dual outline + filled icon sets matching Stremio Web v5's native sidebar behavior:
+ * inactive items render thin outline strokes; active items switch to solid filled icons
+ * tinted with Stremio's live primary accent color (no box highlight or left bar).
+ */
+const SIDEBAR_ICONS_OUTLINE: Record<SidebarViewId, string> = {
   offline:
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    '<svg class="se-sb-svg se-sb-svg-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
   party:
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    '<svg class="se-sb-svg se-sb-svg-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
   settings:
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg>',
+    '<svg class="se-sb-svg se-sb-svg-outline" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg>',
+};
+
+const SIDEBAR_ICONS_FILLED: Record<SidebarViewId, string> = {
+  offline:
+    '<svg class="se-sb-svg se-sb-svg-filled" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  party:
+    '<svg class="se-sb-svg se-sb-svg-filled" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="7" r="4"/><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2h14z"/><path d="M16.5 3.2a3.5 3.5 0 0 1 0 6.8 5.2 5.2 0 0 0 0-6.8z"/><path d="M18.2 14.3a5.1 5.1 0 0 1 3.8 4.9V21h-4v-2c0-1.9-.7-3.6-1.8-4.9.6.1 1.3.2 2 .2z"/></svg>',
+  settings:
+    '<svg class="se-sb-svg se-sb-svg-filled" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><circle cx="4" cy="12" r="2.2" fill="currentColor"/><circle cx="12" cy="10" r="2.2" fill="currentColor"/><circle cx="20" cy="14" r="2.2" fill="currentColor"/></svg>',
 };
 
 const SIDEBAR_LABELS: Record<SidebarViewId, string> = {
@@ -25,31 +39,25 @@ const SIDEBAR_LABELS: Record<SidebarViewId, string> = {
   settings: 'Enhanced',
 };
 
-const SIDEBAR_TITLES: Record<SidebarViewId, string> = {
-  offline: 'Offline Library & Downloads',
-  party: 'Watch Party',
-  settings: 'Stremio Enhanced Settings (Ctrl+Shift+E)',
-};
-
 function ensureSidebarStyles(): void {
   if (document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
+    /* Preserve Stremio's native cloned nav button geometry, rounded hover card, and spacing */
     [data-se-sidebar-btn] {
       position: relative !important;
       appearance: none;
       border: none;
-      border-radius: 0 !important;
-      box-shadow: none;
       background: transparent;
       cursor: pointer;
       user-select: none;
       text-decoration: none;
       outline: none;
+      font-family: inherit;
     }
     [data-se-sidebar-btn]:focus-visible {
-      outline: 2px solid #f59e0b !important;
+      outline: 2px solid var(--se-stremio-accent, #f3c969) !important;
       outline-offset: -2px;
     }
     [data-se-sidebar-btn] .se-sb-icon-wrap {
@@ -61,32 +69,38 @@ function ensureSidebarStyles(): void {
       height: 24px;
       flex-shrink: 0;
     }
-    [data-se-sidebar-btn] .se-sb-icon-wrap svg {
+    [data-se-sidebar-btn] .se-sb-svg {
       width: 22px;
       height: 22px;
-      opacity: 0.72;
       transition: opacity 150ms cubic-bezier(0.16, 1, 0.3, 1), color 150ms cubic-bezier(0.16, 1, 0.3, 1), transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
     }
-    [data-se-sidebar-btn]:hover .se-sb-icon-wrap svg,
-    [data-se-sidebar-btn][data-se-active="true"] .se-sb-icon-wrap svg {
+    [data-se-sidebar-btn] .se-sb-svg-outline {
+      display: block;
+      opacity: 0.7;
+    }
+    [data-se-sidebar-btn] .se-sb-svg-filled {
+      display: none;
+    }
+    [data-se-sidebar-btn]:hover .se-sb-svg-outline {
       opacity: 1;
     }
-    [data-se-sidebar-btn][data-se-active="true"] {
-      color: #ffffff !important;
-      background: rgba(245, 158, 11, 0.12) !important;
+    /* Match Stremio Web v5 native active state: accent-colored filled icon ONLY (no box, no left bar) */
+    [data-se-sidebar-btn][data-se-active="true"] .se-sb-svg-outline {
+      display: none;
     }
-    [data-se-sidebar-btn][data-se-active="true"] .se-sb-icon-wrap svg {
-      color: #f59e0b;
+    [data-se-sidebar-btn][data-se-active="true"] .se-sb-svg-filled {
+      display: block;
+      opacity: 1;
+      color: var(--se-stremio-accent, #f3c969) !important;
     }
-    [data-se-sidebar-btn][data-se-active="true"]::before {
-      content: '';
-      position: absolute;
-      left: 0;
-      top: 18%;
-      bottom: 18%;
-      width: 3px;
-      border-radius: 0 3px 3px 0;
-      background: #f59e0b;
+    /* Keep hover labels crisp and untruncated (e.g. "Enhanced" never clips to "Enhanc...") */
+    [data-se-sidebar-btn] [data-se-sb-label] {
+      max-width: 100%;
+      white-space: nowrap;
+      overflow: visible;
+      text-overflow: clip;
+      font-size: 11px;
+      line-height: 1.2;
     }
     [data-se-sidebar-btn] .se-sb-badge {
       position: absolute;
@@ -96,8 +110,8 @@ function ensureSidebarStyles(): void {
       height: 16px;
       padding: 0 4px;
       border-radius: 999px;
-      background: #f59e0b;
-      color: #111318;
+      background: var(--se-stremio-accent, #f3c969);
+      color: var(--se-stremio-accent-ink, #141414);
       font-family: 'JetBrains Mono', ui-monospace, monospace;
       font-size: 10px;
       font-weight: 700;
@@ -116,32 +130,48 @@ function ensureSidebarStyles(): void {
       color: #07130b;
     }
     [data-se-sidebar-btn] .se-sb-badge.connecting {
-      background: #f59e0b;
-      color: #111318;
+      background: var(--se-stremio-accent, #f3c969);
+      color: var(--se-stremio-accent-ink, #141414);
     }
-    /* When an Enhanced full-page view is active, dim Stremio's selected native tab indicator */
-    [data-se-nav-override="true"] a[class*="selected"],
-    [data-se-nav-override="true"] button[class*="selected"] {
-      opacity: 0.62;
+    /* While an Enhanced full-page view is active, neutralize Stremio's native selected accent icon */
+    [data-se-nav-override="true"] a[class*="selected"]:not([data-se-sidebar-btn]),
+    [data-se-nav-override="true"] button[class*="selected"]:not([data-se-sidebar-btn]) {
+      color: rgba(255, 255, 255, 0.56) !important;
     }
-    /* Fallback styling if Stremio's nav classes ever change */
+    [data-se-nav-override="true"] a[class*="selected"]:not([data-se-sidebar-btn]) svg,
+    [data-se-nav-override="true"] button[class*="selected"]:not([data-se-sidebar-btn]) svg {
+      filter: grayscale(1) brightness(0.75);
+      opacity: 0.65;
+    }
+    /* Native-replica fallback if Stremio Web changes its CSS module class names */
     [data-se-sidebar-btn].se-sb-fallback {
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 5px;
-      width: 100%;
-      min-height: 62px;
-      padding: 10px 6px;
+      gap: 4px;
+      width: 58px;
+      height: 58px;
+      margin: 4px auto;
+      padding: 6px 4px;
+      border-radius: 12px;
       color: rgba(255, 255, 255, 0.72);
-      font-size: 11px;
-      font-weight: 600;
-      font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+      transition: background 140ms ease, color 140ms ease;
+    }
+    [data-se-sidebar-btn].se-sb-fallback [data-se-sb-label] {
+      opacity: 0;
+      height: 0;
+      overflow: hidden;
+      transition: opacity 140ms ease;
     }
     [data-se-sidebar-btn].se-sb-fallback:hover {
       color: #ffffff;
-      background: rgba(255, 255, 255, 0.06);
+      background: rgba(255, 255, 255, 0.08);
+    }
+    [data-se-sidebar-btn].se-sb-fallback:hover [data-se-sb-label] {
+      opacity: 1;
+      height: auto;
+      overflow: visible;
     }
   `;
   document.head?.appendChild(style);
@@ -154,7 +184,7 @@ function ensureSidebarStyles(): void {
  * - **Enhanced** right below **Settings** (bottom of the rail)
  *
  * Clones Stremio's own live CSS module classes from the native Library nav item so
- * spacing, icon alignment, hover feel, and custom themes match 1:1.
+ * rounded hover cards, spacing, icon alignment, and custom themes match Stremio 1:1.
  */
 export class SidebarNavInjector {
   private observer: MutationObserver | null = null;
@@ -261,7 +291,6 @@ export class SidebarNavInjector {
         return el;
       }
     }
-    // Fallback: locate via Stremio's native Library link inside a left-side vertical nav
     const libLink = document.querySelector<HTMLElement>('a[href="#/library"], a[href^="#/library?"]');
     if (libLink && libLink.parentElement) {
       const parent = libLink.parentElement;
@@ -299,9 +328,10 @@ export class SidebarNavInjector {
   private extractTemplateClasses(sampleItem: HTMLElement | null): {
     btnClass: string;
     labelClass: string;
+    iconClass: string;
   } {
     if (!sampleItem) {
-      return { btnClass: 'se-sb-fallback', labelClass: '' };
+      return { btnClass: 'se-sb-fallback', labelClass: '', iconClass: '' };
     }
     const cleanBtnClasses = Array.from(sampleItem.classList)
       .filter((c) => !/selected|active/i.test(c))
@@ -312,15 +342,22 @@ export class SidebarNavInjector {
           .filter((c) => !/selected|active/i.test(c))
           .join(' ')
       : '';
+    const iconEl = sampleItem.querySelector<HTMLElement>('[class*="icon"]');
+    const cleanIconClasses = iconEl
+      ? Array.from(iconEl.classList)
+          .filter((c) => !/selected|active/i.test(c))
+          .join(' ')
+      : '';
     return {
       btnClass: cleanBtnClasses || 'se-sb-fallback',
       labelClass: cleanLabelClasses,
+      iconClass: cleanIconClasses,
     };
   }
 
   private buildSidebarButton(
     id: SidebarViewId,
-    template: { btnClass: string; labelClass: string },
+    template: { btnClass: string; labelClass: string; iconClass: string },
   ): HTMLButtonElement {
     const existing = this.buttons.get(id);
     if (existing) {
@@ -333,12 +370,16 @@ export class SidebarNavInjector {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.dataset.seSidebarBtn = id;
-    btn.title = SIDEBAR_TITLES[id];
-    btn.setAttribute('aria-label', SIDEBAR_TITLES[id]);
+    btn.title = SIDEBAR_LABELS[id];
+    btn.setAttribute('aria-label', SIDEBAR_LABELS[id]);
     btn.className = template.btnClass;
+    const iconWrapClass = template.iconClass
+      ? `se-sb-icon-wrap ${template.iconClass}`
+      : 'se-sb-icon-wrap';
     btn.innerHTML = `
-      <span class="se-sb-icon-wrap">
-        ${SIDEBAR_ICONS[id]}
+      <span class="${iconWrapClass}">
+        ${SIDEBAR_ICONS_OUTLINE[id]}
+        ${SIDEBAR_ICONS_FILLED[id]}
         <span class="se-sb-badge" data-se-sb-badge></span>
       </span>
       <div ${template.labelClass ? `class="${template.labelClass}"` : ''} data-se-sb-label>${SIDEBAR_LABELS[id]}</div>
@@ -386,7 +427,6 @@ export class SidebarNavInjector {
     const partyBtn = this.buildSidebarButton('party', template);
     const enhancedBtn = this.buildSidebarButton('settings', template);
 
-    // 1. Place Offline directly underneath Library
     if (libraryItem && libraryItem.parentElement === navBar) {
       if (libraryItem.nextElementSibling !== offlineBtn) {
         libraryItem.insertAdjacentElement('afterend', offlineBtn);
@@ -395,12 +435,10 @@ export class SidebarNavInjector {
       navBar.appendChild(offlineBtn);
     }
 
-    // 2. Place Party directly underneath Offline
     if (offlineBtn.nextElementSibling !== partyBtn) {
       offlineBtn.insertAdjacentElement('afterend', partyBtn);
     }
 
-    // 3. Place Enhanced right next to Settings (at the bottom of the rail)
     if (settingsItem && settingsItem.parentElement === navBar) {
       if (settingsItem.nextElementSibling !== enhancedBtn) {
         settingsItem.insertAdjacentElement('afterend', enhancedBtn);

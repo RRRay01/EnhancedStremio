@@ -4,6 +4,7 @@ import {
   formatEpisodeTag,
   formatStorageBytes,
   type OfflineFilterMode,
+  type OfflineSeriesGroup,
 } from '../shared/offlineGrouping';
 import type { DownloadItem, DownloadListResponse } from '../shared/types';
 import { escapeHtml, SE_ICONS } from './uiTheme';
@@ -14,11 +15,13 @@ export interface OfflineLibraryViewState {
   playError: string;
   searchQuery: string;
   filter: OfflineFilterMode;
+  selectedSeriesKey: string | null;
 }
 
 export interface OfflineLibraryViewCallbacks {
   onSearchChanged: (query: string) => void;
   onFilterChanged: (filter: OfflineFilterMode) => void;
+  onSelectSeries: (seriesKey: string | null) => void;
   onChooseDirectory: () => void;
   onOpenFolder: () => void;
   onPlayItem: (id: string) => void;
@@ -29,32 +32,31 @@ export interface OfflineLibraryViewCallbacks {
   onDeleteDownload: (id: string) => void;
 }
 
-function renderPosterThumb(poster: string | undefined, title: string, isSeries: boolean): string {
+const POSTER_PLAY_ICON =
+  '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72L19 12 8 5.14z"/></svg>';
+
+function renderPosterArt(poster: string | undefined, title: string, isSeries: boolean): string {
   const icon = isSeries ? SE_ICONS.tv : SE_ICONS.film;
   if (poster) {
     return `
-      <div class="off-poster-wrap">
-        <img
-          class="off-poster-img"
-          src="${escapeHtml(poster)}"
-          alt="${escapeHtml(title)}"
-          referrerpolicy="no-referrer"
-          loading="lazy"
-          onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"
-        />
-        <div class="off-poster-fallback" style="display:none;" aria-hidden="true">
-          ${icon}
-          <span>${escapeHtml(title.slice(0, 28))}</span>
-        </div>
+      <img
+        class="st-poster-img"
+        src="${escapeHtml(poster)}"
+        alt="${escapeHtml(title)}"
+        referrerpolicy="no-referrer"
+        loading="lazy"
+        onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"
+      />
+      <div class="st-poster-fallback" style="display:none;" aria-hidden="true">
+        ${icon}
+        <span>${escapeHtml(title.slice(0, 36))}</span>
       </div>
     `;
   }
   return `
-    <div class="off-poster-wrap">
-      <div class="off-poster-fallback" aria-hidden="true">
-        ${icon}
-        <span>${escapeHtml(title.slice(0, 28))}</span>
-      </div>
+    <div class="st-poster-fallback" aria-hidden="true">
+      ${icon}
+      <span>${escapeHtml(title.slice(0, 36))}</span>
     </div>
   `;
 }
@@ -63,8 +65,8 @@ function renderActiveQueueSection(activeItems: DownloadItem[]): string {
   if (activeItems.length === 0) return '';
   return `
     <section class="off-block">
-      <div class="off-block-head">
-        <h3 class="off-block-title">Download Queue</h3>
+      <div class="st-group-head">
+        <h3 class="st-group-title">Download Queue</h3>
         <span class="off-block-meta se-tabular">${activeItems.length} item${activeItems.length === 1 ? '' : 's'}</span>
       </div>
       <div class="section">
@@ -140,6 +142,73 @@ function renderActiveQueueSection(activeItems: DownloadItem[]): string {
   `;
 }
 
+function renderSelectedSeriesDrawer(
+  group: OfflineSeriesGroup,
+  activeOfflineFilePath: string | null,
+): string {
+  const subNote =
+    group.subtitleCount > 0
+      ? `${group.subtitleCount} sub${group.subtitleCount === 1 ? '' : 's'}`
+      : '';
+  const metaLine = [
+    `${group.episodes.length} episode${group.episodes.length === 1 ? '' : 's'}`,
+    formatStorageBytes(group.totalBytes),
+    subNote,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return `
+    <section class="off-series-drawer" aria-label="${escapeHtml(group.title)} episodes">
+      <div class="off-series-drawer-head">
+        <div class="off-series-drawer-thumb">
+          ${renderPosterArt(group.poster, group.title, true)}
+        </div>
+        <div style="min-width:0; flex:1;">
+          <h3 class="off-series-drawer-title">${escapeHtml(group.title)}</h3>
+          <div class="page-meta se-tabular" style="margin-top:3px;">${escapeHtml(metaLine)}</div>
+        </div>
+        <button class="btn compact" type="button" data-off-close-series aria-label="Close episodes list">
+          ${SE_ICONS.close} Close
+        </button>
+      </div>
+      <div class="off-ep-list">
+        ${group.episodes
+          .map((ep) => {
+            const isPlaying = activeOfflineFilePath === ep.filePath;
+            const epTag = formatEpisodeTag(ep);
+            const epName = extractEpisodeDisplayName(ep, group.title);
+            const epSize = formatStorageBytes(Math.max(ep.bytesDownloaded || 0, ep.totalBytes || 0));
+            const epMeta = [
+              epSize,
+              ep.subtitlePaths.length > 0 ? `${ep.subtitlePaths.length} sub` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            return `
+              <div class="off-ep-row ${isPlaying ? 'playing' : ''}">
+                <div class="off-ep-info">
+                  <span class="off-ep-code se-mono">${escapeHtml(epTag || 'EP')}</span>
+                  <span class="off-ep-name" title="${escapeHtml(ep.title)}">${escapeHtml(epName)}</span>
+                  <span class="off-ep-size se-tabular">${escapeHtml(epMeta)}</span>
+                </div>
+                <div class="off-ep-actions">
+                  ${
+                    isPlaying
+                      ? `<button class="btn compact" type="button" data-dl-stop-offline="1">Stop</button>`
+                      : `<button class="btn compact primary" type="button" data-dl-play="${escapeHtml(ep.id)}">${SE_ICONS.play} Play</button>`
+                  }
+                  <button class="btn compact danger icon-only" type="button" data-dl-delete="${escapeHtml(ep.id)}" title="Delete episode" aria-label="Delete ${escapeHtml(ep.title)}">${SE_ICONS.trash}</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </section>
+  `;
+}
+
 export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): string {
   const vm = buildOfflineLibraryViewModel(
     state.downloads.items,
@@ -165,131 +234,107 @@ export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): 
     `;
   }
 
-  const seriesHtml =
-    vm.seriesGroups.length > 0
-      ? `
-        <section class="off-block">
-          <div class="off-block-head">
-            <h3 class="off-block-title">Series</h3>
-            <span class="off-block-meta se-tabular">${vm.seriesGroups.length} show${vm.seriesGroups.length === 1 ? '' : 's'}</span>
-          </div>
-          <div class="off-series-grid">
-            ${vm.seriesGroups
-              .map((group) => {
-                const subNote =
-                  group.subtitleCount > 0
-                    ? `${group.subtitleCount} sub${group.subtitleCount === 1 ? '' : 's'}`
-                    : '';
-                const metaLine = [
-                  `${group.episodes.length} episode${group.episodes.length === 1 ? '' : 's'}`,
-                  formatStorageBytes(group.totalBytes),
-                  subNote,
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
+  const selectedSeries = state.selectedSeriesKey
+    ? vm.seriesGroups.find((g) => g.key === state.selectedSeriesKey) ?? null
+    : null;
 
-                return `
-                  <article class="off-series-card">
-                    <div class="off-series-top">
-                      ${renderPosterThumb(group.poster, group.title, true)}
-                      <div class="off-series-meta">
-                        <h4 class="off-card-title" title="${escapeHtml(group.title)}">${escapeHtml(group.title)}</h4>
-                        <div class="off-card-sub se-tabular">${escapeHtml(metaLine)}</div>
-                      </div>
-                    </div>
-                    <div class="off-ep-list">
-                      ${group.episodes
-                        .map((ep) => {
-                          const isPlaying = state.activeOfflineFilePath === ep.filePath;
-                          const epTag = formatEpisodeTag(ep);
-                          const epName = extractEpisodeDisplayName(ep, group.title);
-                          const epSize = formatStorageBytes(
-                            Math.max(ep.bytesDownloaded || 0, ep.totalBytes || 0),
-                          );
-                          const epMeta = [
-                            epSize,
-                            ep.subtitlePaths.length > 0 ? `${ep.subtitlePaths.length} sub` : '',
-                          ]
-                            .filter(Boolean)
-                            .join(' · ');
-                          return `
-                            <div class="off-ep-row ${isPlaying ? 'playing' : ''}">
-                              <div class="off-ep-info">
-                                <span class="off-ep-code se-mono">${escapeHtml(epTag || 'EP')}</span>
-                                <span class="off-ep-name" title="${escapeHtml(ep.title)}">${escapeHtml(epName)}</span>
-                                <span class="off-ep-size se-tabular">${escapeHtml(epMeta)}</span>
-                              </div>
-                              <div class="off-ep-actions">
-                                ${
-                                  isPlaying
-                                    ? `<button class="btn compact" type="button" data-dl-stop-offline="1">Stop</button>`
-                                    : `<button class="btn compact primary" type="button" data-dl-play="${escapeHtml(ep.id)}">${SE_ICONS.play} Play</button>`
-                                }
-                                <button class="btn compact danger icon-only" type="button" data-dl-delete="${escapeHtml(ep.id)}" title="Delete episode" aria-label="Delete ${escapeHtml(ep.title)}">${SE_ICONS.trash}</button>
-                              </div>
-                            </div>
-                          `;
-                        })
-                        .join('')}
-                    </div>
-                  </article>
-                `;
-              })
-              .join('')}
-          </div>
-        </section>
-      `
+  // Build unified Stremio-style 2:3 poster cards (Series + Movies together, identical to Stremio's native Library grid)
+  const posterCards: string[] = [];
+
+  for (const group of vm.seriesGroups) {
+    const isSelected = selectedSeries?.key === group.key;
+    const isPlayingAny = group.episodes.some((ep) => ep.filePath === state.activeOfflineFilePath);
+    const firstEp = group.episodes[0];
+    const singleEp = group.episodes.length === 1;
+    const epBadge = `+${group.episodes.length}`;
+    const subLabel = `${group.episodes.length} ep${group.episodes.length === 1 ? '' : 's'} · ${formatStorageBytes(group.totalBytes)}`;
+
+    posterCards.push(`
+      <article class="st-poster-card ${isSelected || isPlayingAny ? 'selected' : ''}" data-off-series-card="${escapeHtml(group.key)}">
+        <div class="st-poster-frame">
+          ${renderPosterArt(group.poster, group.title, true)}
+          <span class="st-badge-check" title="Saved offline" aria-hidden="true">${SE_ICONS.check}</span>
+          <span class="st-badge-count se-tabular" title="${group.episodes.length} saved episodes">${escapeHtml(epBadge)}</span>
+          ${
+            singleEp && firstEp
+              ? `<button class="st-poster-delete" type="button" data-dl-delete="${escapeHtml(firstEp.id)}" title="Delete ${escapeHtml(group.title)}" aria-label="Delete ${escapeHtml(group.title)}">${SE_ICONS.trash}</button>`
+              : ''
+          }
+          <button
+            class="st-play-circle ${isPlayingAny ? 'playing' : ''}"
+            type="button"
+            ${
+              singleEp && firstEp && !isPlayingAny
+                ? `data-dl-play="${escapeHtml(firstEp.id)}" aria-label="Play ${escapeHtml(group.title)}"`
+                : isPlayingAny
+                  ? `data-dl-stop-offline="1" aria-label="Stop ${escapeHtml(group.title)}"`
+                  : `data-off-open-series="${escapeHtml(group.key)}" aria-label="View episodes for ${escapeHtml(group.title)}"`
+            }
+          >
+            ${isPlayingAny ? SE_ICONS.pause : POSTER_PLAY_ICON}
+          </button>
+          <div class="st-poster-progress"><div class="st-poster-progress-fill" style="width:${isPlayingAny ? '100' : '100'}%;"></div></div>
+        </div>
+        <button class="st-poster-title-btn" type="button" data-off-open-series="${escapeHtml(group.key)}" title="${escapeHtml(group.title)}">
+          <span class="st-poster-title">${escapeHtml(group.title)}</span>
+          <span class="st-poster-sub se-tabular">${escapeHtml(subLabel)}</span>
+        </button>
+      </article>
+    `);
+  }
+
+  for (const item of vm.movieItems) {
+    const isPlaying = state.activeOfflineFilePath === item.filePath;
+    const sizeText = formatStorageBytes(Math.max(item.bytesDownloaded || 0, item.totalBytes || 0));
+    const subLabel = [
+      sizeText,
+      item.subtitlePaths.length > 0 ? `${item.subtitlePaths.length} sub` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    posterCards.push(`
+      <article class="st-poster-card ${isPlaying ? 'selected' : ''}">
+        <div class="st-poster-frame">
+          ${renderPosterArt(item.poster, item.title, false)}
+          <span class="st-badge-check" title="Saved offline" aria-hidden="true">${SE_ICONS.check}</span>
+          <button class="st-poster-delete" type="button" data-dl-delete="${escapeHtml(item.id)}" title="Delete ${escapeHtml(item.title)}" aria-label="Delete ${escapeHtml(item.title)}">${SE_ICONS.trash}</button>
+          <button
+            class="st-play-circle ${isPlaying ? 'playing' : ''}"
+            type="button"
+            ${
+              isPlaying
+                ? `data-dl-stop-offline="1" aria-label="Stop ${escapeHtml(item.title)}"`
+                : `data-dl-play="${escapeHtml(item.id)}" aria-label="Play ${escapeHtml(item.title)}"`
+            }
+          >
+            ${isPlaying ? SE_ICONS.pause : POSTER_PLAY_ICON}
+          </button>
+          ${isPlaying ? '<div class="st-poster-progress"><div class="st-poster-progress-fill" style="width:100%;"></div></div>' : ''}
+        </div>
+        <button
+          class="st-poster-title-btn"
+          type="button"
+          ${isPlaying ? 'data-dl-stop-offline="1"' : `data-dl-play="${escapeHtml(item.id)}"`}
+          title="${escapeHtml(item.title)}"
+        >
+          <span class="st-poster-title">${escapeHtml(item.title)}</span>
+          <span class="st-poster-sub se-tabular">${escapeHtml(subLabel)}</span>
+        </button>
+      </article>
+    `);
+  }
+
+  const posterGridHtml =
+    posterCards.length > 0
+      ? `<div class="st-poster-grid">${posterCards.join('')}</div>`
       : '';
 
-  const moviesHtml =
-    vm.movieItems.length > 0
-      ? `
-        <section class="off-block">
-          <div class="off-block-head">
-            <h3 class="off-block-title">Movies &amp; Videos</h3>
-            <span class="off-block-meta se-tabular">${vm.movieItems.length} video${vm.movieItems.length === 1 ? '' : 's'}</span>
-          </div>
-          <div class="off-movie-grid">
-            ${vm.movieItems
-              .map((item) => {
-                const isPlaying = state.activeOfflineFilePath === item.filePath;
-                const sizeText = formatStorageBytes(
-                  Math.max(item.bytesDownloaded || 0, item.totalBytes || 0),
-                );
-                const metaText = [
-                  sizeText,
-                  item.subtitlePaths.length > 0
-                    ? `${item.subtitlePaths.length} sub${item.subtitlePaths.length === 1 ? '' : 's'}`
-                    : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ');
+  const drawerHtml = selectedSeries
+    ? renderSelectedSeriesDrawer(selectedSeries, state.activeOfflineFilePath)
+    : '';
 
-                return `
-                  <article class="off-movie-card ${isPlaying ? 'playing' : ''}">
-                    ${renderPosterThumb(item.poster, item.title, false)}
-                    <div class="off-movie-body">
-                      <h4 class="off-card-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h4>
-                      <div class="off-card-sub se-tabular">${escapeHtml(metaText)}</div>
-                      <div class="off-card-actions">
-                        ${
-                          isPlaying
-                            ? `<button class="btn compact" style="flex:1;" type="button" data-dl-stop-offline="1">Stop Offline</button>`
-                            : `<button class="btn compact primary" style="flex:1;" type="button" data-dl-play="${escapeHtml(item.id)}">${SE_ICONS.play} Play Offline</button>`
-                        }
-                        <button class="btn compact danger icon-only" type="button" data-dl-delete="${escapeHtml(item.id)}" title="Delete file" aria-label="Delete ${escapeHtml(item.title)}">${SE_ICONS.trash}</button>
-                      </div>
-                    </div>
-                  </article>
-                `;
-              })
-              .join('')}
-          </div>
-        </section>
-      `
-      : '';
-
-  return `${renderActiveQueueSection(vm.activeItems)}${seriesHtml}${moviesHtml}`;
+  return `${renderActiveQueueSection(vm.activeItems)}${drawerHtml}${posterGridHtml}`;
 }
 
 export function renderOfflineLibraryView(
@@ -298,56 +343,53 @@ export function renderOfflineLibraryView(
   callbacks: OfflineLibraryViewCallbacks,
 ): void {
   const vm = buildOfflineLibraryViewModel(state.downloads.items, '', 'all');
+  const queueTotal = state.downloads.items.filter(
+    (i) => i.status !== 'completed' && i.status !== 'cancelled',
+  ).length;
   const summaryParts = [
     `${vm.completedCount} saved`,
     formatStorageBytes(vm.totalStoredBytes),
     vm.activeCount > 0 ? `${vm.activeCount} downloading` : '',
+    state.downloads.directory || '',
   ].filter(Boolean);
 
   const filters: Array<{ id: OfflineFilterMode; label: string }> = [
     { id: 'all', label: `All (${vm.completedCount + vm.activeCount})` },
     { id: 'movies', label: `Movies (${vm.movieCount})` },
     { id: 'series', label: `Series (${vm.seriesCount})` },
-    { id: 'active', label: `Queue (${state.downloads.items.filter((i) => i.status !== 'completed' && i.status !== 'cancelled').length})` },
+    { id: 'active', label: `Queue (${queueTotal})` },
   ];
 
   container.innerHTML = `
-    <div class="page-shell">
-      <header class="page-head">
-        <div class="page-head-main">
-          <h2 class="page-title">Offline Library</h2>
-          <div class="page-meta se-tabular">${escapeHtml(summaryParts.join(' · '))}</div>
-        </div>
-        <div class="row-wrap">
-          <button class="btn" type="button" data-dl-choose-dir>${SE_ICONS.folder} Change Folder</button>
-          <button class="btn" type="button" data-dl-open-folder>Open Folder</button>
-        </div>
-      </header>
-
-      <div class="off-toolbar">
-        <div class="segmented" role="tablist" aria-label="Filter offline library">
+    <div class="st-library-shell">
+      <div class="st-filter-bar">
+        <div class="st-filter-tabs" role="tablist" aria-label="Filter offline library">
           ${filters
             .map(
               (f) =>
-                `<button class="seg-btn ${state.filter === f.id ? 'active' : ''}" type="button" data-off-filter="${f.id}">${escapeHtml(f.label)}</button>`,
+                `<button class="st-filter-pill ${state.filter === f.id ? 'active' : ''}" type="button" data-off-filter="${f.id}">${escapeHtml(f.label)}</button>`,
             )
             .join('')}
         </div>
-        <div class="off-search-wrap">
-          <span class="off-search-icon">${SE_ICONS.search}</span>
-          <input
-            class="input off-search-input"
-            type="search"
-            placeholder="Search saved movies or episodes..."
-            value="${escapeHtml(state.searchQuery)}"
-            data-off-search
-            aria-label="Search offline videos"
-          />
+        <div class="st-filter-right">
+          <div class="st-search-pill-wrap">
+            <span class="st-search-pill-icon">${SE_ICONS.search}</span>
+            <input
+              class="st-search-pill-input"
+              type="search"
+              placeholder="Search offline..."
+              value="${escapeHtml(state.searchQuery)}"
+              data-off-search
+              aria-label="Search offline videos"
+            />
+          </div>
+          <button class="btn compact" type="button" data-dl-choose-dir>${SE_ICONS.folder} Folder</button>
+          <button class="btn compact" type="button" data-dl-open-folder>Open</button>
         </div>
       </div>
 
-      <div class="off-dir-line se-mono" title="${escapeHtml(state.downloads.directory || 'Default Videos folder')}">
-        Saved in ${escapeHtml(state.downloads.directory || 'Default Videos folder')}
+      <div class="off-dir-line se-tabular" title="${escapeHtml(summaryParts.join(' · '))}">
+        ${escapeHtml(summaryParts.join(' · '))}
       </div>
 
       ${
@@ -385,13 +427,30 @@ export function renderOfflineLibraryView(
   contentEl?.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    if (target.closest('[data-off-close-series]')) {
+      callbacks.onSelectSeries(null);
+      return;
+    }
     if (target.closest('[data-dl-stop-offline]')) {
       callbacks.onStopOffline();
       return;
     }
+    const deleteBtn = target.closest<HTMLButtonElement>('[data-dl-delete]');
+    if (deleteBtn?.dataset.dlDelete) {
+      e.stopPropagation();
+      callbacks.onDeleteDownload(deleteBtn.dataset.dlDelete);
+      return;
+    }
     const playBtn = target.closest<HTMLButtonElement>('[data-dl-play]');
     if (playBtn?.dataset.dlPlay) {
+      e.stopPropagation();
       callbacks.onPlayItem(playBtn.dataset.dlPlay);
+      return;
+    }
+    const openSeriesBtn = target.closest<HTMLElement>('[data-off-open-series]');
+    if (openSeriesBtn?.dataset.offOpenSeries) {
+      const key = openSeriesBtn.dataset.offOpenSeries;
+      callbacks.onSelectSeries(state.selectedSeriesKey === key ? null : key);
       return;
     }
     const pauseBtn = target.closest<HTMLButtonElement>('[data-dl-pause]');
@@ -407,11 +466,6 @@ export function renderOfflineLibraryView(
     const cancelBtn = target.closest<HTMLButtonElement>('[data-dl-cancel]');
     if (cancelBtn?.dataset.dlCancel) {
       callbacks.onCancelDownload(cancelBtn.dataset.dlCancel);
-      return;
-    }
-    const deleteBtn = target.closest<HTMLButtonElement>('[data-dl-delete]');
-    if (deleteBtn?.dataset.dlDelete) {
-      callbacks.onDeleteDownload(deleteBtn.dataset.dlDelete);
     }
   });
 }

@@ -39,54 +39,130 @@ function renderPreviewHtml(): string {
     <title>Stremio Enhanced — UI Preview</title>
     <link rel="icon" type="image/png" href="/icon.png" />
     <style>
+      :root {
+        --primary-background-color: #0c1f1c;
+        --primary-accent-color: #f3c969;
+        --secondary-accent-color: #e0434e;
+      }
+      :root[data-demo-theme="default"] {
+        --primary-background-color: #0c0b11;
+        --primary-accent-color: #7b5bf5;
+        --secondary-accent-color: #22b365;
+      }
       *, *::before, *::after { box-sizing: border-box; }
       html, body {
         margin: 0;
         padding: 0;
         min-height: 100vh;
-        background: #0b0d12;
-        color: #f4f6fa;
-        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+        background: var(--primary-background-color);
+        color: #ffffff;
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
         -webkit-font-smoothing: antialiased;
+        transition: background 180ms ease;
       }
       .preview-shell {
         display: flex;
         min-height: 100vh;
       }
-      .vertical-nav-bar-demo {
+      .horizontal-nav-bar-demo {
         position: fixed;
         top: 0;
         left: 0;
+        right: 0;
+        height: 70px;
+        background: var(--primary-background-color);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 24px 0 24px;
+        z-index: 30;
+        transition: background 180ms ease;
+      }
+      .top-brand-logo {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        background: linear-gradient(135deg, #7b5bf5, #4f46e5);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: #ffffff;
+        font-weight: 800;
+        font-size: 16px;
+        flex-shrink: 0;
+      }
+      .top-search-pill {
+        width: 336px;
+        max-width: 44vw;
+        height: 42px;
+        border-radius: 9999px;
+        background: rgba(255, 255, 255, 0.09);
+        color: rgba(255, 255, 255, 0.56);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 18px;
+        font-size: 13.5px;
+      }
+      .top-right-actions {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      .top-avatar {
+        width: 32px;
+        height: 32px;
+        border-radius: 50%;
+        background: rgba(255, 255, 255, 0.14);
+        border: 2px solid var(--primary-accent-color);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 12px;
+        font-weight: 700;
+        color: #ffffff;
+      }
+      .vertical-nav-bar-demo {
+        position: fixed;
+        top: 70px;
+        left: 0;
         bottom: 0;
         width: 82px;
-        background: #0e1017;
-        border-right: 1px solid rgba(255, 255, 255, 0.08);
+        background: var(--primary-background-color);
         display: flex;
         flex-direction: column;
         align-items: center;
-        padding: 16px 0;
-        gap: 2px;
-        z-index: 10;
+        padding: 8px 0 18px;
+        gap: 6px;
+        z-index: 20;
+        transition: background 180ms ease;
       }
       .nav-tab-button-demo {
-        width: 100%;
-        min-height: 62px;
-        padding: 10px 6px;
+        width: 62px;
+        min-height: 58px;
+        padding: 8px 4px;
+        border-radius: 12px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 5px;
-        color: rgba(255, 255, 255, 0.68);
+        gap: 4px;
+        color: rgba(255, 255, 255, 0.56);
         text-decoration: none;
         font-size: 11px;
-        font-weight: 600;
+        font-weight: 500;
         transition: background 140ms ease, color 140ms ease;
       }
-      .nav-tab-button-demo:hover,
-      .nav-tab-button-demo.selected-demo {
+      .nav-tab-button-demo:hover {
         color: #ffffff;
-        background: rgba(255, 255, 255, 0.06);
+        background: rgba(255, 255, 255, 0.08);
+      }
+      .nav-tab-button-demo.selected-demo {
+        color: var(--primary-accent-color);
+        background: transparent;
+      }
+      .nav-tab-button-demo.selected-demo:hover {
+        background: rgba(255, 255, 255, 0.08);
       }
       .nav-tab-button-demo svg {
         width: 22px;
@@ -94,33 +170,40 @@ function renderPreviewHtml(): string {
       }
       .nav-tab-label-demo {
         font-size: 11px;
-        line-height: 1.2;
+        line-height: 1.15;
+        opacity: 0;
+        max-height: 0;
+        overflow: hidden;
+        transition: opacity 140ms ease, max-height 140ms ease;
+      }
+      .nav-tab-button-demo:hover .nav-tab-label-demo {
+        opacity: 1;
+        max-height: 16px;
       }
       .stage {
         flex: 1;
         min-height: 100vh;
         margin-left: 82px;
+        margin-top: 70px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        padding: 72px 24px 160px;
-        background:
-          radial-gradient(ellipse 70% 50% at 50% 0%, rgba(245, 158, 11, 0.06), transparent 65%),
-          #0b0d12;
+        padding: 40px 24px 120px;
+        background: var(--primary-background-color);
+        transition: background 180ms ease;
       }
       .card {
         width: 100%;
         max-width: 680px;
-        background: #12161f;
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.055);
+        border: none;
+        border-radius: 16px;
         padding: 24px 26px;
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
       }
       h1 {
         margin: 0 0 6px;
-        font-size: 20px;
+        font-size: 22px;
         font-weight: 700;
         letter-spacing: -0.02em;
       }
@@ -128,14 +211,14 @@ function renderPreviewHtml(): string {
         margin: 0 0 18px;
         font-size: 13.5px;
         line-height: 1.55;
-        color: #9aa4b6;
+        color: rgba(255, 255, 255, 0.65);
       }
       .section-label {
         font-size: 11px;
         font-weight: 700;
-        letter-spacing: 0.06em;
+        letter-spacing: 0.07em;
         text-transform: uppercase;
-        color: #687387;
+        color: rgba(255, 255, 255, 0.45);
         margin: 18px 0 10px;
       }
       .btn-row {
@@ -144,77 +227,92 @@ function renderPreviewHtml(): string {
         gap: 8px;
       }
       button {
-        height: 34px;
-        padding: 0 13px;
-        border-radius: 8px;
-        border: 1px solid rgba(255, 255, 255, 0.14);
-        background: #181d29;
-        color: #f4f6fa;
+        height: 36px;
+        padding: 0 16px;
+        border-radius: 9999px;
+        border: none;
+        background: rgba(255, 255, 255, 0.09);
+        color: #ffffff;
         font-size: 12.5px;
         font-weight: 600;
         cursor: pointer;
-        transition: background 140ms ease, border-color 140ms ease;
+        transition: background 140ms ease, filter 140ms ease;
       }
       button:hover {
-        background: #202737;
-        border-color: rgba(255, 255, 255, 0.24);
+        background: rgba(255, 255, 255, 0.15);
       }
       button.primary {
-        background: #f59e0b;
-        border-color: #f59e0b;
-        color: #110c02;
+        background: var(--primary-accent-color);
+        color: #14120c;
         font-weight: 700;
       }
       button.primary:hover {
-        background: #fbbf24;
-        border-color: #fbbf24;
+        filter: brightness(1.06);
       }
       .status-line {
         margin-top: 18px;
         padding-top: 14px;
         border-top: 1px solid rgba(255, 255, 255, 0.08);
         font-size: 12px;
-        color: #9aa4b6;
+        color: rgba(255, 255, 255, 0.56);
         font-variant-numeric: tabular-nums;
       }
     </style>
   </head>
   <body>
+    <header class="horizontal-nav-bar-demo" aria-label="Stremio Top Bar">
+      <div class="top-brand-logo" title="Stremio">S</div>
+      <div class="top-search-pill">
+        <span>Search or paste link</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
+      </div>
+      <div class="top-right-actions">
+        <div class="top-avatar" title="Master Profile">M</div>
+      </div>
+    </header>
     <div class="preview-shell">
       <nav class="vertical-nav-bar-demo" aria-label="Stremio Navigation">
         <a class="nav-tab-button-demo selected-demo" href="#/" title="Board">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1v-9.5z"/></svg>
           <div class="nav-tab-label-demo">Board</div>
         </a>
         <a class="nav-tab-button-demo" href="#/discover" title="Discover">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>
           <div class="nav-tab-label-demo">Discover</div>
         </a>
         <a class="nav-tab-button-demo" href="#/library" title="Library">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
           <div class="nav-tab-label-demo">Library</div>
         </a>
+        <a class="nav-tab-button-demo" href="#/calendar" title="Calendar">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg>
+          <div class="nav-tab-label-demo">Calendar</div>
+        </a>
         <a class="nav-tab-button-demo" href="#/addons" title="Addons">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           <div class="nav-tab-label-demo">Addons</div>
         </a>
         <a class="nav-tab-button-demo" href="#/settings" title="Settings">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <div class="nav-tab-label-demo">Settings</div>
         </a>
       </nav>
       <main class="stage">
         <div class="card">
-          <h1>Stremio Enhanced — Electron Overlay Preview</h1>
+          <h1>Stremio Enhanced — UI Preview</h1>
           <p>
-            Live preview harness mounting your compiled Electron renderer bundle
-            (<code>dist/renderer.iife.js</code>). Use the injected left sidebar buttons
-            (<strong>Offline</strong>, <strong>Party</strong>, <strong>Enhanced</strong>) or the controls below.
+            Simulates Stremio Web v5 with persistent top bar, rounded-hover left sidebar, and live theme synchronization.
+            Use the injected sidebar buttons (<strong>Offline</strong>, <strong>Party</strong>, <strong>Enhanced</strong>) or controls below.
           </p>
+
+          <div class="section-label">Stremio Theme Sync</div>
+          <div class="btn-row">
+            <button type="button" class="primary" id="btn-toggle-theme">Theme: Default (Christmas)</button>
+          </div>
 
           <div class="section-label">Route &amp; Overlay Scenarios</div>
           <div class="btn-row">
-            <button type="button" class="primary" id="btn-open-panel">Open Enhanced Settings</button>
+            <button type="button" id="btn-open-panel">Open Enhanced Settings</button>
             <button type="button" id="btn-scene-home">Home Route</button>
             <button type="button" id="btn-scene-detail">Detail (Stream Picker + More Like This)</button>
             <button type="button" id="btn-scene-intro">Player (Intro Skip Overlay)</button>
@@ -357,9 +455,39 @@ function renderPreviewHtml(): string {
           ],
         };
 
+        function makePosterDataUri(title, c1, c2, badge) {
+          var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="480" viewBox="0 0 320 480">'
+            + '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+            + '<stop offset="0%" stop-color="' + c1 + '"/><stop offset="100%" stop-color="' + c2 + '"/>'
+            + '</linearGradient></defs>'
+            + '<rect width="320" height="480" fill="url(#g)"/>'
+            + '<circle cx="260" cy="95" r="110" fill="rgba(255,255,255,0.08)"/>'
+            + '<circle cx="60" cy="390" r="130" fill="rgba(0,0,0,0.22)"/>'
+            + '<text x="24" y="405" fill="rgba(255,255,255,0.92)" font-family="sans-serif" font-size="26" font-weight="800">' + title + '</text>'
+            + '<text x="24" y="436" fill="rgba(255,255,255,0.65)" font-family="sans-serif" font-size="13" font-weight="600">' + badge + '</text>'
+            + '</svg>';
+          return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+        }
+
         var downloads = {
           directory: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced',
           items: [
+            {
+              id: 'dl-0',
+              title: 'Stremio – Freedom to Stream',
+              type: 'series',
+              poster: makePosterDataUri('WITCH HAT', '#1c4d4a', '#0c2330', 'ANIME · 1080P'),
+              sourceUrl: 'https://example.invalid/wha13.mkv',
+              filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\WitchHat.S01E13.mkv',
+              fileName: '[Yameii] Witch Hat Atelier - S01E13 [English Dub 1080p].mkv',
+              subtitlePaths: ['WitchHat.S01E13.eng.ass'],
+              status: 'completed',
+              bytesDownloaded: 1490000000,
+              totalBytes: 1490000000,
+              speedBytesPerSec: 0,
+              createdAt: Date.now() - 1000000,
+              completedAt: Date.now() - 900000,
+            },
             {
               id: 'dl-1',
               title: 'Breaking Bad - S01E01 - Pilot',
@@ -367,6 +495,7 @@ function renderPreviewHtml(): string {
               type: 'series',
               season: 1,
               episode: 1,
+              poster: makePosterDataUri('BREAKING BAD', '#234a2f', '#0f1b13', 'SERIES · 1080P'),
               sourceUrl: 'https://example.invalid/s01e01.mkv',
               filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\S01E01.mkv',
               fileName: 'Breaking.Bad.S01E01.1080p.HEVC.mkv',
@@ -385,6 +514,7 @@ function renderPreviewHtml(): string {
               type: 'series',
               season: 1,
               episode: 2,
+              poster: makePosterDataUri('BREAKING BAD', '#234a2f', '#0f1b13', 'SERIES · 1080P'),
               sourceUrl: 'https://example.invalid/s01e02.mkv',
               filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\S01E02.mkv',
               fileName: 'Breaking.Bad.S01E02.1080p.HEVC.mkv',
@@ -401,6 +531,7 @@ function renderPreviewHtml(): string {
               title: 'Dune: Part Two',
               imdbId: 'tt15239678',
               type: 'movie',
+              poster: makePosterDataUri('DUNE: PART TWO', '#b45309', '#2b1307', '4K HDR · HEVC'),
               sourceUrl: 'https://example.invalid/dune2.mkv',
               filePath: 'C:\\\\Users\\\\Viewer\\\\Downloads\\\\StremioEnhanced\\\\Dune2.mkv',
               fileName: 'Dune.Part.Two.2024.2160p.HEVC.mkv',
@@ -692,6 +823,16 @@ function renderPreviewHtml(): string {
           }, 120);
         }
 
+        document.getElementById('btn-toggle-theme').addEventListener('click', function () {
+          var isDefault = document.documentElement.getAttribute('data-demo-theme') === 'default';
+          if (isDefault) {
+            document.documentElement.removeAttribute('data-demo-theme');
+            this.textContent = 'Theme: Default (Christmas)';
+          } else {
+            document.documentElement.setAttribute('data-demo-theme', 'default');
+            this.textContent = 'Theme: Default (Dark Purple)';
+          }
+        });
         document.getElementById('btn-open-panel').addEventListener('click', function () {
           window.dispatchEvent(new CustomEvent('se:toggle-panel'));
         });

@@ -193,4 +193,20 @@ describe('offlineGrouping', () => {
     expect(searchByFilename.movieItems.map((i) => i.id)).toEqual(['mov-1']);
     expect(searchByFilename.seriesGroups).toHaveLength(0);
   });
+
+  it('recovers clean series title and episode tag from fileName when title is generic Stremio page title', () => {
+    const genericItem = makeItem({
+      id: 'dl-generic',
+      title: 'Stremio – Freedom to Stream',
+      type: 'series',
+      fileName: '[Yameii] Witch Hat Atelier - S01E13 [English Dub 1080p].mkv',
+      season: undefined,
+      episode: undefined,
+    });
+
+    expect(isSeriesDownloadItem(genericItem)).toBe(true);
+    expect(extractOfflineSeriesTitle(genericItem)).toBe('Witch Hat Atelier');
+    expect(formatEpisodeTag(genericItem)).toBe('S01E13');
+    expect(extractEpisodeDisplayName(genericItem, 'Witch Hat Atelier')).toBe('Episode 13');
+  });
 });

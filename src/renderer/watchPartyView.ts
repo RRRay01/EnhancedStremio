@@ -111,60 +111,64 @@ export function renderWatchPartyView(
           </div>
         </header>
 
-        ${wp.error ? `<div class="notice" style="margin-bottom:16px;">${escapeHtml(wp.error)}</div>` : ''}
+        ${wp.error ? `<div class="notice" style="margin-bottom:20px;">${escapeHtml(wp.error)}</div>` : ''}
 
         <div class="wp-two-col">
-          <section class="section wp-card">
-            <div class="section-head">
-              <h3 class="section-title">Start a Watch Party</h3>
+          <div class="st-group">
+            <div class="st-group-head">
+              <h3 class="st-group-title">Start a Watch Party</h3>
               <span class="se-status ok">Host</span>
             </div>
-            <p class="section-meta" style="margin:0 0 16px;">
-              Create a private room with a 6-character code and shareable invite link. Everyone watches with their own addons while play, pause, seek, and episodes stay tightly synchronized.
-            </p>
-            <div style="display:flex; flex-direction:column; gap:12px; margin-bottom:16px;">
-              <label class="wp-field">
-                <span class="setting-label">Display Name</span>
-                <input class="input" type="text" placeholder="Your display name" value="${escapeHtml(state.defaultNickname)}" data-wp-nick />
-              </label>
-              <div class="setting-row" style="border-top:1px solid var(--se-border); padding:12px 0 4px;">
-                <div>
-                  <div class="setting-label">Host-Only Control</div>
-                  <div class="setting-hint">Restrict pause and seek to the host (can be toggled live)</div>
-                </div>
-                <label class="switch">
-                  <input type="checkbox" data-wp-host-only ${state.defaultHostOnly ? 'checked' : ''} />
-                  <span class="slider"></span>
+            <section class="section wp-card">
+              <p class="section-meta" style="margin:0 0 18px;">
+                Create a private room with a 6-character code and shareable invite link. Everyone watches with their own addons while play, pause, seek, and episodes stay tightly synchronized.
+              </p>
+              <div style="display:flex; flex-direction:column; gap:14px; margin-bottom:18px;">
+                <label class="wp-field">
+                  <span class="setting-label">Display Name</span>
+                  <input class="input" type="text" placeholder="Your display name" value="${escapeHtml(state.defaultNickname)}" data-wp-nick />
                 </label>
+                <div class="setting-row" style="padding:10px 0 4px;">
+                  <div>
+                    <div class="setting-label">Host-Only Control</div>
+                    <div class="setting-hint">Restrict pause and seek to the host (can be toggled live)</div>
+                  </div>
+                  <label class="switch">
+                    <input type="checkbox" data-wp-host-only ${state.defaultHostOnly ? 'checked' : ''} />
+                    <span class="slider"></span>
+                  </label>
+                </div>
               </div>
-            </div>
-            <button class="btn primary" style="width:100%;" type="button" data-wp-create ${state.busy ? 'disabled' : ''}>
-              ${SE_ICONS.users} ${state.busy ? 'Creating room...' : 'Start Watch Party'}
-            </button>
-          </section>
+              <button class="btn primary" style="width:100%;" type="button" data-wp-create ${state.busy ? 'disabled' : ''}>
+                ${SE_ICONS.users} ${state.busy ? 'Creating room...' : 'Start Watch Party'}
+              </button>
+            </section>
+          </div>
 
-          <section class="section wp-card">
-            <div class="section-head">
-              <h3 class="section-title">Join an Existing Room</h3>
+          <div class="st-group">
+            <div class="st-group-head">
+              <h3 class="st-group-title">Join an Existing Room</h3>
               <span class="se-status muted">Guest</span>
             </div>
-            <p class="section-meta" style="margin:0 0 16px;">
-              Paste a 6-character room code or <code>stremio-enhanced://party/...</code> invite link from your friend to jump straight into their stream.
-            </p>
-            <div style="display:flex; flex-direction:column; gap:12px;">
-              <input
-                class="input se-mono"
-                type="text"
-                placeholder="Room code (e.g. K7M-4NP) or invite link"
-                value="${escapeHtml(state.joinDraftCode)}"
-                data-wp-join-code
-                aria-label="Room code or invite link"
-              />
-              <button class="btn primary" style="width:100%;" type="button" data-wp-join ${state.busy ? 'disabled' : ''}>
-                ${state.busy ? 'Joining...' : 'Join Watch Party'}
-              </button>
-            </div>
-          </section>
+            <section class="section wp-card">
+              <p class="section-meta" style="margin:0 0 18px;">
+                Paste a 6-character room code or <code>stremio-enhanced://party/...</code> invite link from your friend to jump straight into their stream.
+              </p>
+              <div style="display:flex; flex-direction:column; gap:14px;">
+                <input
+                  class="input se-mono"
+                  type="text"
+                  placeholder="Room code (e.g. K7M-4NP) or invite link"
+                  value="${escapeHtml(state.joinDraftCode)}"
+                  data-wp-join-code
+                  aria-label="Room code or invite link"
+                />
+                <button class="btn primary" style="width:100%;" type="button" data-wp-join ${state.busy ? 'disabled' : ''}>
+                  ${state.busy ? 'Joining...' : 'Join Watch Party'}
+                </button>
+              </div>
+            </section>
+          </div>
         </div>
       </div>
     `;
@@ -240,60 +244,66 @@ export function renderWatchPartyView(
       </header>
 
       <div class="wp-two-col" data-wp-active-view data-wp-room="${escapeHtml(wp.roomCode || '')}" data-wp-remote="${escapeHtml(remoteSig)}">
-        <div style="display:flex; flex-direction:column; gap:16px; min-width:0;">
-          <section class="section">
-            <div class="section-head">
-              <h3 class="section-title">Active Room</h3>
+        <div style="display:flex; flex-direction:column; gap:22px; min-width:0;">
+          <div class="st-group">
+            <div class="st-group-head">
+              <h3 class="st-group-title">Active Room</h3>
               <span class="se-status muted">${wp.isHost ? 'Host' : 'Guest'}</span>
             </div>
-            <div class="room-code">${escapeHtml(wp.roomCode || '')}</div>
-            <div style="text-align:center; font-size:12px; color:var(--se-ok-text); min-height:18px; margin-bottom:10px;" data-wp-copy-feedback>${escapeHtml(state.copyFeedback)}</div>
-            <div class="row" style="margin-bottom:12px;">
-              <button class="btn primary" style="flex:1; min-width:0;" type="button" data-wp-copy-code>${SE_ICONS.copy} <span class="btn-truncate">Copy Code</span></button>
-              <button class="btn" style="flex:1; min-width:0;" type="button" data-wp-copy-link><span class="btn-truncate">Copy Invite Link</span></button>
-            </div>
-            ${
-              wp.isHost
-                ? `<div class="setting-row">
-                    <div>
-                      <div class="setting-label">Host-Only Control</div>
-                      <div class="setting-hint" data-wp-policy-hint>${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared control: anyone can pause or seek'}</div>
-                    </div>
-                    <label class="switch">
-                      <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
-                      <span class="slider"></span>
-                    </label>
-                  </div>`
-                : `<div class="section-meta" style="margin-bottom:8px;" data-wp-policy-hint>${wp.hostOnlyControl ? 'Host-only control is active.' : 'Shared control is active.'}</div>`
-            }
-            ${
-              wp.remotePlayback
-                ? `<button class="btn primary" style="width:100%; margin-top:10px;" type="button" data-wp-open-remote title="${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)}">
-                    ${SE_ICONS.play} <span class="btn-truncate">Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})</span>
-                  </button>`
-                : ''
-            }
-          </section>
+            <section class="section">
+              <div class="room-code">${escapeHtml(wp.roomCode || '')}</div>
+              <div style="text-align:center; font-size:12px; color:var(--se-ok-text); min-height:18px; margin-bottom:12px;" data-wp-copy-feedback>${escapeHtml(state.copyFeedback)}</div>
+              <div class="row" style="margin-bottom:14px;">
+                <button class="btn primary" style="flex:1; min-width:0;" type="button" data-wp-copy-code>${SE_ICONS.copy} <span class="btn-truncate">Copy Code</span></button>
+                <button class="btn" style="flex:1; min-width:0;" type="button" data-wp-copy-link><span class="btn-truncate">Copy Invite Link</span></button>
+              </div>
+              ${
+                wp.isHost
+                  ? `<div class="setting-row">
+                      <div>
+                        <div class="setting-label">Host-Only Control</div>
+                        <div class="setting-hint" data-wp-policy-hint>${wp.hostOnlyControl ? 'Only Host controls playback' : 'Shared control: anyone can pause or seek'}</div>
+                      </div>
+                      <label class="switch">
+                        <input type="checkbox" data-wp-toggle-host-only ${wp.hostOnlyControl ? 'checked' : ''} />
+                        <span class="slider"></span>
+                      </label>
+                    </div>`
+                  : `<div class="section-meta" style="margin-bottom:8px;" data-wp-policy-hint>${wp.hostOnlyControl ? 'Host-only control is active.' : 'Shared control is active.'}</div>`
+              }
+              ${
+                wp.remotePlayback
+                  ? `<button class="btn primary" style="width:100%; margin-top:12px;" type="button" data-wp-open-remote title="${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)}">
+                      ${SE_ICONS.play} <span class="btn-truncate">Watch With Party (${escapeHtml(wp.remotePlayback.title || wp.remotePlayback.imdbId)})</span>
+                    </button>`
+                  : ''
+              }
+            </section>
+          </div>
 
-          <section class="section">
-            <div class="section-head">
-              <h3 class="section-title" data-wp-members-count>Members (${wp.members.length})</h3>
+          <div class="st-group">
+            <div class="st-group-head">
+              <h3 class="st-group-title" data-wp-members-count>Members (${wp.members.length})</h3>
             </div>
-            <div class="divider-list" data-wp-members-list>${membersHtml}</div>
-          </section>
+            <section class="section">
+              <div class="divider-list" data-wp-members-list>${membersHtml}</div>
+            </section>
+          </div>
         </div>
 
-        <section class="section wp-chat-panel">
-          <div class="section-head">
-            <h3 class="section-title">Encrypted Chat</h3>
+        <div class="st-group">
+          <div class="st-group-head">
+            <h3 class="st-group-title">Encrypted Chat</h3>
             <span class="section-meta">AES-256-GCM</span>
           </div>
-          <div class="chat-scroll wp-chat-scroll-tall" data-wp-chat-scroll>${chatHtml}</div>
-          <form style="display:flex; gap:8px;" data-wp-chat-form>
-            <input class="input" type="text" placeholder="Write a message..." maxlength="240" data-wp-chat-input aria-label="Party chat message" />
-            <button class="btn primary" type="submit">Send</button>
-          </form>
-        </section>
+          <section class="section wp-chat-panel">
+            <div class="chat-scroll wp-chat-scroll-tall" data-wp-chat-scroll>${chatHtml}</div>
+            <form style="display:flex; gap:10px;" data-wp-chat-form>
+              <input class="input" type="text" placeholder="Write a message..." maxlength="240" data-wp-chat-input aria-label="Party chat message" />
+              <button class="btn primary" type="submit">Send</button>
+            </form>
+          </section>
+        </div>
       </div>
     </div>
   `;

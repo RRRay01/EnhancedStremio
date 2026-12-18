@@ -42,15 +42,38 @@ export function isSeriesDownloadItem(item: DownloadItem): boolean {
   return /\bS\d{1,2}E\d{1,2}\b/i.test(item.title);
 }
 
+const GENERIC_STREMIO_TITLE_RE = /^stremio(?:\s*[-–—:|]\s*freedom to stream)?$/i;
+
+function extractTitleFromFileName(fileName: string): string {
+  const withoutExt = fileName.replace(/\.[a-z0-9]{2,5}$/i, '');
+  const beforeEpisode = withoutExt
+    .replace(/[\s._-]+S\d{1,2}E\d{1,2}.*$/i, '')
+    .replace(/[\s._-]+(?:2160p|1080p|720p|480p|4k|webrip|web-dl|bluray|hevc|x265|x264).*$/i, '');
+  const cleaned = beforeEpisode
+    .replace(/^\[[^\]]+\]\s*/, '')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned;
+}
+
 /**
  * Strips trailing episode markers (e.g. " - S01E03", " S01E03") so episodes of the
- * same series collapse cleanly into a single show group.
+ * same series collapse cleanly into a single show group. Also recovers real titles
+ * when an older download saved the generic Stremio window title.
  */
 export function extractOfflineSeriesTitle(item: DownloadItem): string {
   const cleaned = item.title
     .replace(/\s*[-–:|]\s*S\d{1,2}E\d{1,2}.*$/i, '')
     .replace(/\s+S\d{1,2}E\d{1,2}.*$/i, '')
     .trim();
+  if (cleaned && !GENERIC_STREMIO_TITLE_RE.test(cleaned)) {
+    return cleaned;
+  }
+  const fromFile = extractTitleFromFileName(item.fileName || '');
+  if (fromFile && !GENERIC_STREMIO_TITLE_RE.test(fromFile)) {
+    return fromFile;
+  }
   return cleaned || item.title;
 }
 
@@ -58,7 +81,7 @@ export function formatEpisodeTag(item: DownloadItem): string {
   if (typeof item.season === 'number' && typeof item.episode === 'number') {
     return `S${String(item.season).padStart(2, '0')}E${String(item.episode).padStart(2, '0')}`;
   }
-  const match = item.title.match(/\b(S\d{1,2}E\d{1,2})\b/i);
+  const match = item.title.match(/\b(S\d{1,2}E\d{1,2})\b/i) ?? item.fileName?.match(/\b(S\d{1,2}E\d{1,2})\b/i);
   return match ? match[1].toUpperCase() : '';
 }
 
@@ -72,10 +95,16 @@ export function extractEpisodeDisplayName(item: DownloadItem, seriesTitle: strin
   if (escapedSeries) {
     label = label.replace(new RegExp(`^${escapedSeries}\\s*[-–:|]?\\s*`, 'i'), '').trim();
   }
-  label = label.replace(/^S\d{1,2}E\d{1,2}\s*[-–:|]?\s*/i, '').trim();
-  if (label) return label;
+  label = label
+    .replace(/^stremio\s*[-–—:|]\s*freedom to stream\s*[-–:|]?\s*/i, '')
+    .replace(/^S\d{1,2}E\d{1,2}\s*[-–:|]?\s*/i, '')
+    .trim();
+  if (label && !GENERIC_STREMIO_TITLE_RE.test(label)) return label;
   if (typeof item.episode === 'number') return `Episode ${item.episode}`;
-  return item.title;
+  const tag = formatEpisodeTag(item);
+  const epMatch = tag.match(/E(\d+)$/i);
+  if (epMatch) return `Episode ${Number(epMatch[1])}`;
+  return GENERIC_STREMIO_TITLE_RE.test(item.title.trim()) ? (item.fileName || seriesTitle) : item.title;
 }
 
 function getItemByteSize(item: DownloadItem): number {
