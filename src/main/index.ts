@@ -602,8 +602,10 @@ function registerIpcHandlers(
           await syncInjectedPlugins(mainWindow, extensionManager, false);
         }
       }
-      mainWindow?.webContents.send('se:extensions:changed', updatedList);
-      mainWindow?.webContents.send('se:settings:changed', settingsStore.get());
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('se:extensions:changed', updatedList);
+        mainWindow.webContents.send('se:settings:changed', settingsStore.get());
+      }
       return updatedList;
     },
   );
@@ -807,7 +809,10 @@ function registerIpcHandlers(
     (event, filePath: string, subtitlePaths?: string[]) => {
       assertMainWindowSender(event);
       const allowedDir = downloadService?.getDownloadDirectory();
-      return mpvController?.playLocalFile(filePath, subtitlePaths, allowedDir) ?? {
+      const resolveAllowed = downloadService
+        ? (p: string, exts: Set<string>) => downloadService!.resolveAllowedLocalPath(p, exts)
+        : undefined;
+      return mpvController?.playLocalFile(filePath, subtitlePaths, allowedDir, resolveAllowed) ?? {
         ok: false,
         error: 'Native libmpv is unavailable.',
       };
@@ -853,6 +858,16 @@ function registerIpcHandlers(
 
   ipcMain.handle('se:downloads:remove', (event, id: string, deleteFile?: boolean) => {
     assertMainWindowSender(event);
+    if (deleteFile && downloadService && mpvController) {
+      const targetItem = downloadService.getState().items.find((i) => i.id === id);
+      const pb = mpvController.getPlaybackState();
+      if (targetItem && pb.active && pb.isLocalFile && pb.path) {
+        const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+        if (norm(pb.path) === norm(targetItem.filePath)) {
+          mpvController.stopLocalFile();
+        }
+      }
+    }
     return downloadService?.removeDownload(id, Boolean(deleteFile)) ?? false;
   });
 
@@ -882,9 +897,11 @@ function registerIpcHandlers(
     const updated = settingsStore.update({
       downloads: { ...current.downloads, directory: chosen },
     });
-    mainWindow?.webContents.send('se:settings:changed', updated);
-    if (downloadService) {
-      mainWindow?.webContents.send('se:downloads:changed', downloadService.getState());
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('se:settings:changed', updated);
+      if (downloadService) {
+        mainWindow.webContents.send('se:downloads:changed', downloadService.getState());
+      }
     }
     return chosen;
   });
@@ -1562,8 +1579,9 @@ async function createMainWindow(
         hostWin.setFullScreen(false);
       }
     });
+    let hostClosing = false;
     win.on('closed', () => {
-      if (hostWin && !hostWin.isDestroyed()) {
+      if (!hostClosing && hostWin && !hostWin.isDestroyed()) {
         hostWin.close();
       }
     });
@@ -1577,6 +1595,8 @@ async function createMainWindow(
       }
     });
     hostWin.on('close', () => {
+      if (hostClosing) return;
+      hostClosing = true;
       saveWindowState(userDataDir, hostWin);
       mpvController?.dispose();
       if (!win.isDestroyed()) {
@@ -1794,12 +1814,14 @@ app.whenReady().then(async () => {
     },
   );
   recommendationService = new RecommendationService(userDataDir);
+  const ALLOWED_LOCAL_MEDIA_EXTS = new Set(['.mkv', '.mp4', '.webm', '.avi', '.mov', '.m4v']);
   subtitleSyncService = new SubtitleSyncService(
     () => {
       return mpvController?.getActiveMediaInfo() ?? { mediaUrl: null, hasEmbeddedSubs: false };
     },
     (type) => stremioDataService.getSubtitleAddonEndpoints(type),
     () => downloadService?.getDownloadDirectory() ?? '',
+    (filePath) => downloadService?.resolveAllowedLocalPath(filePath, ALLOWED_LOCAL_MEDIA_EXTS) ?? null,
   );
   watchPartyService = new WatchPartyService({
     onStateChanged: (state) => {
@@ -1862,7 +1884,9 @@ app.whenReady().then(async () => {
   stopWatchingExtensions = extensionManager.watch(async () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     await syncInjectedThemes(mainWindow, extensionManager);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     await syncInjectedPlugins(mainWindow, extensionManager, true);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.webContents.send('se:extensions:changed', extensionManager.listExtensions());
   });
 

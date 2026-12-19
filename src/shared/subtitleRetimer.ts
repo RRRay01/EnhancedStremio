@@ -218,15 +218,19 @@ export function computeNormalizedContentHash(cues: readonly SubtitleCueItem[]): 
   return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-export function applyTransformToTime(t: number, transform: SubtitleTransform): number {
+function applyTransformUnclamped(t: number, transform: SubtitleTransform): number {
   if (transform.mode === 'fps-fixed') {
-    return Math.max(0, t * transform.scale + transform.offsetSec);
+    return t * transform.scale + transform.offsetSec;
   }
   if (transform.mode === 'piecewise') {
     const shift = t < transform.splitSec ? transform.offsetBefore : transform.offsetAfter;
-    return Math.max(0, t + shift);
+    return t + shift;
   }
-  return Math.max(0, t + transform.offsetSec);
+  return t + transform.offsetSec;
+}
+
+export function applyTransformToTime(t: number, transform: SubtitleTransform): number {
+  return Math.max(0, applyTransformUnclamped(t, transform));
 }
 
 function formatVttTimestamp(sec: number): string {
@@ -245,13 +249,24 @@ export function buildRetimedVtt(
   cues: readonly SubtitleCueItem[],
   transform: SubtitleTransform,
 ): string {
-  const parts: string[] = ['WEBVTT', ''];
-  for (const cue of cues) {
-    const start = applyTransformToTime(cue.startSec, transform);
-    const rawEnd = applyTransformToTime(cue.endSec, transform);
+  const transformed: Array<{ start: number; end: number; text: string; idx: number }> = [];
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    const rawStart = applyTransformUnclamped(cue.startSec, transform);
+    const rawEnd = applyTransformUnclamped(cue.endSec, transform);
+    // Drop cues that end at or before t=0 instead of piling them at 00:00:00.000
+    if (rawEnd <= 0.02) continue;
+    const start = Math.max(0, rawStart);
     const end = Math.max(start + 0.1, rawEnd);
-    parts.push(`${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}`);
-    parts.push(cue.text);
+    transformed.push({ start, end, text: cue.text, idx: i });
+  }
+  // Ensure monotonic start order (required by WebVTT, especially on negative piecewise shifts)
+  transformed.sort((a, b) => (a.start !== b.start ? a.start - b.start : a.idx - b.idx));
+
+  const parts: string[] = ['WEBVTT', ''];
+  for (const item of transformed) {
+    parts.push(`${formatVttTimestamp(item.start)} --> ${formatVttTimestamp(item.end)}`);
+    parts.push(item.text);
     parts.push('');
   }
   return parts.join('\n');

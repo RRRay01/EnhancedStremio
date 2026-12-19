@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -13,7 +14,7 @@ import {
 import http from 'node:http';
 import https from 'node:https';
 import type { LookupFunction } from 'node:net';
-import { extname, join } from 'node:path';
+import { extname, join, relative, resolve } from 'node:path';
 import type {
   DownloadItem,
   DownloadListResponse,
@@ -167,6 +168,59 @@ export class DownloadService {
     return configured || this.defaultDownloadDir;
   }
 
+  /**
+   * Validates that a local media/subtitle file is either inside the current offline downloads
+   * directory OR is an exact canonical match to a registered DownloadItem (preserving playback
+   * of previously downloaded files even after the user changes `downloads.directory`).
+   */
+  resolveAllowedLocalPath(candidatePath: string, allowedExts: Set<string>): string | null {
+    if (!candidatePath || typeof candidatePath !== 'string' || /[\r\n\0]/.test(candidatePath)) {
+      return null;
+    }
+    const ext = extname(candidatePath).toLowerCase();
+    if (!allowedExts.has(ext)) return null;
+    let realTarget: string;
+    try {
+      if (!existsSync(candidatePath)) return null;
+      realTarget = realpathSync(candidatePath);
+    } catch {
+      return null;
+    }
+
+    const norm = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p);
+    const normTarget = norm(realTarget);
+
+    // 1. Check current downloads directory containment
+    try {
+      const dir = this.getDownloadDirectory();
+      if (dir && existsSync(dir)) {
+        const realDir = realpathSync(dir);
+        const rel = relative(norm(realDir), normTarget);
+        if (rel && !rel.startsWith('..') && !resolve(rel).startsWith('..')) {
+          return realTarget;
+        }
+      }
+    } catch {
+      // Fall through to registered item lookup
+    }
+
+    // 2. Check exact canonical match against registered DownloadItems (survives folder changes)
+    for (const item of this.items.values()) {
+      const registeredPaths = [item.filePath, ...item.subtitlePaths];
+      for (const regPath of registeredPaths) {
+        try {
+          if (!regPath || !existsSync(regPath)) continue;
+          if (norm(realpathSync(regPath)) === normTarget) {
+            return realTarget;
+          }
+        } catch {
+          // Ignore inaccessible registered path
+        }
+      }
+    }
+    return null;
+  }
+
   getState(): DownloadListResponse {
     const list = Array.from(this.items.values()).sort((a, b) => b.createdAt - a.createdAt);
     return {
@@ -208,14 +262,29 @@ export class DownloadService {
   }
 
   private saveManifest(): void {
+    const dir = join(this.manifestPath, '..');
+    const tmp = `${this.manifestPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+    const serialized = JSON.stringify(Array.from(this.items.values()), null, 2);
     try {
-      mkdirSync(join(this.manifestPath, '..'), { recursive: true });
-      const tmp = `${this.manifestPath}.tmp`;
-      const data = Array.from(this.items.values());
-      writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-      renameSync(tmp, this.manifestPath);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(tmp, serialized, 'utf8');
+      try {
+        renameSync(tmp, this.manifestPath);
+      } catch {
+        // Fallback on Windows Defender/indexer transient EPERM/EBUSY rename contention
+        writeFileSync(this.manifestPath, serialized, 'utf8');
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // Ignore temp cleanup failure
+        }
+      }
     } catch {
-      // Ignore write failures
+      try {
+        if (existsSync(tmp)) unlinkSync(tmp);
+      } catch {
+        // Ignore cleanup failure
+      }
     }
   }
 
@@ -240,11 +309,8 @@ export class DownloadService {
   async startDownload(request: DownloadStartRequest): Promise<DownloadItem> {
     let sourceUrl = '';
     if (request.streamUrl && /^https?:\/\//i.test(request.streamUrl)) {
-      const candidate =
-        this.localStreamProxy?.getCachedFinalUrl(request.streamUrl) ??
-        this.urlResolver?.getCachedFinalUrl(request.streamUrl) ??
-        request.streamUrl;
-      const validated = this.validateDownloadUrl(candidate, true);
+      // Persist the durable addon/resolver URL rather than an expiring signed CDN redirect
+      const validated = this.validateDownloadUrl(request.streamUrl, true);
       if (!validated) {
         throw new Error('Download URL is not an allowed HTTP(S) address.');
       }
@@ -258,11 +324,17 @@ export class DownloadService {
         typeof request.fileIdx === 'number' && Number.isInteger(request.fileIdx) && request.fileIdx >= 0
           ? request.fileIdx
           : 0;
+      const createAbort = new AbortController();
+      const createTimer = setTimeout(() => createAbort.abort(), 8_000);
       try {
-        const res = await fetch(`${SERVER_BASE_URL}/${hash}/create`);
+        const res = await fetch(`${SERVER_BASE_URL}/${hash}/create`, {
+          signal: createAbort.signal,
+        });
         await res.body?.cancel().catch(() => {});
       } catch {
         // Proceed anyway; server may already have torrent initialized
+      } finally {
+        clearTimeout(createTimer);
       }
       sourceUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
     } else {
@@ -455,14 +527,16 @@ export class DownloadService {
         }
       }
       if (!text) return;
+      const liveItem = this.items.get(item.id);
+      if (!liveItem || liveItem.status === 'cancelled') return;
       const isVtt = /^\s*WEBVTT/i.test(text);
       const isAss = /\[Script Info\]/i.test(text);
       const subExt = isAss ? '.ass' : isVtt ? '.vtt' : '.srt';
-      const baseNoExt = item.filePath.replace(/\.[^.]+$/, '');
+      const baseNoExt = liveItem.filePath.replace(/\.[^.]+$/, '');
       const subPath = `${baseNoExt}.${cleanLang}${subExt}`;
       writeFileSync(subPath, text, 'utf8');
-      if (!item.subtitlePaths.includes(subPath)) {
-        item.subtitlePaths.push(subPath);
+      if (!liveItem.subtitlePaths.includes(subPath)) {
+        liveItem.subtitlePaths.push(subPath);
         this.saveManifest();
         this.emit(true);
       }
@@ -678,7 +752,28 @@ export class DownloadService {
       }
       item.bytesDownloaded = existingBytes;
 
-      await this.streamToFile(item, item.sourceUrl, existingBytes, transfer, 0, true);
+      // Try a fresh cached CDN URL ephemerally to skip the 302 round-trip, falling back to durable item.sourceUrl if expired
+      const ephemeralCdn =
+        this.localStreamProxy?.getCachedFinalUrl(item.sourceUrl) ??
+        this.urlResolver?.getCachedFinalUrl(item.sourceUrl) ??
+        null;
+      const startUrl = ephemeralCdn && ephemeralCdn !== item.sourceUrl ? ephemeralCdn : item.sourceUrl;
+      try {
+        await this.streamToFile(item, startUrl, existingBytes, transfer, 0, true);
+      } catch (firstErr) {
+        if (
+          startUrl !== item.sourceUrl &&
+          !transfer.aborted &&
+          firstErr instanceof Error &&
+          /^HTTP (?:403|404|410)\b/.test(firstErr.message)
+        ) {
+          const freshBytes = existsSync(item.filePath) ? statSync(item.filePath).size : 0;
+          item.bytesDownloaded = freshBytes;
+          await this.streamToFile(item, item.sourceUrl, freshBytes, transfer, 0, true);
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (transfer.cancelRequested) {
         item.status = 'cancelled';
@@ -743,6 +838,7 @@ export class DownloadService {
       }
 
       let req: http.ClientRequest;
+      let activeStreamFinish: ((err?: Error) => void) | null = null;
       try {
         req = mod.request(
           parsed,
@@ -774,7 +870,7 @@ export class DownloadService {
               const cr = typeof res.headers['content-range'] === 'string' ? res.headers['content-range'] : '';
               const totalMatch = /bytes\s+\*\/(\d+)\s*$/i.exec(cr);
               const knownTotal = totalMatch ? Number(totalMatch[1]) : 0;
-              if (knownTotal > 0 && resumeFrom >= knownTotal) {
+              if (knownTotal > 0 && resumeFrom === knownTotal) {
                 item.totalBytes = knownTotal;
                 item.bytesDownloaded = knownTotal;
                 resolve();
@@ -809,35 +905,46 @@ export class DownloadService {
             transfer.outStream = outStream;
             let windowStart = Date.now();
             let windowBytes = 0;
+            let settling = false;
             let settled = false;
 
-            const finish = (err?: Error) => {
+            const finalizeSettle = (err?: Error) => {
               if (settled) return;
               settled = true;
               if (transfer.outStream === outStream) {
                 transfer.outStream = null;
               }
-              if (err) {
-                if (!outStream.destroyed) outStream.destroy();
-                reject(err);
-              } else {
-                resolve();
+              if (err) reject(err);
+              else resolve();
+            };
+
+            // Always close outStream cleanly before settling so Windows never holds a leaked file lock
+            const finish = (err?: Error) => {
+              if (settling) return;
+              settling = true;
+              try {
+                res.unpipe(outStream);
+              } catch {
+                // Ignore unpipe errors
+              }
+              if (outStream.closed || outStream.destroyed) {
+                finalizeSettle(err);
+                return;
+              }
+              const onClosed = () => finalizeSettle(err);
+              outStream.once('close', onClosed);
+              if (err || transfer.cancelRequested) {
+                outStream.destroy();
+              } else if (!outStream.writableEnded) {
+                outStream.end();
               }
             };
+            activeStreamFinish = finish;
 
             res.on('data', (chunk: Buffer) => {
               if (transfer.aborted) {
                 res.destroy();
-                if (!outStream.destroyed) {
-                  if (transfer.cancelRequested) {
-                    outStream.destroy();
-                    finish();
-                  } else {
-                    outStream.end(() => finish());
-                  }
-                } else {
-                  finish();
-                }
+                finish();
                 return;
               }
               item.bytesDownloaded += chunk.length;
@@ -862,7 +969,7 @@ export class DownloadService {
             });
 
             res.on('close', () => {
-              if (settled) return;
+              if (settling) return;
               if (transfer.aborted) {
                 finish();
               } else if (!res.complete) {
@@ -880,7 +987,7 @@ export class DownloadService {
               if (transfer.cancelRequested && transfer.deleteOnClose) {
                 this.deletePartialFile(item);
               }
-              if (!settled && transfer.aborted) {
+              if (!settling && transfer.aborted) {
                 finish();
               }
             });
@@ -916,8 +1023,13 @@ export class DownloadService {
         req.destroy(new Error('Download connection timed out'));
       });
       req.on('error', (err) => {
-        if (transfer.aborted) resolve();
-        else reject(err);
+        if (activeStreamFinish) {
+          activeStreamFinish(transfer.aborted ? undefined : err);
+        } else if (transfer.aborted) {
+          resolve();
+        } else {
+          reject(err);
+        }
       });
       req.end();
     });

@@ -163,7 +163,7 @@ export class WatchPartyUI {
     this.host = document.createElement('div');
     this.host.id = 'stremio-enhanced-watch-party';
     this.host.style.cssText =
-      'position:fixed;top:64px;right:20px;z-index:2147483643;pointer-events:none;';
+      'position:fixed;top:64px;right:20px;z-index:2147483647;pointer-events:none;';
 
     this.shadow = this.host.attachShadow({ mode: 'open' });
     this.shadow.innerHTML = `
@@ -388,8 +388,12 @@ export class WatchPartyUI {
 
     const stopKeyLeak = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        this.chatOpen = false;
-        this.render();
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.type === 'keydown' && this.chatOpen) {
+          this.chatOpen = false;
+          this.render();
+        }
         return;
       }
       e.stopPropagation();
@@ -425,6 +429,7 @@ export class WatchPartyUI {
     const prevMembersCount = this.state.members.length;
     this.state = next;
     if (next.status === 'idle') {
+      this.launchSeq++;
       this.chatOpen = false;
       this.lastBroadcastMediaKey = '';
       this.lastBroadcastPaused = null;
@@ -927,7 +932,7 @@ export class WatchPartyUI {
               }
               if (targetFile.length >= 8) {
                 const cand = normalizeMatchToken(decoded.filename || link.textContent || '');
-                if (cand.includes(targetFile) || targetFile.includes(cand)) {
+                if (cand.length >= 8 && (cand.includes(targetFile) || targetFile.includes(cand))) {
                   bestLink = link;
                   break;
                 }
@@ -958,6 +963,7 @@ export class WatchPartyUI {
       this.launchStuckTimer = null;
       if (mySeq !== this.launchSeq || this.state.status === 'idle') return;
       const snap = this.tracker.getSnapshot();
+      if (!snap.isPlayerRoute || snap.media?.imdbId !== pending.imdbId) return;
       // If Stremio Web is still stuck on the infinite loading spinner (--:--:--), fall back
       // to the detail page and let Stremio Web open a stream natively.
       if (snap.duration === 0 && snap.currentTime < 0.2) {
@@ -1045,7 +1051,7 @@ export class WatchPartyUI {
       // 3. Fallback: open detail page and auto-select the first matching stream link Stremio Web renders
       this.startDetailAutoClick(pending, detailHash, mySeq);
     } catch {
-      if (mySeq === this.launchSeq && window.location.hash !== detailHash) {
+      if (mySeq === this.launchSeq && this.state.status !== 'idle' && window.location.hash !== detailHash) {
         window.location.hash = detailHash;
       }
     } finally {
@@ -1204,7 +1210,8 @@ export class WatchPartyUI {
   }
 
   private render(): void {
-    if (this.state.status === 'idle') {
+    if (this.state.status !== 'connected' && this.state.status !== 'connecting') {
+      this.chatOpen = false;
       this.pillEl.classList.remove('visible');
       setOverlaySlotVar('--se-party-offset', '0px');
       return;
@@ -1244,6 +1251,7 @@ export class WatchPartyUI {
   }
 
   dispose(): void {
+    this.launchSeq++;
     document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     if (this.toastTimer !== null) window.clearTimeout(this.toastTimer);
     this.clearDetailAutoClick();

@@ -61,7 +61,9 @@ export class SubtitleFixer {
   private readonly capturedAddonSubtitles = new Map<string, SubtitleTrackCandidate>();
   private readonly capturedSubUrlById = new Map<string, string>();
   private externalSubDelaySec = 0;
+  private delayAppliedViaStremio = false;
   private hasRetimedMpvSub = false;
+  private mediaGeneration = 0;
   private onExternalSubtitleCaptured?: (text: string) => void;
   private onRequestAutoSync?: () => Promise<{ ok: boolean; label: string }>;
   private onRequestCycleNextSub?: () => void;
@@ -70,6 +72,7 @@ export class SubtitleFixer {
   private onSubtitleMenuRendered?: (menuRoot: Element) => void;
   private onSubtitleMenuClosed?: () => void;
   private lastSyncStatusLabel = '';
+  private lastSyncStatusColor = '#86efac';
   private sizeMenuSyncTimer: number | null = null;
   private sizeMenuRafId: number | null = null;
   private subMenuObserver: MutationObserver | null = null;
@@ -121,7 +124,13 @@ export class SubtitleFixer {
       window.TextTrack.prototype.addCue = function (cue: TextTrackCue) {
         if (cue instanceof window.VTTCue) {
           fixer.captureOriginalMetadata(cue);
-          fixer.captureAndShiftCueTime(cue);
+          if (
+            !fixer.delayAppliedViaStremio &&
+            fixer.externalSubDelaySec !== 0 &&
+            fixer.getActiveSelectedSubtitleInfo()?.kind !== 'embedded'
+          ) {
+            fixer.captureAndShiftCueTime(cue);
+          }
           if (fixer.enabled) {
             fixer.applyCleanLayout(cue, fixer.lastOffsetPercent);
           }
@@ -245,7 +254,10 @@ export class SubtitleFixer {
           fixer.activeAssWorker = this;
           fixer.lastRawAssContent = msg.subContent;
           window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
-          if (fixer.assFontSizePercent !== 100 || fixer.externalSubDelaySec !== 0) {
+          if (
+            fixer.assFontSizePercent !== 100 ||
+            (!fixer.delayAppliedViaStremio && fixer.externalSubDelaySec !== 0)
+          ) {
             forward({
               ...msg,
               subContent: fixer.transformAssContent(msg.subContent),
@@ -256,7 +268,10 @@ export class SubtitleFixer {
           fixer.activeAssWorker = this;
           fixer.lastRawAssContent = msg.content;
           window.setTimeout(() => fixer.syncNativeSizeMenuOverlay(), 80);
-          if (fixer.assFontSizePercent !== 100 || fixer.externalSubDelaySec !== 0) {
+          if (
+            fixer.assFontSizePercent !== 100 ||
+            (!fixer.delayAppliedViaStremio && fixer.externalSubDelaySec !== 0)
+          ) {
             forward({
               ...msg,
               content: fixer.transformAssContent(msg.content),
@@ -281,7 +296,7 @@ export class SubtitleFixer {
   private transformAssContent(raw: string): string {
     const scaled =
       this.assFontSizePercent !== 100 ? scaleAssFontSizes(raw, this.assFontSizePercent) : raw;
-    return this.externalSubDelaySec !== 0
+    return !this.delayAppliedViaStremio && this.externalSubDelaySec !== 0
       ? this.shiftAssContentTimestamps(scaled, this.externalSubDelaySec)
       : scaled;
   }
@@ -615,6 +630,10 @@ export class SubtitleFixer {
       select.addEventListener('change', (e) => {
         e.stopPropagation();
         const nextPreset = select.value as SubtitleStylePresetId;
+        this.settings = {
+          ...this.settings,
+          subtitles: { ...this.settings.subtitles, stylePreset: nextPreset },
+        };
         this.applyStylePresetCss(nextPreset);
         void this.bridge?.mpvSetSubtitleStylePreset(nextPreset);
         void this.bridge?.updateSettings({
@@ -626,7 +645,7 @@ export class SubtitleFixer {
       statusEl.className = 'se-inline-sync-status';
       Object.assign(statusEl.style, {
         fontSize: '11.5px',
-        color: '#86efac',
+        color: this.lastSyncStatusColor,
         display: this.lastSyncStatusLabel ? 'block' : 'none',
       });
       statusEl.textContent = this.lastSyncStatusLabel;
@@ -637,14 +656,17 @@ export class SubtitleFixer {
         if (!this.onRequestAutoSync) return;
         syncBtn.disabled = true;
         syncBtn.textContent = 'Syncing...';
+        this.lastSyncStatusLabel = 'Analyzing audio and subtitle cues...';
+        this.lastSyncStatusColor = '#fcd34d';
         statusEl.style.display = 'block';
-        statusEl.style.color = '#fcd34d';
-        statusEl.textContent = 'Analyzing audio and subtitle cues...';
+        statusEl.style.color = this.lastSyncStatusColor;
+        statusEl.textContent = this.lastSyncStatusLabel;
         void this.onRequestAutoSync()
           .then((res) => {
             this.lastSyncStatusLabel = res.label;
-            statusEl.textContent = res.label;
-            statusEl.style.color = res.ok ? '#86efac' : '#fca5a5';
+            this.lastSyncStatusColor = res.ok ? '#86efac' : '#fca5a5';
+            statusEl.textContent = this.lastSyncStatusLabel;
+            statusEl.style.color = this.lastSyncStatusColor;
           })
           .finally(() => {
             syncBtn.disabled = false;
@@ -690,6 +712,7 @@ export class SubtitleFixer {
     const statusEl = bar.querySelector<HTMLElement>('.se-inline-sync-status');
     if (statusEl) {
       statusEl.textContent = this.lastSyncStatusLabel;
+      statusEl.style.color = this.lastSyncStatusColor;
       statusEl.style.display = this.lastSyncStatusLabel ? 'block' : 'none';
     }
   }
@@ -891,16 +914,20 @@ export class SubtitleFixer {
   }
 
   resetForNewMedia(): void {
+    this.mediaGeneration++;
     this.invalidateVideoControllerCache();
     this.lastCapturedExternalSubText = null;
     this.lastCapturedExternalSubUrl = null;
     this.capturedAddonSubtitles.clear();
     this.capturedSubUrlById.clear();
     this.externalSubDelaySec = 0;
+    this.delayAppliedViaStremio = false;
+    this.hasRetimedMpvSub = false;
     this.applyDelayToStremioVideo(0);
     this.activeAssWorker = null;
     this.lastRawAssContent = null;
     this.lastSyncStatusLabel = '';
+    this.lastSyncStatusColor = '#86efac';
     this.removeFloatingSubToolbar();
   }
 
@@ -1133,6 +1160,9 @@ export class SubtitleFixer {
           // Non-fatal
         }
       }
+      if (applied) {
+        this.invalidateVideoControllerCache();
+      }
       return applied;
     }
 
@@ -1274,11 +1304,12 @@ export class SubtitleFixer {
    */
   setExternalSubtitleDelaySec(offsetSec: number): boolean {
     const clean = Number.isFinite(offsetSec)
-      ? Math.max(-60, Math.min(60, Math.round(offsetSec * 100) / 100))
+      ? Math.max(-120, Math.min(120, Math.round(offsetSec * 100) / 100))
       : 0;
     this.externalSubDelaySec = Object.is(clean, -0) ? 0 : clean;
 
     const appliedViaStremio = this.applyDelayToStremioVideo(this.externalSubDelaySec);
+    this.delayAppliedViaStremio = appliedViaStremio;
     if (appliedViaStremio) {
       return true;
     }
@@ -1318,13 +1349,17 @@ export class SubtitleFixer {
   getActiveExternalSubtitleUrl(): string | null {
     const ctrl = this.findStremioVideoController();
     const state = ctrl.state;
-    const selectedId = state?.selectedExtraSubtitlesTrackId;
-    if (typeof selectedId === 'string' && selectedId) {
+    const rawSelectedId = state?.selectedExtraSubtitlesTrackId;
+    const selectedId =
+      typeof rawSelectedId === 'string' || typeof rawSelectedId === 'number'
+        ? String(rawSelectedId).trim()
+        : '';
+    if (selectedId) {
       const tracks = (
         Array.isArray(state?.extraSubtitlesTracks) && state.extraSubtitlesTracks.length > 0
           ? state.extraSubtitlesTracks
           : ctrl.extraSubtitlesTracks ?? []
-      ) as Array<{ id?: string; url?: string; fallbackUrl?: string; src?: string }>;
+      ) as Array<{ id?: string | number; url?: string; fallbackUrl?: string; src?: string }>;
       const active = tracks.find((t) => t && String(t.id) === selectedId);
       const url = active?.url || active?.fallbackUrl || active?.src || this.capturedSubUrlById.get(selectedId);
       if (typeof url === 'string' && /^https?:\/\//i.test(url)) return url;
@@ -1692,8 +1727,10 @@ export class SubtitleFixer {
     const fixer = this;
 
     window.fetch = (async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+      const fetchGen = fixer.mediaGeneration;
       const res = await origFetch(input, init);
       try {
+        if (fetchGen !== fixer.mediaGeneration) return res;
         const url =
           typeof input === 'string'
             ? input
@@ -1713,6 +1750,7 @@ export class SubtitleFixer {
             .clone()
             .json()
             .then((data: unknown) => {
+              if (fetchGen !== fixer.mediaGeneration) return;
               if (!data || typeof data !== 'object' || !Array.isArray((data as { subtitles?: unknown }).subtitles)) {
                 return;
               }
@@ -1770,6 +1808,7 @@ export class SubtitleFixer {
             .clone()
             .text()
             .then((text) => {
+              if (fetchGen !== fixer.mediaGeneration) return;
               const cueHits = text ? (text.match(/-->|^\s*Dialogue\s*:/gim)?.length ?? 0) : 0;
               if (!text || cueHits < 5) return;
 

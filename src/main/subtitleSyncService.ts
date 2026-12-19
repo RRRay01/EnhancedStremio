@@ -472,6 +472,7 @@ export class SubtitleSyncService {
     private readonly getActiveMediaSource: () => ActiveSyncMediaSource,
     private readonly getSubtitleAddonEndpoints?: (type: 'movie' | 'series') => StreamAddonEndpoint[],
     private readonly getAllowedDownloadDir?: () => string,
+    private readonly resolveAllowedLocalMedia?: (filePath: string) => string | null,
   ) {
     this.ffmpegPath = findLocalFfmpegPath();
   }
@@ -617,7 +618,13 @@ export class SubtitleSyncService {
   ): Promise<MultiWindowRef | null> {
     if (!this.ffmpegPath || mySeq !== this.runSeq) return null;
 
-    const validatedInput = validateFfmpegMediaInput(mediaUrl, this.getAllowedDownloadDir?.());
+    let validatedInput = validateFfmpegMediaInput(mediaUrl, this.getAllowedDownloadDir?.());
+    if (!validatedInput.ok && this.resolveAllowedLocalMedia) {
+      const resolvedRegistered = this.resolveAllowedLocalMedia(mediaUrl);
+      if (resolvedRegistered) {
+        validatedInput = { ok: true, input: resolvedRegistered, isLocalFile: true };
+      }
+    }
     if (!validatedInput.ok) return null;
     const protocolWhitelist = validatedInput.isLocalFile
       ? 'file,http,https,tcp,tls,crypto'

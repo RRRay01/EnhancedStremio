@@ -1053,31 +1053,42 @@ export class StreamPickerService {
           typeof stream.fileIdx === 'number' && Number.isInteger(stream.fileIdx) && stream.fileIdx >= 0
             ? stream.fileIdx
             : 0;
-        const createRes = await fetch(`${SERVER_BASE_URL}/${hash}/create`, { signal });
-        await createRes.body?.cancel().catch(() => {});
-        if (!createRes.ok) return { ok: false, bytesPreloaded: 0 };
-
-        const mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
-        const rangeRes = await fetch(mediaUrl, {
-          headers: { Range: `bytes=0-${Math.max(1024 * 1024, maxBytes) - 1}` },
-          signal,
-        });
-        if (!rangeRes.ok || !rangeRes.body) {
-          await rangeRes.body?.cancel().catch(() => {});
-          return { ok: true, bytesPreloaded: 0 };
-        }
-        const reader = rangeRes.body.getReader();
-        let total = 0;
+        const localAbort = new AbortController();
+        const onOuterAbort = () => localAbort.abort();
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+        const localTimer = setTimeout(() => localAbort.abort(), 8_000);
         try {
-          while (total < maxBytes) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            total += value?.byteLength ?? 0;
+          const createRes = await fetch(`${SERVER_BASE_URL}/${hash}/create`, {
+            signal: localAbort.signal,
+          });
+          await createRes.body?.cancel().catch(() => {});
+          if (!createRes.ok) return { ok: false, bytesPreloaded: 0 };
+
+          const mediaUrl = `${SERVER_BASE_URL}/${hash}/${idx}`;
+          const rangeRes = await fetch(mediaUrl, {
+            headers: { Range: `bytes=0-${Math.max(1024 * 1024, maxBytes) - 1}` },
+            signal: localAbort.signal,
+          });
+          if (!rangeRes.ok || !rangeRes.body) {
+            await rangeRes.body?.cancel().catch(() => {});
+            return { ok: true, bytesPreloaded: 0 };
           }
+          const reader = rangeRes.body.getReader();
+          let total = 0;
+          try {
+            while (total < maxBytes) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value?.byteLength ?? 0;
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+          return { ok: true, bytesPreloaded: total };
         } finally {
-          await reader.cancel().catch(() => {});
+          clearTimeout(localTimer);
+          signal?.removeEventListener('abort', onOuterAbort);
         }
-        return { ok: true, bytesPreloaded: total };
       }
 
       if (stream.url && /^https?:\/\//i.test(stream.url)) {
@@ -1096,30 +1107,8 @@ export class StreamPickerService {
           });
           return { ok: Boolean(resolved), bytesPreloaded: resolved?.bytesWarmed ?? 0 };
         }
-        if (!validateOutboundHttpUrl(stream.url)) {
-          return { ok: false, bytesPreloaded: 0 };
-        }
-        const capBytes = Math.min(maxBytes, 256 * 1024);
-        const res = await fetch(stream.url, {
-          headers: { Range: `bytes=0-${capBytes - 1}` },
-          signal,
-        });
-        if (!res.ok || !res.body) {
-          await res.body?.cancel().catch(() => {});
-          return { ok: res.ok, bytesPreloaded: 0 };
-        }
-        const reader = res.body.getReader();
-        let total = 0;
-        try {
-          while (total < capBytes) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            total += value?.byteLength ?? 0;
-          }
-        } finally {
-          await reader.cancel().catch(() => {});
-        }
-        return { ok: true, bytesPreloaded: total };
+        // Without LocalStreamProxy or StreamUrlResolver, refuse raw unguarded fetch to prevent SSRF
+        return { ok: false, bytesPreloaded: 0 };
       }
 
       return { ok: false, bytesPreloaded: 0 };

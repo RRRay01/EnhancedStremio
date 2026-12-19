@@ -56,6 +56,7 @@ export class PluginRuntime {
   private readonly cleanups = new Map<string, () => void>();
   private readonly errors = new Map<string, string>();
   private readonly activeIds = new Set<string>();
+  private readonly generations = new Map<string, number>();
   private readonly statusListeners = new Set<() => void>();
   private readonly libraryListeners = new Set<LibraryListener>();
   private librarySnapshot: StremioLibrarySnapshot;
@@ -104,17 +105,33 @@ export class PluginRuntime {
       ) => {
         this.unload(id);
         this.errors.delete(id);
+        const gen = (this.generations.get(id) ?? 0) + 1;
+        this.generations.set(id, gen);
+        const isCurrent = () => this.generations.get(id) === gen && this.activeIds.has(id);
+
         const pluginCleanups: Array<() => void> = [];
-        const onCleanup = (fn: () => void) => {
-          if (typeof fn === 'function') pluginCleanups.push(fn);
+        let cleanedUp = false;
+        const invokeSafe = (fn: () => void) => {
+          try {
+            fn();
+          } catch (err) {
+            console.error(`[StremioEnhanced] Plugin "${id}" cleanup error:`, err);
+          }
+        };
+        const registerCleanup = (fn: () => void) => {
+          if (typeof fn !== 'function') return;
+          if (cleanedUp || this.generations.get(id) !== gen) {
+            invokeSafe(fn);
+            return;
+          }
+          pluginCleanups.push(fn);
         };
         const runCleanups = () => {
-          for (const fn of pluginCleanups) {
-            try {
-              fn();
-            } catch (err) {
-              console.error(`[StremioEnhanced] Plugin "${id}" cleanup error:`, err);
-            }
+          if (cleanedUp) return;
+          cleanedUp = true;
+          const fns = pluginCleanups.splice(0);
+          for (const fn of fns) {
+            invokeSafe(fn);
           }
         };
 
@@ -124,16 +141,18 @@ export class PluginRuntime {
           playback: Object.freeze({
             ...publicApi.playback,
             on: (event: PlaybackEventName, listener: PlaybackListener) => {
+              if (cleanedUp || this.generations.get(id) !== gen) return () => {};
               const unsub = tracker.on(event, listener);
-              pluginCleanups.push(unsub);
+              registerCleanup(unsub);
               return unsub;
             },
           }),
           library: Object.freeze({
             ...publicApi.library,
             on: (event: 'sync', listener: LibraryListener) => {
+              if (cleanedUp || this.generations.get(id) !== gen) return () => {};
               const unsub = publicApi.library.on(event, listener);
-              pluginCleanups.push(unsub);
+              registerCleanup(unsub);
               return unsub;
             },
           }),
@@ -144,33 +163,33 @@ export class PluginRuntime {
           }),
         });
 
+        this.cleanups.set(id, runCleanups);
+        this.activeIds.add(id);
+
         try {
-          const maybeCleanup = factory(scopedApi, onCleanup);
+          const maybeCleanup = factory(scopedApi, registerCleanup);
           if (typeof maybeCleanup === 'function') {
-            pluginCleanups.push(maybeCleanup as () => void);
+            registerCleanup(maybeCleanup as () => void);
           } else if (
             maybeCleanup &&
             typeof (maybeCleanup as PromiseLike<unknown>).then === 'function'
           ) {
             void Promise.resolve(maybeCleanup).then(
               (resolved) => {
-                if (!this.activeIds.has(id)) {
+                if (!isCurrent()) {
                   if (typeof resolved === 'function') {
-                    try {
-                      (resolved as () => void)();
-                    } catch {
-                      // Ignore late cleanup error
-                    }
+                    invokeSafe(resolved as () => void);
                   }
+                  runCleanups();
                   return;
                 }
                 if (typeof resolved === 'function') {
-                  pluginCleanups.push(resolved as () => void);
-                  this.cleanups.set(id, runCleanups);
+                  registerCleanup(resolved as () => void);
                 }
               },
               (err) => {
                 runCleanups();
+                if (this.generations.get(id) !== gen) return;
                 this.cleanups.delete(id);
                 this.activeIds.delete(id);
                 const message = err instanceof Error ? err.message : String(err);
@@ -180,12 +199,10 @@ export class PluginRuntime {
               },
             );
           }
-          if (pluginCleanups.length > 0) {
-            this.cleanups.set(id, runCleanups);
-          }
-          this.activeIds.add(id);
         } catch (err) {
           runCleanups();
+          this.cleanups.delete(id);
+          this.activeIds.delete(id);
           const message = err instanceof Error ? err.message : String(err);
           this.errors.set(id, message);
           console.error(`[StremioEnhanced] Plugin "${id}" threw an error:`, err);
@@ -201,6 +218,7 @@ export class PluginRuntime {
   }
 
   unload(id: string): void {
+    this.generations.set(id, (this.generations.get(id) ?? 0) + 1);
     const cleanup = this.cleanups.get(id);
     if (cleanup) {
       try {

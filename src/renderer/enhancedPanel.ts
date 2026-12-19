@@ -2388,6 +2388,32 @@ export class EnhancedPanel {
             this.embeddedNudgeDelaySec = 0;
             this.subtitleFixer?.setHasRetimedMpvSub(true);
             this.subtitleFixer?.disableExternalStremioSubtitle();
+          } else {
+            // libmpv rejected or is inactive (e.g., HTML5 playback mode)
+            this.subtitleFixer?.setHasRetimedMpvSub(false);
+            const simpleShift =
+              (!res.syncMode || res.syncMode === 'in-sync' || res.syncMode === 'shifted') &&
+              !res.encodingRepaired;
+            if (simpleShift && this.subtitleFixer) {
+              const appliedViaStremio = this.subtitleFixer.setExternalSubtitleDelaySec(res.offsetSec);
+              if (!appliedViaStremio) {
+                const failedRes: SubtitleSyncResult = {
+                  ...res,
+                  ok: false,
+                  message: 'Could not apply synced subtitle (native libmpv inactive).',
+                };
+                this.lastSubSyncResult = failedRes;
+                return failedRes;
+              }
+            } else {
+              const failedRes: SubtitleSyncResult = {
+                ...res,
+                ok: false,
+                message: 'Retimed subtitle requires active native libmpv playback.',
+              };
+              this.lastSubSyncResult = failedRes;
+              return failedRes;
+            }
           }
         } else {
           void this.bridge.mpvClearRetimedSub();
@@ -2505,6 +2531,8 @@ export class EnhancedPanel {
 
     if (event.key === 'Escape' && this.isOpen) {
       event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
       if (this.modalEl.classList.contains('open')) {
         this.modalEl.classList.remove('open');
       } else {
@@ -2889,8 +2917,15 @@ export class EnhancedPanel {
       `;
     }
 
+    const liveMediaKey = buildMediaEpisodeKey(snap.media);
+    if (liveMediaKey !== this.lastNudgeMediaKey) {
+      this.lastNudgeMediaKey = liveMediaKey;
+      this.embeddedNudgeDelaySec = 0;
+    }
+
     const currentDelay =
-      this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind === 'embedded'
+      this.subtitleFixer?.getActiveSelectedSubtitleInfo()?.kind === 'embedded' ||
+      Boolean(this.subtitleFixer?.getHasRetimedMpvSub())
         ? this.embeddedNudgeDelaySec
         : (this.subtitleFixer?.getExternalSubtitleDelaySec() ?? 0);
 
@@ -2950,12 +2985,6 @@ export class EnhancedPanel {
         ${segmentsHtml}
       </div>
     `;
-
-    const liveMediaKey = buildMediaEpisodeKey(snap.media);
-    if (liveMediaKey !== this.lastNudgeMediaKey) {
-      this.lastNudgeMediaKey = liveMediaKey;
-      this.embeddedNudgeDelaySec = 0;
-    }
 
     this.quickBodyEl.querySelector('[data-action="auto-sync-subs"]')?.addEventListener('click', () => {
       void this.runAutoSyncSubtitles();

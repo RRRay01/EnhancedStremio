@@ -6,6 +6,7 @@ import {
   rankSubtitleTracks,
   type RankedSubtitleTrack,
 } from '../shared/subtitleRanker';
+import { applyTransformToTime } from '../shared/subtitleRetimer';
 import type {
   AnimeUpscalePreset,
   AppSettings,
@@ -107,6 +108,8 @@ export class SubtitleAssist {
   private activeAnimePreset: AnimeUpscalePreset = 'off';
 
   private batchVerifying = false;
+  private batchVerifySeq = 0;
+  private batchVerifyMediaKey = '';
   private cachedBatchMediaKey = '';
   private cachedBatchResult: SubtitleBatchVerifyResponse | null = null;
   private popoverOpen = false;
@@ -116,6 +119,7 @@ export class SubtitleAssist {
   private currentDelaySec = 0;
   private linePickerCues: SubtitleCueItem[] = [];
   private linePickerLoading = false;
+  private linePickerSeq = 0;
   private linePickerSourceKey = '';
   private linePickerWindowOffset = 0;
   private visibleLinePickerCues: SubtitleCueItem[] = [];
@@ -592,7 +596,7 @@ export class SubtitleAssist {
       window.setTimeout(() => {
         if (this.currentMediaKey !== clickedMediaKey) return;
         const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
-        if (active?.kind === 'embedded') {
+        if (active?.kind === 'embedded' || this.subtitleFixer.getHasRetimedMpvSub()) {
           this.clearRetimedAndResetDelay();
         }
       }, 90);
@@ -830,7 +834,9 @@ export class SubtitleAssist {
     if (!forceRefresh && this.cachedBatchMediaKey === this.currentMediaKey && this.cachedBatchResult) {
       return this.cachedBatchResult;
     }
-    if (this.batchVerifying) return this.cachedBatchResult;
+    if (this.batchVerifying && this.batchVerifyMediaKey === this.currentMediaKey) {
+      return this.cachedBatchResult;
+    }
 
     const ranked = this.getRankedPreferredTracks();
     const candidates = ranked
@@ -849,7 +855,9 @@ export class SubtitleAssist {
     if (candidates.length === 0 && !mediaQuery.videoId) return null;
 
     const targetKey = this.currentMediaKey;
+    const seq = ++this.batchVerifySeq;
     this.batchVerifying = true;
+    this.batchVerifyMediaKey = targetKey;
     if (this.popoverOpen) this.renderPopover();
     try {
       const snap = this.tracker.getSnapshot();
@@ -861,7 +869,7 @@ export class SubtitleAssist {
         mediaType: mediaQuery.mediaType,
         videoId: mediaQuery.videoId,
       });
-      if (this.currentMediaKey === targetKey) {
+      if (seq === this.batchVerifySeq && this.currentMediaKey === targetKey) {
         this.cachedBatchMediaKey = targetKey;
         this.cachedBatchResult = res;
       }
@@ -869,7 +877,10 @@ export class SubtitleAssist {
     } catch {
       return null;
     } finally {
-      this.batchVerifying = false;
+      if (seq === this.batchVerifySeq) {
+        this.batchVerifying = false;
+        this.batchVerifyMediaKey = '';
+      }
       if (this.popoverOpen) this.renderPopover();
     }
   }
@@ -1078,34 +1089,55 @@ export class SubtitleAssist {
     const activeVerified = this.cachedBatchResult?.verified.find(
       (v) => v.trackId === this.activeVerifiedTrackId,
     );
+    const hasRetimed = this.subtitleFixer.getHasRetimedMpvSub();
+    const bakedTransform =
+      hasRetimed && activeVerified?.retimedVttUrl ? activeVerified.transform : undefined;
     const subUrl =
       overrideUrl ||
       this.subtitleFixer.getActiveExternalSubtitleUrl() ||
       activeVerified?.url ||
       undefined;
     const subText = this.subtitleFixer.getCapturedSubtitleText() || undefined;
-    const sourceKey = `${this.currentMediaKey}|${subUrl ?? ''}|${subText ? subText.length : 0}`;
+    const mediaKeyAtStart = this.currentMediaKey;
+    const sourceKey = `${mediaKeyAtStart}|${subUrl ?? ''}|${subText ? subText.length : 0}|${bakedTransform ? JSON.stringify(bakedTransform) : ''}`;
 
     if (!force && this.linePickerSourceKey === sourceKey && this.linePickerCues.length > 0) {
       if (this.quickSyncOpen) this.renderQuickSyncHud();
       return;
     }
 
+    const seq = ++this.linePickerSeq;
     this.linePickerLoading = true;
     if (this.quickSyncOpen) this.renderQuickSyncHud();
 
     try {
-      const cues = await this.bridge.getSubtitleCueList({
+      const rawCues = await this.bridge.getSubtitleCueList({
         subtitleUrl: subUrl,
         subtitleText: subText,
       });
+      if (seq !== this.linePickerSeq || this.currentMediaKey !== mediaKeyAtStart) return;
+      const filtered = rawCues.filter((c) => c.text.trim().length > 0);
+      // If a retimed VTT is active in libmpv, map cues into the retimed VTT's timeline so
+      // 1-Click Line Sync computes the true incremental delta instead of double-applying offset/FPS.
+      this.linePickerCues = bakedTransform
+        ? filtered
+            .map((c) => ({
+              ...c,
+              startSec: applyTransformToTime(c.startSec, bakedTransform),
+              endSec: applyTransformToTime(c.endSec, bakedTransform),
+            }))
+            .sort((a, b) => a.startSec - b.startSec)
+        : filtered;
       this.linePickerSourceKey = sourceKey;
-      this.linePickerCues = cues.filter((c) => c.text.trim().length > 0);
       this.linePickerWindowOffset = 0;
     } catch {
-      this.linePickerCues = [];
+      if (seq === this.linePickerSeq && this.currentMediaKey === mediaKeyAtStart) {
+        this.linePickerCues = [];
+      }
     } finally {
-      this.linePickerLoading = false;
+      if (seq === this.linePickerSeq) {
+        this.linePickerLoading = false;
+      }
       if (this.quickSyncOpen) this.renderQuickSyncHud();
     }
   }
@@ -1155,7 +1187,10 @@ export class SubtitleAssist {
       this.closeTapHud();
       return;
     }
-    this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+    const activeInfo = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+    if (!this.subtitleFixer.getHasRetimedMpvSub() && activeInfo?.kind === 'external') {
+      this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+    }
     this.linePickerWindowOffset = 0;
     this.quickSyncOpen = true;
     this.renderQuickSyncHud();
@@ -1269,7 +1304,11 @@ export class SubtitleAssist {
     this.tapHudEl.querySelector('#sync-auto')?.addEventListener('click', () => {
       if (this.onRunAutoSync) {
         void this.onRunAutoSync().then(() => {
-          this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+          if (this.subtitleFixer.getHasRetimedMpvSub()) {
+            this.currentDelaySec = 0;
+          } else {
+            this.currentDelaySec = this.subtitleFixer.getExternalSubtitleDelaySec();
+          }
           if (this.quickSyncOpen) this.renderQuickSyncHud();
         });
       }

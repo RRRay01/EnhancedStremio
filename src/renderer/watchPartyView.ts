@@ -49,32 +49,44 @@ export function updateWatchPartyViewInPlace(
 
   const membersList = activeContainer.querySelector<HTMLElement>('[data-wp-members-list]');
   if (membersList) {
-    membersList.innerHTML = wp.members
-      .map(
-        (m) => `
-          <div class="divider-row row">
-            <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
-            <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
-          </div>
-        `,
-      )
-      .join('');
+    const membersSig = wp.members.map((m) => `${m.clientId}:${m.nickname}:${m.isHost ? 1 : 0}`).join('|');
+    if (membersList.dataset.wpMembersSig !== membersSig) {
+      membersList.dataset.wpMembersSig = membersSig;
+      membersList.innerHTML = wp.members
+        .map(
+          (m) => `
+            <div class="divider-row row">
+              <span class="setting-label" style="min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${escapeHtml(m.nickname)}">${escapeHtml(m.nickname)}${m.clientId === wp.clientId ? ' (You)' : ''}</span>
+              <span class="se-status ${m.isHost ? 'ok' : 'muted'}" style="flex-shrink:0;">${m.isHost ? 'Host' : 'Guest'}</span>
+            </div>
+          `,
+        )
+        .join('');
+    }
   }
 
   const chatScroll = activeContainer.querySelector<HTMLElement>('[data-wp-chat-scroll]');
   if (chatScroll) {
-    chatScroll.innerHTML =
-      wp.chat.length === 0
-        ? `<div class="empty">No messages yet. Say hello to start the conversation.</div>`
-        : wp.chat
-            .slice(-40)
-            .map((m) =>
-              m.system
-                ? `<div class="chat-msg sys">${escapeHtml(m.text)}</div>`
-                : `<div class="chat-msg"><strong>${escapeHtml(m.nickname)}</strong> ${escapeHtml(m.text)}</div>`,
-            )
-            .join('');
-    chatScroll.scrollTop = chatScroll.scrollHeight;
+    const recent = wp.chat.slice(-40);
+    const chatSig = recent.map((m) => m.id).join(',');
+    if (chatScroll.dataset.wpChatSig !== chatSig) {
+      const nearBottom =
+        chatScroll.scrollHeight - chatScroll.scrollTop - chatScroll.clientHeight < 48;
+      chatScroll.dataset.wpChatSig = chatSig;
+      chatScroll.innerHTML =
+        recent.length === 0
+          ? `<div class="empty">No messages yet. Say hello to start the conversation.</div>`
+          : recent
+              .map((m) =>
+                m.system
+                  ? `<div class="chat-msg sys">${escapeHtml(m.text)}</div>`
+                  : `<div class="chat-msg"><strong>${escapeHtml(m.nickname)}</strong> ${escapeHtml(m.text)}</div>`,
+              )
+              .join('');
+      if (nearBottom) {
+        chatScroll.scrollTop = chatScroll.scrollHeight;
+      }
+    }
   }
 
   const hostToggle = activeContainer.querySelector<HTMLInputElement>('[data-wp-toggle-host-only]');

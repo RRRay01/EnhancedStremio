@@ -1,120 +1,159 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import http from 'node:http';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { setAllowLoopbackForTests } from '../src/main/safeNet';
 import { StreamUrlResolver } from '../src/main/streamUrlResolver';
 
-function makeChunkedStream(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
-  let index = 0;
-  return new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (index < chunks.length) {
-        controller.enqueue(chunks[index++]);
-      } else {
-        controller.close();
-      }
-    },
+async function startMockRedirectServer() {
+  let resolveHits = 0;
+  let cdnHits = 0;
+  const server = http.createServer((req, res) => {
+    const url = req.url ?? '/';
+    if (url.startsWith('/resolve/slow')) {
+      resolveHits++;
+      // Keep connection hanging until aborted
+      return;
+    }
+    if (url.startsWith('/resolve/')) {
+      resolveHits++;
+      const name = url.slice('/resolve/'.length);
+      const delayMs = name === 'ep2' ? 30 : 0;
+      const send = () => {
+        res.writeHead(302, { Location: `/cdn/${name}.mkv?token=abc` });
+        res.end();
+      };
+      if (delayMs > 0) setTimeout(send, delayMs);
+      else send();
+      return;
+    }
+    if (url.startsWith('/cdn/')) {
+      cdnHits++;
+      const buf = Buffer.alloc(192 * 1024, 0x55);
+      res.writeHead(206, {
+        'Content-Length': String(buf.byteLength),
+        'Content-Range': `bytes 0-${buf.byteLength - 1}/${buf.byteLength}`,
+      });
+      res.end(buf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
   });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    get resolveHits() {
+      return resolveHits;
+    },
+    get cdnHits() {
+      return cdnHits;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
 }
 
 describe('StreamUrlResolver', () => {
+  beforeEach(() => {
+    setAllowLoopbackForTests(true);
+  });
+
   afterEach(() => {
-    vi.restoreAllMocks();
+    setAllowLoopbackForTests(false);
   });
 
   it('resolves redirected Debrid URLs, caps warmed bytes, and caches final URL synchronously', async () => {
-    const rawUrl = 'https://addon.example.com/torbox/resolve/ep1';
-    const finalUrl = 'https://cdn-eu.torbox.app/storage/ep1.mkv?token=abc';
-
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      const body = makeChunkedStream([
-        new Uint8Array(64 * 1024),
-        new Uint8Array(64 * 1024),
-        new Uint8Array(64 * 1024),
-      ]);
-      const res = new Response(body, { status: 206 });
-      Object.defineProperty(res, 'url', { value: finalUrl });
-      return res;
-    });
-
+    const srv = await startMockRedirectServer();
     const resolver = new StreamUrlResolver(60_000);
-    expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
+    try {
+      const rawUrl = `${srv.baseUrl}/resolve/ep1`;
+      const finalUrl = `${srv.baseUrl}/cdn/ep1.mkv?token=abc`;
 
-    const entry = await resolver.resolveAndWarm(rawUrl, { maxBytes: 128 * 1024 });
-    expect(entry).not.toBeNull();
-    expect(entry?.finalUrl).toBe(finalUrl);
-    expect(entry?.bytesWarmed).toBe(128 * 1024);
-    expect(resolver.getCachedFinalUrl(rawUrl)).toBe(finalUrl);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
 
-    // Second call hits cache without another network request
-    const cachedEntry = await resolver.resolveAndWarm(rawUrl);
-    expect(cachedEntry?.finalUrl).toBe(finalUrl);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+      const entry = await resolver.resolveAndWarm(rawUrl, { maxBytes: 128 * 1024 });
+      expect(entry).not.toBeNull();
+      expect(entry?.finalUrl).toBe(finalUrl);
+      expect(entry?.bytesWarmed).toBe(128 * 1024);
+      expect(resolver.getCachedFinalUrl(rawUrl)).toBe(finalUrl);
+      expect(srv.resolveHits).toBe(1);
+      expect(srv.cdnHits).toBe(1);
+
+      // Second call hits cache without another network request
+      const cachedEntry = await resolver.resolveAndWarm(rawUrl);
+      expect(cachedEntry?.finalUrl).toBe(finalUrl);
+      expect(srv.resolveHits).toBe(1);
+    } finally {
+      resolver.dispose();
+      await srv.close();
+    }
   });
 
-  it('ignores localhost URLs (does not cache local streaming server URLs)', async () => {
-    const fetchMock = vi.spyOn(globalThis, 'fetch');
+  it('blocks localhost URLs when loopback test override is off', async () => {
+    setAllowLoopbackForTests(false);
     const resolver = new StreamUrlResolver();
-    const res = await resolver.resolveAndWarm('http://127.0.0.1:11470/hash/0');
-    expect(res).toBeNull();
-    expect(fetchMock).not.toHaveBeenCalled();
+    try {
+      const res = await resolver.resolveAndWarm('http://127.0.0.1:11470/hash/0');
+      expect(res).toBeNull();
+    } finally {
+      resolver.dispose();
+    }
   });
 
   it('deduplicates concurrent resolves for the same URL', async () => {
-    const rawUrl = 'https://addon.example.com/torbox/ep2';
-    const finalUrl = 'https://cdn-eu.torbox.app/storage/ep2.mkv';
-
-    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      await new Promise((r) => setTimeout(r, 25));
-      const res = new Response(makeChunkedStream([new Uint8Array(8192)]), { status: 206 });
-      Object.defineProperty(res, 'url', { value: finalUrl });
-      return res;
-    });
-
+    const srv = await startMockRedirectServer();
     const resolver = new StreamUrlResolver();
-    const [a, b] = await Promise.all([
-      resolver.resolveAndWarm(rawUrl, { maxBytes: 8192 }),
-      resolver.resolveAndWarm(rawUrl, { maxBytes: 8192 }),
-    ]);
+    try {
+      const rawUrl = `${srv.baseUrl}/resolve/ep2`;
+      const finalUrl = `${srv.baseUrl}/cdn/ep2.mkv?token=abc`;
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(a?.finalUrl).toBe(finalUrl);
-    expect(b?.finalUrl).toBe(finalUrl);
+      const [a, b] = await Promise.all([
+        resolver.resolveAndWarm(rawUrl, { maxBytes: 8192 }),
+        resolver.resolveAndWarm(rawUrl, { maxBytes: 8192 }),
+      ]);
+
+      expect(srv.resolveHits).toBe(1);
+      expect(a?.finalUrl).toBe(finalUrl);
+      expect(b?.finalUrl).toBe(finalUrl);
+    } finally {
+      resolver.dispose();
+      await srv.close();
+    }
   });
 
   it('aborts in-flight background warms when abortBackgroundWork() is called', async () => {
-    const rawUrl = 'https://addon.example.com/torbox/slow';
-
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-      return await new Promise<Response>((_resolve, reject) => {
-        init?.signal?.addEventListener('abort', () => {
-          reject(new DOMException('Aborted', 'AbortError'));
-        });
-      });
-    });
-
+    const srv = await startMockRedirectServer();
     const resolver = new StreamUrlResolver();
-    const pending = resolver.resolveAndWarm(rawUrl);
-    resolver.abortBackgroundWork();
-    const result = await pending;
+    try {
+      const rawUrl = `${srv.baseUrl}/resolve/slow`;
+      const pending = resolver.resolveAndWarm(rawUrl);
+      await new Promise((r) => setTimeout(r, 25));
+      resolver.abortBackgroundWork();
+      const result = await pending;
 
-    expect(result).toBeNull();
-    expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
+      expect(result).toBeNull();
+      expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
+    } finally {
+      resolver.dispose();
+      await srv.close();
+    }
   });
 
   it('expires cached entries after TTL', async () => {
-    const rawUrl = 'https://addon.example.com/torbox/ttl';
-    const finalUrl = 'https://cdn-eu.torbox.app/storage/ttl.mkv';
+    const srv = await startMockRedirectServer();
+    const resolver = new StreamUrlResolver(20);
+    try {
+      const rawUrl = `${srv.baseUrl}/resolve/ttl`;
+      const finalUrl = `${srv.baseUrl}/cdn/ttl.mkv?token=abc`;
 
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      const res = new Response(makeChunkedStream([new Uint8Array(4096)]), { status: 206 });
-      Object.defineProperty(res, 'url', { value: finalUrl });
-      return res;
-    });
+      await resolver.resolveAndWarm(rawUrl, { maxBytes: 4096 });
+      expect(resolver.getCachedFinalUrl(rawUrl)).toBe(finalUrl);
 
-    const resolver = new StreamUrlResolver(10);
-    await resolver.resolveAndWarm(rawUrl, { maxBytes: 4096 });
-    expect(resolver.getCachedFinalUrl(rawUrl)).toBe(finalUrl);
-
-    await new Promise((r) => setTimeout(r, 25));
-    expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
+      await new Promise((r) => setTimeout(r, 35));
+      expect(resolver.getCachedFinalUrl(rawUrl)).toBeNull();
+    } finally {
+      resolver.dispose();
+      await srv.close();
+    }
   });
 });

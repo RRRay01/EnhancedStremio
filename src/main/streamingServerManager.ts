@@ -168,6 +168,7 @@ export class StreamingServerManager {
   private installPaths: ServerInstallPaths | null = null;
   private activeTranscodeProfile: string | null = null;
   private keyframeSeekFixActive = false;
+  private stopped = false;
   private lastError: string | undefined;
 
   constructor(
@@ -376,9 +377,9 @@ export class StreamingServerManager {
 
     // 4. Wait until 127.0.0.1:11470 responds so Stremio Web connects immediately on load
     const deadline = Date.now() + maxWaitMs;
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !this.stopped) {
       if (!this.child) {
-        if (!retriedWithoutHook) {
+        if (!retriedWithoutHook && !this.stopped) {
           retriedWithoutHook = true;
           if (!spawnServer(false)) break;
         } else {
@@ -386,6 +387,7 @@ export class StreamingServerManager {
         }
       }
       const status = await probeStreamingServer('http://127.0.0.1:11470', 600);
+      if (this.stopped) break;
       if (status.online) {
         const managed = this.child !== null && !this.child.killed && this.child.exitCode === null;
         const syncTag: number | 'external' = managed && this.child?.pid ? this.child.pid : 'external';
@@ -442,6 +444,7 @@ export class StreamingServerManager {
   }
 
   stop(): void {
+    this.stopped = true;
     const proc = this.child;
     this.child = null;
     this.keyframeSeekFixActive = false;

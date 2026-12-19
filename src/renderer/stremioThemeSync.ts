@@ -155,6 +155,22 @@ function sampleChromaticFromElement(el: Element | null): string | null {
   return null;
 }
 
+function findVisibleVerticalNavBar(): HTMLElement | null {
+  const candidates = Array.from(
+    document.querySelectorAll<HTMLElement>('[class*="vertical-nav-bar"]'),
+  );
+  for (const el of candidates) {
+    if (!el.isConnected) continue;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width >= 44 && rect.height >= 160) {
+      return el;
+    }
+  }
+  return null;
+}
+
 function samplePrimaryAccent(): string | null {
   const fromVar = readRootCssVar([
     '--primary-accent-color',
@@ -168,7 +184,7 @@ function samplePrimaryAccent(): string | null {
   }
 
   // Sample Stremio's native active sidebar icon (ONLY while not overridden by our active view)
-  const navBar = document.querySelector<HTMLElement>('[class*="vertical-nav-bar"]');
+  const navBar = findVisibleVerticalNavBar();
   if (navBar && navBar.dataset.seNavOverride !== 'true') {
     const nativeButtons = Array.from(
       navBar.querySelectorAll<HTMLElement>('a:not([data-se-sidebar-btn]), button:not([data-se-sidebar-btn])'),
@@ -282,9 +298,16 @@ export class StremioThemeSync {
     window.addEventListener('hashchange', this.onHashChange);
     window.addEventListener('se:routechange', this.onHashChange);
 
-    this.observer = new MutationObserver(() => {
+    this.observer = new MutationObserver((mutations) => {
       if (this.isApplying) return;
-      this.scheduleSync();
+      const relevant = mutations.some((m) => {
+        const t = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
+        if (!t) return true;
+        if (t.id?.startsWith('se-') || t.id?.startsWith('stremio-enhanced-')) return false;
+        if (t.closest('[id^="se-"], [id^="stremio-enhanced-"], [data-se-sidebar-btn]')) return false;
+        return true;
+      });
+      if (relevant) this.scheduleSync();
     });
     if (document.documentElement) {
       this.observer.observe(document.documentElement, {
@@ -295,6 +318,7 @@ export class StremioThemeSync {
       this.observer.observe(document.body, {
         attributes: true,
         childList: true,
+        subtree: true,
       });
     }
     if (document.head) {
@@ -339,6 +363,7 @@ export class StremioThemeSync {
       target.setAttribute('data-se-content-hidden', 'true');
       this.hiddenContentEl = target;
     } finally {
+      this.observer?.takeRecords();
       this.isApplying = false;
     }
     return true;
@@ -355,30 +380,42 @@ export class StremioThemeSync {
         el.removeAttribute('data-se-content-hidden');
       }
     } finally {
+      this.observer?.takeRecords();
       this.isApplying = false;
     }
   }
 
   private findStremioContentTarget(): HTMLElement | null {
-    // 1. Official Stremio Web v5 MainNavBars / route content wrappers
+    const isSafeContentContainer = (el: HTMLElement): boolean => {
+      if (!el.isConnected) return false;
+      const cs = window.getComputedStyle(el);
+      if (cs.display === 'none') return false;
+      // NEVER hide a container that wraps Stremio's own top bar or left sidebar
+      if (el.querySelector('[class*="vertical-nav-bar"], [class*="horizontal-nav-bar"]')) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 300 && rect.height >= 200;
+    };
+
+    // 1. Official Stremio Web v5 MainNavBars / route content wrappers (scan ALL candidates, not just first)
     const directSelectors = [
       '[class*="nav-content-container"]',
       '[class*="route-content"]',
       '[class*="main-content"]',
     ];
     for (const sel of directSelectors) {
-      const el = document.querySelector<HTMLElement>(sel);
-      if (el && el.isConnected) {
-        const rect = el.getBoundingClientRect();
-        if (rect.width >= 300 && rect.height >= 200) {
+      const candidates = Array.from(document.querySelectorAll<HTMLElement>(sel));
+      for (const el of candidates) {
+        if (isSafeContentContainer(el)) {
           return el;
         }
       }
     }
 
-    // 2. Fallback: find the primary visible content sibling of Stremio's vertical nav bar
+    // 2. Fallback: find the primary visible content sibling of Stremio's visible vertical nav bar
     // (including full-bleed containers that extend under the transparent sidebar/top bar)
-    const navBar = document.querySelector<HTMLElement>('[class*="vertical-nav-bar"]');
+    const navBar = findVisibleVerticalNavBar();
     if (navBar && navBar.parentElement) {
       for (const child of Array.from(navBar.parentElement.children)) {
         if (!(child instanceof HTMLElement)) continue;
@@ -398,8 +435,7 @@ export class StremioThemeSync {
         ) {
           continue;
         }
-        const rect = child.getBoundingClientRect();
-        if (rect.width >= 300 && rect.height >= 200) {
+        if (isSafeContentContainer(child)) {
           return child;
         }
       }
@@ -483,6 +519,7 @@ export class StremioThemeSync {
       setOverlaySlotVar('--se-stremio-toggle-knob', tokens.toggleKnobOn);
       setOverlaySlotVar('--se-stremio-font', tokens.fontFamily);
     } finally {
+      this.observer?.takeRecords();
       this.isApplying = false;
     }
 

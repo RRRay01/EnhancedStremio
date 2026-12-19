@@ -70,6 +70,13 @@ export class OfflinePlayerOverlay {
   };
   private isFullscreen = false;
   private isScrubbing = false;
+  private isDraggingVolume = false;
+  private lastNonZeroVolume = 100;
+  private startingPlay = false;
+  private viewportTransparent = false;
+  private lastIconStateKey = '';
+  private lastPopoverSig = '';
+  private progressWrapEl: HTMLDivElement | null = null;
   private scrubRatio = 0;
   private openPopover: 'sub' | 'audio' | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -547,22 +554,38 @@ export class OfflinePlayerOverlay {
   }
 
   async playItem(item: DownloadItem): Promise<{ ok: boolean; error?: string }> {
-    const res = await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
-    if (!res.ok) {
-      return res;
+    if (this.startingPlay) {
+      return { ok: false, error: 'Starting another offline video...' };
     }
+    this.startingPlay = true;
+    try {
+      const res = await this.bridge.mpvPlayLocalFile(item.filePath, item.subtitlePaths);
+      if (!res.ok) {
+        return res;
+      }
 
-    this.activeItem = item;
-    this.active = true;
-    this.openPopover = null;
-    this.popoverEl.classList.remove('open');
-    this.titleEl.textContent = item.title || item.fileName || 'Offline Video';
-    this.metaEl.textContent = 'Offline · Starting libmpv...';
-    this.enableTransparentViewport();
-    this.host.style.display = 'block';
-    this.pokeActivity();
-    this.callbacks.onStateChanged?.(item.filePath);
-    return res;
+      this.activeItem = item;
+      this.active = true;
+      this.isScrubbing = false;
+      this.openPopover = null;
+      this.lastPopoverSig = '';
+      this.popoverEl.classList.remove('open');
+      this.progressWrapEl?.classList.remove('scrubbing');
+      this.progressHoverEl.classList.remove('show');
+      this.progressFillEl.style.width = '0%';
+      this.progressThumbEl.style.left = '0%';
+      this.timeEl.textContent = '0:00 / 0:00';
+      this.titleEl.textContent = item.title || item.fileName || 'Offline Video';
+      this.metaEl.textContent = 'Offline · Starting libmpv...';
+      this.enableTransparentViewport();
+      this.host.style.display = 'block';
+      this.renderControlIcons();
+      this.pokeActivity();
+      this.callbacks.onStateChanged?.(item.filePath);
+      return res;
+    } finally {
+      this.startingPlay = false;
+    }
   }
 
   stop(sendIpc = true): void {
@@ -572,8 +595,22 @@ export class OfflinePlayerOverlay {
     }
     this.active = false;
     this.activeItem = null;
+    this.isScrubbing = false;
+    this.isDraggingVolume = false;
     this.openPopover = null;
+    this.lastPopoverSig = '';
     this.popoverEl.classList.remove('open');
+    this.progressWrapEl?.classList.remove('scrubbing');
+    this.progressHoverEl.classList.remove('show');
+    this.centerBadgeEl.classList.remove('show');
+    if (this.clickTimer) {
+      clearTimeout(this.clickTimer);
+      this.clickTimer = null;
+    }
+    if (this.badgeTimer) {
+      clearTimeout(this.badgeTimer);
+      this.badgeTimer = null;
+    }
     if (this.isFullscreen) {
       this.isFullscreen = false;
       void this.bridge.mpvSetFullscreen(false);
@@ -617,10 +654,13 @@ export class OfflinePlayerOverlay {
         }
       `;
     }
-    this.prevHtmlBg = document.documentElement.style.background;
-    this.prevHtmlBgColor = document.documentElement.style.backgroundColor;
-    this.prevBodyBg = document.body?.style.background ?? '';
-    this.prevBodyBgColor = document.body?.style.backgroundColor ?? '';
+    if (!this.viewportTransparent) {
+      this.prevHtmlBg = document.documentElement.style.background;
+      this.prevHtmlBgColor = document.documentElement.style.backgroundColor;
+      this.prevBodyBg = document.body?.style.background ?? '';
+      this.prevBodyBgColor = document.body?.style.backgroundColor ?? '';
+      this.viewportTransparent = true;
+    }
     document.documentElement.style.setProperty('background', 'transparent', 'important');
     document.documentElement.style.setProperty('background-color', 'transparent', 'important');
     if (document.body) {
@@ -634,11 +674,14 @@ export class OfflinePlayerOverlay {
 
   private disableTransparentViewport(): void {
     document.documentElement.classList.remove(OFFLINE_ROOT_CLASS);
-    document.documentElement.style.background = this.prevHtmlBg;
-    document.documentElement.style.backgroundColor = this.prevHtmlBgColor;
-    if (document.body) {
-      document.body.style.background = this.prevBodyBg;
-      document.body.style.backgroundColor = this.prevBodyBgColor;
+    if (this.viewportTransparent) {
+      this.viewportTransparent = false;
+      document.documentElement.style.background = this.prevHtmlBg;
+      document.documentElement.style.backgroundColor = this.prevHtmlBgColor;
+      if (document.body) {
+        document.body.style.background = this.prevBodyBg;
+        document.body.style.backgroundColor = this.prevBodyBgColor;
+      }
     }
     if (this.styleEl && this.styleEl.parentNode) {
       this.styleEl.parentNode.removeChild(this.styleEl);
@@ -673,8 +716,11 @@ export class OfflinePlayerOverlay {
       this.timeEl.textContent = `${formatClock(cur)} / ${formatClock(dur)}`;
     }
 
-    if (typeof state.volume === 'number' && document.activeElement !== this.volumeSlider) {
-      this.volumeSlider.value = String(state.volume);
+    if (typeof state.volume === 'number') {
+      if (state.volume > 0) this.lastNonZeroVolume = state.volume;
+      if (!this.isDraggingVolume && this.shadow.activeElement !== this.volumeSlider) {
+        this.volumeSlider.value = String(state.volume);
+      }
     }
 
     if (state.paused) {
@@ -692,11 +738,15 @@ export class OfflinePlayerOverlay {
   }
 
   private renderControlIcons(): void {
+    const muted = Boolean(this.playback.muted) || (this.playback.volume ?? 100) === 0;
+    const iconKey = `${this.playback.paused ? 1 : 0}|${muted ? 1 : 0}|${this.isFullscreen ? 1 : 0}|${this.openPopover ?? ''}`;
+    if (iconKey === this.lastIconStateKey) return;
+    this.lastIconStateKey = iconKey;
+
     this.playPauseBtn.innerHTML = this.playback.paused
       ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>`
       : `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`;
 
-    const muted = Boolean(this.playback.muted) || (this.playback.volume ?? 100) === 0;
     this.muteBtn.innerHTML = muted
       ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>`
       : `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
@@ -778,8 +828,12 @@ export class OfflinePlayerOverlay {
   private renderPopover(): void {
     if (this.openPopover === 'sub') {
       const tracks = this.playback.subTracks ?? [];
-      const anySelected = tracks.some((t) => t.selected);
       const delay = this.playback.subDelay ?? 0;
+      const sig = `sub|${delay.toFixed(2)}|${tracks.map((t) => `${t.id}:${t.selected ? 1 : 0}:${t.lang ?? ''}:${t.title ?? ''}:${t.codec ?? ''}:${t.external ? 1 : 0}`).join(',')}`;
+      if (sig === this.lastPopoverSig) return;
+      this.lastPopoverSig = sig;
+
+      const anySelected = tracks.some((t) => t.selected);
       const delayText = `${delay >= 0 ? '+' : ''}${delay.toFixed(1)}s`;
       const rows = [
         `<button class="pop-item ${!anySelected ? 'selected' : ''}" type="button" data-pick-sub="no"><span>Off</span>${!anySelected ? '<span>✓</span>' : ''}</button>`,
@@ -805,35 +859,15 @@ export class OfflinePlayerOverlay {
           </div>
         </div>
       `;
-
-      for (const btn of Array.from(this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-pick-sub]'))) {
-        btn.addEventListener('click', () => {
-          const val = btn.dataset.pickSub ?? 'no';
-          void this.bridge.mpvSetSubtitleTrack(val === 'no' ? 'no' : Number(val));
-          this.openPopover = null;
-          this.popoverEl.classList.remove('open');
-          this.renderControlIcons();
-        });
-      }
-      for (const btn of Array.from(this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-sub-delay-delta]'))) {
-        btn.addEventListener('click', () => {
-          const delta = Number(btn.dataset.subDelayDelta ?? 0);
-          const nextDelay = Math.round(((this.playback.subDelay ?? 0) + delta) * 100) / 100;
-          this.playback = { ...this.playback, subDelay: nextDelay };
-          void this.bridge.mpvSetSubDelay(nextDelay);
-          this.renderPopover();
-        });
-      }
-      this.popoverEl.querySelector('[data-sub-delay-reset]')?.addEventListener('click', () => {
-        this.playback = { ...this.playback, subDelay: 0 };
-        void this.bridge.mpvSetSubDelay(0);
-        this.renderPopover();
-      });
       return;
     }
 
     if (this.openPopover === 'audio') {
       const tracks = this.playback.audioTracks ?? [];
+      const sig = `audio|${tracks.map((t) => `${t.id}:${t.selected ? 1 : 0}:${t.lang ?? ''}:${t.title ?? ''}:${t.codec ?? ''}`).join(',')}`;
+      if (sig === this.lastPopoverSig) return;
+      this.lastPopoverSig = sig;
+
       const rows =
         tracks.length === 0
           ? `<div style="padding:8px 6px; font-size:12px; color:var(--se-text-muted);">No selectable audio tracks found.</div>`
@@ -852,19 +886,26 @@ export class OfflinePlayerOverlay {
         <div class="pop-head"><span>Audio Tracks (${tracks.length})</span></div>
         ${rows}
       `;
-
-      for (const btn of Array.from(this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-pick-audio]'))) {
-        btn.addEventListener('click', () => {
-          const val = Number(btn.dataset.pickAudio);
-          if (Number.isFinite(val)) {
-            void this.bridge.mpvSetAudioTrack(val);
-          }
-          this.openPopover = null;
-          this.popoverEl.classList.remove('open');
-          this.renderControlIcons();
-        });
-      }
     }
+  }
+
+  private toggleMute(): void {
+    const currentlySilent = Boolean(this.playback.muted) || (this.playback.volume ?? 100) === 0;
+    if (currentlySilent) {
+      const restoreVol = this.lastNonZeroVolume > 0 ? this.lastNonZeroVolume : 100;
+      this.playback = { ...this.playback, muted: false, volume: restoreVol };
+      this.volumeSlider.value = String(restoreVol);
+      void this.bridge.mpvSetVolume(restoreVol);
+      void this.bridge.mpvSetMuted(false);
+    } else {
+      if ((this.playback.volume ?? 100) > 0) {
+        this.lastNonZeroVolume = this.playback.volume ?? 100;
+      }
+      this.playback = { ...this.playback, muted: true };
+      void this.bridge.mpvSetMuted(true);
+    }
+    this.renderControlIcons();
+    this.pokeActivity();
   }
 
   private bindEvents(): void {
@@ -902,18 +943,64 @@ export class OfflinePlayerOverlay {
     this.shadow.querySelector('[data-seek-back]')?.addEventListener('click', () => this.seekBy(-10));
     this.shadow.querySelector('[data-seek-fwd]')?.addEventListener('click', () => this.seekBy(10));
 
-    this.muteBtn.addEventListener('click', () => {
-      const nextMuted = !this.playback.muted;
-      this.playback = { ...this.playback, muted: nextMuted };
-      void this.bridge.mpvSetMuted(nextMuted);
-      this.renderControlIcons();
-      this.pokeActivity();
+    this.popoverEl.addEventListener('click', (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      const pickSub = target.closest<HTMLButtonElement>('[data-pick-sub]');
+      if (pickSub) {
+        const val = pickSub.dataset.pickSub ?? 'no';
+        void this.bridge.mpvSetSubtitleTrack(val === 'no' ? 'no' : Number(val));
+        this.openPopover = null;
+        this.lastPopoverSig = '';
+        this.popoverEl.classList.remove('open');
+        this.renderControlIcons();
+        return;
+      }
+      const delayDelta = target.closest<HTMLButtonElement>('[data-sub-delay-delta]');
+      if (delayDelta) {
+        const delta = Number(delayDelta.dataset.subDelayDelta ?? 0);
+        const nextDelay = Math.round(((this.playback.subDelay ?? 0) + delta) * 100) / 100;
+        this.playback = { ...this.playback, subDelay: nextDelay };
+        void this.bridge.mpvSetSubDelay(nextDelay);
+        this.renderPopover();
+        return;
+      }
+      if (target.closest('[data-sub-delay-reset]')) {
+        this.playback = { ...this.playback, subDelay: 0 };
+        void this.bridge.mpvSetSubDelay(0);
+        this.renderPopover();
+        return;
+      }
+      const pickAudio = target.closest<HTMLButtonElement>('[data-pick-audio]');
+      if (pickAudio) {
+        const val = Number(pickAudio.dataset.pickAudio);
+        if (Number.isFinite(val)) {
+          void this.bridge.mpvSetAudioTrack(val);
+        }
+        this.openPopover = null;
+        this.lastPopoverSig = '';
+        this.popoverEl.classList.remove('open');
+        this.renderControlIcons();
+      }
     });
 
+    this.muteBtn.addEventListener('click', () => this.toggleMute());
+
+    this.volumeSlider.addEventListener('pointerdown', () => {
+      this.isDraggingVolume = true;
+    });
+    const endVolumeDrag = () => {
+      this.isDraggingVolume = false;
+    };
+    this.volumeSlider.addEventListener('pointerup', endVolumeDrag);
+    this.volumeSlider.addEventListener('pointercancel', endVolumeDrag);
+    this.volumeSlider.addEventListener('change', endVolumeDrag);
     this.volumeSlider.addEventListener('input', () => {
       const vol = Number(this.volumeSlider.value);
+      if (vol > 0) this.lastNonZeroVolume = vol;
       this.playback = { ...this.playback, volume: vol, muted: vol === 0 };
       void this.bridge.mpvSetVolume(vol);
+      if (vol > 0) void this.bridge.mpvSetMuted(false);
       this.renderControlIcons();
       this.pokeActivity();
     });
@@ -925,6 +1012,7 @@ export class OfflinePlayerOverlay {
     });
 
     const progressWrap = this.shadow.querySelector<HTMLDivElement>('[data-progress-wrap]')!;
+    this.progressWrapEl = progressWrap;
     const computeRatio = (clientX: number): number => {
       const rect = this.progressTrackEl.getBoundingClientRect();
       if (rect.width <= 0) return 0;
@@ -988,17 +1076,45 @@ export class OfflinePlayerOverlay {
 
     progressWrap.addEventListener('pointerup', commitScrub);
     progressWrap.addEventListener('pointercancel', commitScrub);
+    progressWrap.addEventListener('lostpointercapture', () => {
+      if (this.isScrubbing) {
+        this.isScrubbing = false;
+        progressWrap.classList.remove('scrubbing');
+        this.progressHoverEl.classList.remove('show');
+      }
+    });
+  }
+
+  private isEditableTarget(ev: KeyboardEvent): boolean {
+    const shadowActive = this.shadow.activeElement as HTMLElement | null;
+    if (
+      shadowActive &&
+      (shadowActive.tagName === 'INPUT' ||
+        shadowActive.tagName === 'TEXTAREA' ||
+        shadowActive.tagName === 'SELECT' ||
+        shadowActive.isContentEditable)
+    ) {
+      return true;
+    }
+    const path = typeof ev.composedPath === 'function' ? ev.composedPath() : [ev.target];
+    for (const node of path) {
+      if (
+        node instanceof HTMLElement &&
+        (node.tagName === 'INPUT' ||
+          node.tagName === 'TEXTAREA' ||
+          node.tagName === 'SELECT' ||
+          node.isContentEditable)
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private readonly handleKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.active || this.callbacks.isPanelOpen()) return;
-    const target = ev.target as HTMLElement | null;
-    if (
-      target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-    ) {
-      return;
-    }
+    if (!this.active || ev.defaultPrevented || this.callbacks.isPanelOpen()) return;
+    if (ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    if (this.isEditableTarget(ev)) return;
 
     if (ev.key === ' ' || ev.key === 'k' || ev.key === 'K') {
       ev.preventDefault();
@@ -1027,9 +1143,7 @@ export class OfflinePlayerOverlay {
     } else if (ev.key === 'm' || ev.key === 'M') {
       ev.preventDefault();
       ev.stopPropagation();
-      const nextMuted = !this.playback.muted;
-      void this.bridge.mpvSetMuted(nextMuted);
-      this.pokeActivity();
+      this.toggleMute();
     } else if (ev.key === 'f' || ev.key === 'F') {
       ev.preventDefault();
       ev.stopPropagation();

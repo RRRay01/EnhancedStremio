@@ -84,9 +84,22 @@ export class PlaybackTracker {
   }
 
   private onMpvPlaybackUpdate(state: MpvPlaybackState): void {
+    // Ignore local offline playback ticks so offline videos never pollute online playback/skip/party state
+    const effectiveState: MpvPlaybackState = state.isLocalFile
+      ? {
+          active: false,
+          playing: false,
+          paused: true,
+          buffering: false,
+          currentTime: 0,
+          duration: 0,
+          chapters: [],
+          isLocalFile: true,
+        }
+      : state;
     const wasActive = Boolean(this.mpvState?.active);
-    this.mpvState = state;
-    if (!state.active) {
+    this.mpvState = effectiveState;
+    if (!effectiveState.active) {
       if (!this.videoEl && (wasActive || !this.paused || this.mpvChapters.length > 0)) {
         this.paused = true;
         this.mpvChapters = [];
@@ -103,26 +116,34 @@ export class PlaybackTracker {
     const prevPaused = this.paused;
     const prevBuffering = this.buffering;
 
-    this.currentTime = state.currentTime;
-    this.duration = state.duration;
-    this.paused = state.paused;
-    this.buffering = Boolean(state.buffering);
-    if (typeof state.speed === 'number' && Number.isFinite(state.speed) && state.speed > 0) {
-      this.playbackRate = state.speed;
+    this.currentTime = effectiveState.currentTime;
+    this.duration = effectiveState.duration;
+    this.paused = effectiveState.paused;
+    this.buffering = Boolean(effectiveState.buffering);
+    if (
+      typeof effectiveState.speed === 'number' &&
+      Number.isFinite(effectiveState.speed) &&
+      effectiveState.speed > 0
+    ) {
+      this.playbackRate = effectiveState.speed;
     }
 
     const chaptersChanged =
-      state.chapters.length !== this.mpvChapters.length ||
-      state.chapters.some((c, i) => c.time !== this.mpvChapters[i]?.time || c.title !== this.mpvChapters[i]?.title);
-    const durationJustLoaded = prevDur === 0 && state.duration > 0;
+      effectiveState.chapters.length !== this.mpvChapters.length ||
+      effectiveState.chapters.some(
+        (c, i) => c.time !== this.mpvChapters[i]?.time || c.title !== this.mpvChapters[i]?.title,
+      );
+    const durationChangedSignificantly =
+      effectiveState.duration > 0 &&
+      (prevDur === 0 || Math.abs(effectiveState.duration - prevDur) >= 15);
     if (chaptersChanged) {
-      this.mpvChapters = state.chapters;
+      this.mpvChapters = effectiveState.chapters;
     }
-    if (chaptersChanged || (durationJustLoaded && this.mpvChapters.length > 0)) {
+    if (chaptersChanged || (durationChangedSignificantly && this.mpvChapters.length > 0)) {
       this.recomputeMergedSegments();
     }
 
-    if (durationJustLoaded) {
+    if (durationChangedSignificantly) {
       void this.fetchSegmentsIfNeeded(false);
     }
 
@@ -135,7 +156,7 @@ export class PlaybackTracker {
       this.paused !== prevPaused ||
       this.buffering !== prevBuffering ||
       chaptersChanged ||
-      durationJustLoaded
+      durationChangedSignificantly
     ) {
       this.emit('state');
     }
@@ -507,6 +528,7 @@ export class PlaybackTracker {
         this.attachVideo(null);
       }
       if (this.media !== null || routeChanged) {
+        this.lookupSeq++;
         this.media = null;
         this.remoteSegments = [];
         this.segments = [];
@@ -571,8 +593,8 @@ export class PlaybackTracker {
         duration: this.duration > 0 ? this.duration : undefined,
       });
 
-      // Ignore stale responses if the user already switched episodes
-      if (seq !== this.lookupSeq) return;
+      // Ignore stale responses if the user already switched episodes or left the player
+      if (seq !== this.lookupSeq || !this.isPlayerRoute) return;
 
       this.remoteSegments = response.segments;
       this.lastSourcesQueried = response.sourcesQueried;

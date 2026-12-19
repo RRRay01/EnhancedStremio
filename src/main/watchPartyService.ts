@@ -99,6 +99,7 @@ export class WatchPartyService {
   private roomCode: string | null = null;
   private topicId: string | null = null;
   private isHost = false;
+  private hostClientId: string | null = null;
   private hostOnlyControl = true;
   private nickname = 'Viewer';
   private status: WatchPartyState['status'] = 'idle';
@@ -157,6 +158,7 @@ export class WatchPartyService {
     }
     this.nickname = options?.nickname?.trim().slice(0, 24) || this.nickname || 'Host';
     this.isHost = true;
+    this.hostClientId = this.clientId;
     this.hostOnlyControl = options?.hostOnlyControl ?? true;
     this.roomCode = generateRoomCode();
     this.topicId = deriveTopicId(this.roomCode);
@@ -196,6 +198,7 @@ export class WatchPartyService {
     }
     this.nickname = request.nickname?.trim().slice(0, 24) || this.nickname || 'Guest';
     this.isHost = false;
+    this.hostClientId = null;
     this.hostOnlyControl = true;
     this.roomCode = formatRoomCode(norm);
     this.topicId = deriveTopicId(norm);
@@ -238,6 +241,7 @@ export class WatchPartyService {
     this.roomCode = null;
     this.topicId = null;
     this.isHost = false;
+    this.hostClientId = null;
     this.status = 'idle';
     this.error = undefined;
     this.latencyMs = undefined;
@@ -479,13 +483,23 @@ export class WatchPartyService {
         ws.binaryType = 'arraybuffer';
         this.ws = ws;
 
+        const closeAndFail = () => {
+          clearTimeout(timeout);
+          try {
+            ws.close();
+          } catch {
+            // Ignore close error
+          }
+          if (this.ws === ws) this.ws = null;
+          done(false);
+        };
+
         ws.addEventListener('open', () => {
           if (this.ws !== ws || this.disposed || expectedGen !== this.sessionGen) return;
           try {
             ws.send(encodeMqttConnect(mqttClientId, MQTT_KEEPALIVE_SEC));
           } catch {
-            clearTimeout(timeout);
-            done(false);
+            closeAndFail();
           }
         });
 
@@ -500,12 +514,10 @@ export class WatchPartyService {
                   try {
                     ws.send(encodeMqttSubscribe(1, topic));
                   } catch {
-                    clearTimeout(timeout);
-                    done(false);
+                    closeAndFail();
                   }
                 } else {
-                  clearTimeout(timeout);
-                  done(false);
+                  closeAndFail();
                 }
               } else if (pkt.type === 'suback') {
                 if (!this.mqttReady) {
@@ -607,7 +619,16 @@ export class WatchPartyService {
         }
       };
 
+      let activeWs: WebSocket | null = null;
       const timeout = setTimeout(() => {
+        if (activeWs) {
+          try {
+            activeWs.close();
+          } catch {
+            // Ignore close error
+          }
+          if (this.ws === activeWs) this.ws = null;
+        }
         if (expectedGen === this.sessionGen && this.status === 'connecting') {
           this.status = 'error';
           this.error = 'Could not reach Watch Party relay.';
@@ -618,6 +639,7 @@ export class WatchPartyService {
 
       try {
         const ws = new WebSocket(wsUrl);
+        activeWs = ws;
         this.ws = ws;
 
         ws.addEventListener('message', (event) => {
@@ -807,28 +829,45 @@ export class WatchPartyService {
     const now = Date.now();
 
     if (msg.kind === 'hello' || msg.kind === 'heartbeat') {
+      if (typeof msg.clientId !== 'string' || !msg.clientId || msg.clientId.length > 64) {
+        return;
+      }
       if (msg.clientId === this.clientId) {
         this.latencyMs = Math.max(1, Math.min(5000, now - msg.sentAt));
         return;
       }
 
+      const safeNickname =
+        typeof msg.nickname === 'string' && msg.nickname.trim()
+          ? msg.nickname.trim().slice(0, 24)
+          : 'Guest';
+
+      // Prevent guests from spoofing isHost=true or overriding hostOnlyControl
+      let trustedIsHost = false;
+      if (!this.isHost && msg.isHost === true) {
+        if (!this.hostClientId || this.hostClientId === msg.clientId) {
+          this.hostClientId = msg.clientId;
+          trustedIsHost = true;
+        }
+      }
+
       const wasPresent = this.members.has(msg.clientId);
       this.members.set(msg.clientId, {
         clientId: msg.clientId,
-        nickname: msg.nickname,
-        isHost: msg.isHost,
+        nickname: safeNickname,
+        isHost: trustedIsHost,
         lastSeenAt: now,
       });
 
-      if (msg.isHost && typeof msg.hostOnlyControl === 'boolean') {
+      if (!this.isHost && trustedIsHost && typeof msg.hostOnlyControl === 'boolean') {
         this.hostOnlyControl = msg.hostOnlyControl;
       }
 
       if (!wasPresent) {
-        this.pushSystemChat(`${msg.nickname} joined the party.`);
+        this.pushSystemChat(`${safeNickname} joined the party.`);
         this.callbacks.onRemoteAction({
           kind: 'toast',
-          message: `${msg.nickname} joined Watch Party`,
+          message: `${safeNickname} joined Watch Party`,
         });
       }
 

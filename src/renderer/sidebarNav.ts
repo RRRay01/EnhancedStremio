@@ -231,16 +231,36 @@ export class SidebarNavInjector {
 
     this.observer = new MutationObserver((mutations) => {
       if (this.isInjecting) return;
+      // Avoid doing DOM scans on every subtitle cue/scrubber mutation while in #/player/
+      if ((window.location.hash || '').startsWith('#/player/')) {
+        if (this.observedNavEl && !this.observedNavEl.isConnected) {
+          this.ensureInjected();
+        }
+        return;
+      }
+
+      let navBarAdded = false;
       const relevant = mutations.some((m) => {
         const targetEl = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
         if (targetEl?.closest('[data-se-sidebar-btn]')) return false;
         if (m.type === 'childList') {
-          const nodes = [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)];
+          const added = Array.from(m.addedNodes);
+          const removed = Array.from(m.removedNodes);
+          const nodes = [...added, ...removed];
           if (
             nodes.length > 0 &&
             nodes.every((n) => n instanceof HTMLElement && n.hasAttribute('data-se-sidebar-btn'))
           ) {
             return false;
+          }
+          for (const n of added) {
+            if (
+              n instanceof HTMLElement &&
+              (n.className?.includes?.('vertical-nav-bar') ||
+                Boolean(n.querySelector?.('[class*="vertical-nav-bar"]')))
+            ) {
+              navBarAdded = true;
+            }
           }
         }
         return true;
@@ -249,13 +269,12 @@ export class SidebarNavInjector {
 
       // Re-inject synchronously inside the MutationObserver microtask (before browser paint)
       // whenever Stremio swaps/remounts its vertical nav bar on route switches, eliminating flicker.
-      const needsImmediateInject =
-        !this.observedNavEl ||
-        !this.observedNavEl.isConnected ||
-        this.buttons.size < 3 ||
-        Array.from(this.buttons.values()).some((b) => !b.isConnected);
+      const hadNavDisposed = Boolean(this.observedNavEl && !this.observedNavEl.isConnected);
+      const buttonsDetached =
+        Boolean(this.observedNavEl?.isConnected) &&
+        (this.buttons.size < 3 || Array.from(this.buttons.values()).some((b) => !b.isConnected));
 
-      if (needsImmediateInject) {
+      if (navBarAdded || hadNavDisposed || buttonsDetached) {
         this.ensureInjected();
       } else {
         this.scheduleEnsure();
@@ -389,8 +408,14 @@ export class SidebarNavInjector {
     const existing = this.buttons.get(id);
     if (existing) {
       existing.className = template.btnClass;
+      const iconWrap = existing.querySelector<HTMLElement>('.se-sb-icon-wrap');
+      if (iconWrap) {
+        iconWrap.className = template.iconClass
+          ? `se-sb-icon-wrap ${template.iconClass}`
+          : 'se-sb-icon-wrap';
+      }
       const lbl = existing.querySelector<HTMLElement>('[data-se-sb-label]');
-      if (lbl && template.labelClass) lbl.className = template.labelClass;
+      if (lbl) lbl.className = template.labelClass;
       return existing;
     }
 
@@ -499,6 +524,7 @@ export class SidebarNavInjector {
       this.syncButtonStates();
       this.measureSidebar();
     } finally {
+      this.observer?.takeRecords();
       this.isInjecting = false;
     }
   }

@@ -1,4 +1,9 @@
-import { validateOutboundHttpUrl } from './safeNet';
+import http from 'node:http';
+import https from 'node:https';
+import type { LookupFunction } from 'node:net';
+import { createSafeIpv4Lookup, validateOutboundHttpUrl } from './safeNet';
+
+const safeResolverLookup = createSafeIpv4Lookup(false) as unknown as LookupFunction;
 
 export interface ResolvedStreamEntry {
   rawUrl: string;
@@ -29,6 +34,18 @@ export class StreamUrlResolver {
   private readonly cache = new Map<string, ResolvedStreamEntry>();
   private readonly inFlight = new Map<string, SharedResolveTask>();
   private backgroundAbort = new AbortController();
+  private readonly httpAgent = new http.Agent({
+    keepAlive: true,
+    maxSockets: 6,
+    family: 4,
+    lookup: safeResolverLookup,
+  });
+  private readonly httpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 6,
+    family: 4,
+    lookup: safeResolverLookup,
+  });
 
   constructor(private readonly ttlMs = DEFAULT_CACHE_TTL_MS) {}
 
@@ -76,6 +93,8 @@ export class StreamUrlResolver {
 
   dispose(): void {
     this.abortBackgroundWork();
+    this.httpAgent.destroy();
+    this.httpsAgent.destroy();
   }
 
   private async warmOnceSafe(
@@ -91,6 +110,125 @@ export class StreamUrlResolver {
     signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => reqController.abort(), timeoutMs);
 
+    const requestOneHop = (
+      parsed: URL,
+    ): Promise<
+      | { kind: 'redirect'; nextUrl: string }
+      | { kind: 'ok'; finalUrl: string; bytesWarmed: number }
+      | null
+    > =>
+      new Promise((resolve) => {
+        if (reqController.signal.aborted) {
+          resolve(null);
+          return;
+        }
+        const isHttps = parsed.protocol === 'https:';
+        const mod = isHttps ? https : http;
+        const agent = isHttps ? this.httpsAgent : this.httpAgent;
+        let settled = false;
+        let req: http.ClientRequest | null = null;
+        const finish = (
+          val:
+            | { kind: 'redirect'; nextUrl: string }
+            | { kind: 'ok'; finalUrl: string; bytesWarmed: number }
+            | null,
+        ) => {
+          if (settled) return;
+          settled = true;
+          reqController.signal.removeEventListener('abort', onHopAbort);
+          resolve(val);
+        };
+        const onHopAbort = () => {
+          req?.destroy();
+          finish(null);
+        };
+        reqController.signal.addEventListener('abort', onHopAbort, { once: true });
+
+        try {
+          req = mod.request(
+            parsed,
+            {
+              method: 'GET',
+              agent,
+              timeout: timeoutMs,
+              headers: {
+                Range: `bytes=0-${maxBytes - 1}`,
+                'User-Agent': 'StremioEnhanced/1.6',
+                Accept: '*/*',
+              },
+            },
+            (res) => {
+              const status = res.statusCode ?? 0;
+              if (
+                status === 301 ||
+                status === 302 ||
+                status === 303 ||
+                status === 307 ||
+                status === 308
+              ) {
+                const location = res.headers.location;
+                res.resume();
+                if (!location) {
+                  finish(null);
+                  return;
+                }
+                try {
+                  finish({ kind: 'redirect', nextUrl: new URL(location, parsed).toString() });
+                } catch {
+                  finish(null);
+                }
+                return;
+              }
+
+              if (status < 200 || status >= 300) {
+                res.resume();
+                finish(null);
+                return;
+              }
+
+              let bytesWarmed = 0;
+              res.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                bytesWarmed += chunk.byteLength;
+                if (bytesWarmed >= maxBytes) {
+                  res.destroy();
+                  finish({
+                    kind: 'ok',
+                    finalUrl: parsed.toString(),
+                    bytesWarmed: maxBytes,
+                  });
+                }
+              });
+              res.on('end', () => {
+                finish({
+                  kind: 'ok',
+                  finalUrl: parsed.toString(),
+                  bytesWarmed: Math.min(bytesWarmed, maxBytes),
+                });
+              });
+              res.on('error', () => finish(null));
+              res.on('close', () => {
+                if (!settled) {
+                  finish(
+                    bytesWarmed > 0
+                      ? { kind: 'ok', finalUrl: parsed.toString(), bytesWarmed: Math.min(bytesWarmed, maxBytes) }
+                      : null,
+                  );
+                }
+              });
+            },
+          );
+          req.on('timeout', () => {
+            req?.destroy();
+            finish(null);
+          });
+          req.on('error', () => finish(null));
+          req.end();
+        } catch {
+          finish(null);
+        }
+      });
+
     try {
       let currentUrl = urlStr;
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -98,67 +236,16 @@ export class StreamUrlResolver {
         const parsed = validateOutboundHttpUrl(currentUrl);
         if (!parsed) return null;
 
-        const res = await fetch(parsed.toString(), {
-          method: 'GET',
-          redirect: 'manual',
-          signal: reqController.signal,
-          headers: {
-            Range: `bytes=0-${maxBytes - 1}`,
-            'User-Agent': 'StremioEnhanced/1.6',
-            Accept: '*/*',
-          },
-        });
-
-        const status = res.status;
-        if (
-          status === 301 ||
-          status === 302 ||
-          status === 303 ||
-          status === 307 ||
-          status === 308
-        ) {
-          const location = res.headers.get('location');
-          await res.body?.cancel().catch(() => {});
-          if (!location || hop === MAX_REDIRECTS) return null;
-          try {
-            currentUrl = new URL(location, parsed).toString();
-          } catch {
-            return null;
-          }
+        const hopResult = await requestOneHop(parsed);
+        if (!hopResult) return null;
+        if (hopResult.kind === 'redirect') {
+          if (hop === MAX_REDIRECTS) return null;
+          currentUrl = hopResult.nextUrl;
           continue;
         }
-
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => {});
-          return null;
-        }
-
-        const candidateFinal = res.url ? res.url : parsed.toString();
-        const validatedFinal = validateOutboundHttpUrl(candidateFinal);
-        if (!validatedFinal) {
-          await res.body?.cancel().catch(() => {});
-          return null;
-        }
-
-        let bytesWarmed = 0;
-        if (res.body) {
-          const reader = res.body.getReader();
-          try {
-            while (bytesWarmed < maxBytes) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              if (value) {
-                bytesWarmed += value.byteLength;
-              }
-            }
-          } finally {
-            await reader.cancel().catch(() => {});
-          }
-        }
-
         return {
-          finalUrl: validatedFinal.toString(),
-          bytesWarmed: Math.min(bytesWarmed, maxBytes),
+          finalUrl: hopResult.finalUrl,
+          bytesWarmed: hopResult.bytesWarmed,
         };
       }
       return null;

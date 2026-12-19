@@ -60,7 +60,6 @@ function renderPosterArt(
         alt="${escapeHtml(title)}"
         referrerpolicy="no-referrer"
         loading="lazy"
-        onerror="this.style.display='none';this.nextElementSibling.style.display='flex';"
       />
       <div class="st-poster-fallback" style="display:none;" aria-hidden="true">
         ${icon}
@@ -370,7 +369,7 @@ export function renderOfflineLibraryView(
   ].filter(Boolean);
 
   const filters: Array<{ id: OfflineFilterMode; label: string }> = [
-    { id: 'all', label: `All (${vm.completedCount + vm.activeCount})` },
+    { id: 'all', label: `All (${vm.completedCount + queueTotal})` },
     { id: 'movies', label: `Movies (${vm.movieCount})` },
     { id: 'series', label: `Series (${vm.seriesCount})` },
     { id: 'active', label: `Queue (${queueTotal})` },
@@ -440,6 +439,24 @@ export function renderOfflineLibraryView(
   });
 
   const contentEl = container.querySelector<HTMLElement>('[data-off-content]');
+  if (contentEl) {
+    contentEl.dataset.selectedSeriesKey = state.selectedSeriesKey ?? '';
+    // CSP-safe poster fallback when image loading fails (inline onerror is blocked by CSP)
+    contentEl.addEventListener(
+      'error',
+      (ev) => {
+        const target = ev.target;
+        if (target instanceof HTMLImageElement && target.classList.contains('st-poster-img')) {
+          target.style.display = 'none';
+          const fallback = target.nextElementSibling as HTMLElement | null;
+          if (fallback?.classList.contains('st-poster-fallback')) {
+            fallback.style.display = 'flex';
+          }
+        }
+      },
+      true,
+    );
+  }
   contentEl?.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -466,7 +483,8 @@ export function renderOfflineLibraryView(
     const openSeriesBtn = target.closest<HTMLElement>('[data-off-open-series]');
     if (openSeriesBtn?.dataset.offOpenSeries) {
       const key = openSeriesBtn.dataset.offOpenSeries;
-      callbacks.onSelectSeries(state.selectedSeriesKey === key ? null : key);
+      const currentSelected = contentEl.dataset.selectedSeriesKey || null;
+      callbacks.onSelectSeries(currentSelected === key ? null : key);
       return;
     }
     const pauseBtn = target.closest<HTMLButtonElement>('[data-dl-pause]');
@@ -492,6 +510,7 @@ export function updateOfflineLibraryContentOnly(
 ): void {
   const contentEl = container.querySelector<HTMLElement>('[data-off-content]');
   if (contentEl) {
+    contentEl.dataset.selectedSeriesKey = state.selectedSeriesKey ?? '';
     contentEl.innerHTML = buildOfflineLibraryContentHtml(state);
   }
 }

@@ -101,6 +101,7 @@ export class StreamPickerUI {
   private probing = false;
   private expanded = false;
   private dismissedRouteKey = '';
+  private loadSeq = 0;
   private hoverTimer: number | null = null;
   private annotateTimer: number | null = null;
   private unsubStreamsUpdated: (() => void) | null = null;
@@ -391,15 +392,22 @@ export class StreamPickerUI {
       wasEnabled !== settings.streamPicker.enabled ||
       this.settings.streamPicker.preferredSubLang !== settings.streamPicker.preferredSubLang ||
       this.settings.streamPicker.preferCachedDebrid !== settings.streamPicker.preferCachedDebrid ||
+      this.settings.streamPicker.maxProbeLookups !== settings.streamPicker.maxProbeLookups ||
       this.settings.streamPicker.stopAfterVerifiedCount !==
         settings.streamPicker.stopAfterVerifiedCount ||
       this.settings.streamPicker.probeCachedTorBox !== settings.streamPicker.probeCachedTorBox;
     this.settings = settings;
     if (!settings.streamPicker.enabled) {
+      this.loadSeq++;
+      this.currentRoute = null;
+      this.currentRouteKey = '';
+      this.response = null;
+      this.loading = false;
+      this.probing = false;
       this.setCardVisible(false);
       return;
     }
-    if (!wasEnabled && !this.currentRoute) {
+    if (!wasEnabled) {
       this.onRouteChange();
       return;
     }
@@ -440,6 +448,7 @@ export class StreamPickerUI {
 
   private async loadForRoute(route: ParsedDetailRoute, probeTop: boolean): Promise<void> {
     const key = `${route.type}:${route.videoId}`;
+    const seq = ++this.loadSeq;
     this.loading = !probeTop;
     this.probing = probeTop;
     this.render();
@@ -451,12 +460,12 @@ export class StreamPickerUI {
         videoId: route.videoId,
         probeTop,
       });
-      if (this.currentRouteKey !== key) return;
+      if (seq !== this.loadSeq || this.currentRouteKey !== key) return;
       this.response = res;
     } catch {
-      if (this.currentRouteKey !== key) return;
+      if (seq !== this.loadSeq || this.currentRouteKey !== key) return;
     } finally {
-      if (this.currentRouteKey === key) {
+      if (seq === this.loadSeq && this.currentRouteKey === key) {
         this.loading = false;
         this.probing = false;
         this.render();

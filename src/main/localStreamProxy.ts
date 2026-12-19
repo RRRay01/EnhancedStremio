@@ -62,6 +62,7 @@ interface InFlightBlock {
   bytesReceived: number;
   done: boolean;
   failed: boolean;
+  activeReaders: number;
   waiters: Set<() => void>;
   promise: Promise<Buffer | null>;
   abortController: AbortController;
@@ -527,6 +528,7 @@ export class LocalStreamProxy {
    */
   private preemptStaleBlocks(state: ActiveStreamState, targetBlockIdx: number): void {
     for (const [idx, inf] of Array.from(state.inFlightBlocks.entries())) {
+      if (inf.activeReaders > 0) continue;
       if (shouldPreemptStaleBlock(idx, targetBlockIdx, READAHEAD_BLOCKS)) {
         state.inFlightBlocks.delete(idx);
         inf.abortController.abort();
@@ -740,6 +742,7 @@ export class LocalStreamProxy {
       bytesReceived: 0,
       done: false,
       failed: false,
+      activeReaders: 0,
       waiters: new Set(),
       promise,
       abortController: blockAbort,
@@ -1055,14 +1058,29 @@ export class LocalStreamProxy {
       bytesReceived: 0,
       done: false,
       failed: false,
+      activeReaders: 0,
       waiters: new Set(),
       promise,
       abortController: blockAbort,
     };
     state.inFlightBlocks.set(blockIdx, inFlight);
 
+    let pendingRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearRetryTimer = () => {
+      if (pendingRetryTimer !== null) {
+        clearTimeout(pendingRetryTimer);
+        pendingRetryTimer = null;
+      }
+    };
+    const onBlockAbortCleanup = () => {
+      clearRetryTimer();
+    };
+    blockAbort.signal.addEventListener('abort', onBlockAbortCleanup, { once: true });
+
     const runAttempt = (attempt: number): void => {
+      clearRetryTimer();
       if (signal.aborted || blockAbort.signal.aborted || inFlight.done) {
+        blockAbort.signal.removeEventListener('abort', onBlockAbortCleanup);
         cleanupStreamAbort();
         if (!inFlight.done) {
           inFlight.failed = true;
@@ -1077,9 +1095,11 @@ export class LocalStreamProxy {
       // Reset partial chunks on retry
       inFlight.chunks = [];
       inFlight.bytesReceived = 0;
+      let attemptSettled = false;
 
       const scheduleRetryOrFail = (statusCode?: number, errMsg?: string) => {
-        if (inFlight.done) return;
+        if (attemptSettled || inFlight.done) return;
+        attemptSettled = true;
         const canRetry = !signal.aborted && !blockAbort.signal.aborted && attempt < MAX_BLOCK_RETRIES;
         if (canRetry) {
           this.diag(
@@ -1091,7 +1111,11 @@ export class LocalStreamProxy {
             meta.finalUrl = state.rawUrl;
           }
           const delayMs = attempt === 0 ? 200 : 550;
-          setTimeout(() => runAttempt(attempt + 1), delayMs);
+          clearRetryTimer();
+          pendingRetryTimer = setTimeout(() => {
+            pendingRetryTimer = null;
+            runAttempt(attempt + 1);
+          }, delayMs);
           return;
         }
         if (!signal.aborted && !blockAbort.signal.aborted) {
@@ -1100,6 +1124,7 @@ export class LocalStreamProxy {
             `Block ${blockIdx} failed permanently (${statusCode ? `HTTP ${statusCode}` : errMsg ?? 'stream error'})`,
           );
         }
+        blockAbort.signal.removeEventListener('abort', onBlockAbortCleanup);
         cleanupStreamAbort();
         inFlight.failed = true;
         inFlight.done = true;
@@ -1135,7 +1160,10 @@ export class LocalStreamProxy {
           blockAbort.signal.addEventListener('abort', onResAbort, { once: true });
 
           const finishSuccess = () => {
-            if (inFlight.done) return;
+            if (attemptSettled || inFlight.done) return;
+            attemptSettled = true;
+            clearRetryTimer();
+            blockAbort.signal.removeEventListener('abort', onBlockAbortCleanup);
             cleanupResAbort();
             cleanupStreamAbort();
             const full = Buffer.concat(inFlight.chunks, inFlight.bytesReceived);
@@ -1148,7 +1176,7 @@ export class LocalStreamProxy {
           };
 
           res.on('data', (chunk: Buffer) => {
-            if (inFlight.done) return;
+            if (attemptSettled || inFlight.done) return;
             const needed = expectedLen - inFlight.bytesReceived;
             const slice = chunk.byteLength > needed ? chunk.subarray(0, needed) : chunk;
             inFlight.chunks.push(slice);
@@ -1161,21 +1189,21 @@ export class LocalStreamProxy {
           });
           res.on('end', () => {
             cleanupResAbort();
-            if (!inFlight.done) {
+            if (!attemptSettled && !inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail();
             }
           });
           res.on('error', (err) => {
             cleanupResAbort();
-            if (!inFlight.done) {
+            if (!attemptSettled && !inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail(undefined, err?.message);
             }
           });
           const onPrematureClose = () => {
             cleanupResAbort();
-            if (!inFlight.done) {
+            if (!attemptSettled && !inFlight.done) {
               if (inFlight.bytesReceived >= expectedLen) finishSuccess();
               else scheduleRetryOrFail(undefined, 'upstream closed prematurely');
             }
@@ -1425,66 +1453,71 @@ export class LocalStreamProxy {
         continue;
       }
 
-      let localOff = blockOffset;
-      const targetEndOff = blockOffset + wantFromBlock;
-      while (localOff < targetEndOff && !isClosed()) {
-        if (inFlight.bytesReceived > localOff) {
-          if (firstSeekBlock) {
-            firstSeekBlock = false;
-            this.triggerReadahead(state, meta, blockIdx);
-          }
-          const chunk = sliceInFlight(inFlight, localOff, targetEndOff - localOff);
-          if (chunk.byteLength > 0) {
-            const ok = await this.writeChunkWithBackpressure(res, chunk, isClosed);
-            if (!ok) return;
-            localOff += chunk.byteLength;
-            cursor += chunk.byteLength;
-            continue;
-          }
-        }
-
-        if (inFlight.done) {
-          if (inFlight.failed) {
-            if (!res.writableEnded) res.destroy();
-            return;
-          }
-          // Block finished; check if remaining bytes are now in completed cache
-          const doneBuf = state.blocks.get(blockIdx);
-          if (doneBuf && doneBuf.byteLength > localOff) {
+      inFlight.activeReaders++;
+      try {
+        let localOff = blockOffset;
+        const targetEndOff = blockOffset + wantFromBlock;
+        while (localOff < targetEndOff && !isClosed()) {
+          if (inFlight.bytesReceived > localOff) {
             if (firstSeekBlock) {
               firstSeekBlock = false;
               this.triggerReadahead(state, meta, blockIdx);
             }
-            const take = Math.min(targetEndOff - localOff, doneBuf.byteLength - localOff);
-            const ok = await this.writeChunkWithBackpressure(
-              res,
-              doneBuf.subarray(localOff, localOff + take),
-              isClosed,
-            );
-            if (!ok) return;
-            localOff += take;
-            cursor += take;
-          } else {
-            if (!res.writableEnded) res.destroy();
-            return;
+            const chunk = sliceInFlight(inFlight, localOff, targetEndOff - localOff);
+            if (chunk.byteLength > 0) {
+              const ok = await this.writeChunkWithBackpressure(res, chunk, isClosed);
+              if (!ok) return;
+              localOff += chunk.byteLength;
+              cursor += chunk.byteLength;
+              continue;
+            }
           }
-          break;
-        }
 
-        // Wait for the very next network chunk (or client close)
-        await new Promise<void>((resolve) => {
-          const onWake = () => {
-            req.removeListener('close', onClose);
-            resolve();
-          };
-          const onClose = () => {
-            inFlight.waiters.delete(onWake);
-            clientClosed = true;
-            resolve();
-          };
-          inFlight.waiters.add(onWake);
-          req.once('close', onClose);
-        });
+          if (inFlight.done) {
+            if (inFlight.failed) {
+              if (!res.writableEnded) res.destroy();
+              return;
+            }
+            // Block finished; check if remaining bytes are now in completed cache
+            const doneBuf = state.blocks.get(blockIdx);
+            if (doneBuf && doneBuf.byteLength > localOff) {
+              if (firstSeekBlock) {
+                firstSeekBlock = false;
+                this.triggerReadahead(state, meta, blockIdx);
+              }
+              const take = Math.min(targetEndOff - localOff, doneBuf.byteLength - localOff);
+              const ok = await this.writeChunkWithBackpressure(
+                res,
+                doneBuf.subarray(localOff, localOff + take),
+                isClosed,
+              );
+              if (!ok) return;
+              localOff += take;
+              cursor += take;
+            } else {
+              if (!res.writableEnded) res.destroy();
+              return;
+            }
+            break;
+          }
+
+          // Wait for the very next network chunk (or client close)
+          await new Promise<void>((resolve) => {
+            const onWake = () => {
+              req.removeListener('close', onClose);
+              resolve();
+            };
+            const onClose = () => {
+              inFlight.waiters.delete(onWake);
+              clientClosed = true;
+              resolve();
+            };
+            inFlight.waiters.add(onWake);
+            req.once('close', onClose);
+          });
+        }
+      } finally {
+        inFlight.activeReaders = Math.max(0, inFlight.activeReaders - 1);
       }
     }
 
