@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, resolve } from 'node:path';
+import { sanitizeSkipHotkey } from '../shared/skipHotkey';
 import {
   DEFAULT_APP_SETTINGS,
   type AnimeUpscalePreset,
@@ -113,9 +114,14 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
   }
 
   const hotkey =
-    typeof patch.skip?.hotkey === 'string' && patch.skip.hotkey.trim().length > 0
-      ? patch.skip.hotkey.trim()
+    patch.skip?.hotkey !== undefined
+      ? sanitizeSkipHotkey(patch.skip.hotkey, base.skip.hotkey, false)
       : base.skip.hotkey;
+
+  const secondaryHotkey =
+    patch.skip?.secondaryHotkey !== undefined
+      ? sanitizeSkipHotkey(patch.skip.secondaryHotkey, base.skip.secondaryHotkey, true)
+      : base.skip.secondaryHotkey;
 
   const preferredSubLang =
     typeof patch.streamPicker?.preferredSubLang === 'string' &&
@@ -127,6 +133,7 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
     skip: {
       enabled: typeof patch.skip?.enabled === 'boolean' ? patch.skip.enabled : base.skip.enabled,
       hotkey,
+      secondaryHotkey,
       types: nextTypes,
       autoSkip: nextAutoSkip,
       autoSkipDelaySec: clampDelay(patch.skip?.autoSkipDelaySec, base.skip.autoSkipDelaySec),

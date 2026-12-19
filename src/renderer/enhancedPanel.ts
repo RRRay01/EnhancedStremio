@@ -3,6 +3,7 @@ import {
   buildOfflineLibraryViewModel,
   type OfflineFilterMode,
 } from '../shared/offlineGrouping';
+import { formatMouseButtonBinding, formatSkipHotkeyLabel } from '../shared/skipHotkey';
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import { SUPPORTED_SUB_LANGUAGES } from '../shared/streamScorer';
 import {
@@ -191,7 +192,9 @@ export class EnhancedPanel {
   private settingsSearchQuery = '';
   private extensionSubKind: ExtensionKind = 'plugin';
   private librarySyncing = false;
-  private capturingHotkey = false;
+  private capturingHotkeySlot: 'primary' | 'secondary' | null = null;
+  private capturingHotkeyArmed = false;
+  private suppressCaptureClickUntil = 0;
   private modalSourceText = '';
   private sidebarMounted = false;
 
@@ -2072,6 +2075,10 @@ export class EnhancedPanel {
 
     document.addEventListener('fullscreenchange', () => this.attachToViewport());
     window.addEventListener('keydown', this.handleGlobalKeyDown, true);
+    window.addEventListener('mousedown', this.handleGlobalMouseDown, true);
+    window.addEventListener('click', this.handleGlobalCaptureClick, true);
+    window.addEventListener('auxclick', this.handleGlobalAuxClick, true);
+    window.addEventListener('contextmenu', this.handleGlobalContextMenu, true);
     window.addEventListener('se:toggle-panel', this.handleExternalToggle);
     window.addEventListener('se:open-panel-tab', this.handleExternalOpenTab);
     window.addEventListener('hashchange', this.handleHashChange);
@@ -2132,6 +2139,41 @@ export class EnhancedPanel {
     this.updateTriggerVisibility(this.tracker.getSnapshot());
     if (this.isOpen && this.activeView !== 'quick') {
       this.close();
+    }
+  };
+
+  private readonly handleGlobalMouseDown = (event: MouseEvent): void => {
+    if (!this.capturingHotkeySlot || !this.capturingHotkeyArmed || !this.isOpen) return;
+    const binding = formatMouseButtonBinding(event.button);
+    if (!binding) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    this.suppressCaptureClickUntil = Date.now() + 300;
+    this.commitCapturedHotkey(binding);
+  };
+
+  private readonly handleGlobalCaptureClick = (event: MouseEvent): void => {
+    if (Date.now() <= this.suppressCaptureClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  };
+
+  private readonly handleGlobalAuxClick = (event: MouseEvent): void => {
+    if (Date.now() <= this.suppressCaptureClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  };
+
+  private readonly handleGlobalContextMenu = (event: MouseEvent): void => {
+    if (Date.now() <= this.suppressCaptureClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
     }
   };
 
@@ -2273,7 +2315,8 @@ export class EnhancedPanel {
     const viewChanged = this.activeView !== view || !this.isOpen;
     this.activeView = view;
     this.isOpen = true;
-    this.capturingHotkey = false;
+    this.capturingHotkeySlot = null;
+    this.capturingHotkeyArmed = false;
 
     const isFullPage = view !== 'quick';
     this.themeSync.syncNow();
@@ -2310,7 +2353,8 @@ export class EnhancedPanel {
 
   close(): void {
     this.isOpen = false;
-    this.capturingHotkey = false;
+    this.capturingHotkeySlot = null;
+    this.capturingHotkeyArmed = false;
     this.syncDebugPolling();
     this.themeSync.setWorkspaceOverlayActive(false);
     this.workspaceEl.classList.remove('open', 'transparent-bg');
@@ -2513,20 +2557,45 @@ export class EnhancedPanel {
     this.fallbackTriggerBtn.classList.toggle('visible', showFallbackTrigger);
   }
 
+  private beginHotkeyCapture(slot: 'primary' | 'secondary'): void {
+    this.capturingHotkeySlot = slot;
+    this.capturingHotkeyArmed = false;
+    this.renderActiveView();
+    window.setTimeout(() => {
+      if (this.capturingHotkeySlot === slot && this.isOpen) {
+        this.capturingHotkeyArmed = true;
+      }
+    }, 0);
+  }
+
+  private commitCapturedHotkey(binding: string): void {
+    const slot = this.capturingHotkeySlot;
+    this.capturingHotkeySlot = null;
+    this.capturingHotkeyArmed = false;
+    if (!slot || !binding) {
+      this.renderActiveView();
+      return;
+    }
+    const skipPatch =
+      slot === 'primary'
+        ? { ...this.settings.skip, hotkey: binding }
+        : { ...this.settings.skip, secondaryHotkey: binding };
+    void this.saveSettingsPatch({ skip: skipPatch });
+  }
+
   private readonly handleGlobalKeyDown = (event: KeyboardEvent): void => {
-    if (this.capturingHotkey && this.isOpen) {
+    if (this.capturingHotkeySlot && this.isOpen) {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       if (event.key === 'Escape') {
-        this.capturingHotkey = false;
+        this.capturingHotkeySlot = null;
+        this.capturingHotkeyArmed = false;
         this.renderActiveView();
         return;
       }
       if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return;
-      this.capturingHotkey = false;
-      void this.saveSettingsPatch({
-        skip: { ...this.settings.skip, hotkey: event.key },
-      });
+      this.commitCapturedHotkey(event.key);
       return;
     }
 
@@ -3210,7 +3279,8 @@ export class EnhancedPanel {
           const nextCat = btn.dataset.settingsCat as SettingsCategory | undefined;
           if (!nextCat) return;
           this.settingsCategory = nextCat;
-          this.capturingHotkey = false;
+          this.capturingHotkeySlot = null;
+          this.capturingHotkeyArmed = false;
           this.syncDebugPolling();
           if (nextCat === 'diagnostics') {
             void this.refreshDebugSnapshot();
@@ -3553,12 +3623,24 @@ export class EnhancedPanel {
           </div>
           <div class="setting-row">
             <div>
-              <div class="setting-label">Skip Hotkey</div>
-              <div class="setting-hint">Press while the Skip button is visible</div>
+              <div class="setting-label">Primary Skip Hotkey</div>
+              <div class="setting-hint">Keyboard key or mouse button (including side buttons) while Skip is visible</div>
             </div>
-            <button class="btn compact primary se-mono" type="button" data-action="bind-hotkey">
-              ${this.capturingHotkey ? 'Press a key...' : escapeHtml(s.hotkey)}
+            <button class="btn compact primary se-mono" type="button" data-action="bind-hotkey-primary">
+              ${this.capturingHotkeySlot === 'primary' ? 'Press key or mouse...' : escapeHtml(formatSkipHotkeyLabel(s.hotkey))}
             </button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">Secondary Skip Hotkey</div>
+              <div class="setting-hint">Optional second key or mouse button (press Esc to cancel)</div>
+            </div>
+            <div class="row-wrap" style="gap:6px;">
+              <button class="btn compact ${s.secondaryHotkey || this.capturingHotkeySlot === 'secondary' ? 'primary' : ''} se-mono" type="button" data-action="bind-hotkey-secondary">
+                ${this.capturingHotkeySlot === 'secondary' ? 'Press key or mouse...' : escapeHtml(formatSkipHotkeyLabel(s.secondaryHotkey))}
+              </button>
+              ${s.secondaryHotkey ? `<button class="btn compact" type="button" data-action="clear-hotkey-secondary">Clear</button>` : ''}
+            </div>
           </div>
           <div class="setting-row">
             <div>
@@ -3602,9 +3684,18 @@ export class EnhancedPanel {
         skip: { ...this.settings.skip, enabled: (e.target as HTMLInputElement).checked },
       });
     });
-    pane.querySelector('[data-action="bind-hotkey"]')?.addEventListener('click', () => {
-      this.capturingHotkey = true;
-      this.renderActiveView();
+    pane.querySelector('[data-action="bind-hotkey-primary"]')?.addEventListener('click', () => {
+      this.beginHotkeyCapture('primary');
+    });
+    pane.querySelector('[data-action="bind-hotkey-secondary"]')?.addEventListener('click', () => {
+      this.beginHotkeyCapture('secondary');
+    });
+    pane.querySelector('[data-action="clear-hotkey-secondary"]')?.addEventListener('click', () => {
+      this.capturingHotkeySlot = null;
+      this.capturingHotkeyArmed = false;
+      void this.saveSettingsPatch({
+        skip: { ...this.settings.skip, secondaryHotkey: '' },
+      });
     });
     const autoDelayInput = pane.querySelector<HTMLInputElement>('[data-auto-delay]');
     autoDelayInput?.addEventListener('input', () => {

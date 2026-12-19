@@ -91,6 +91,7 @@ export interface PlaybackSnapshot {
 export interface SkipSettings {
   enabled: boolean;
   hotkey: string;
+  secondaryHotkey: string;
   types: Record<SegmentType, boolean>;
   autoSkip: Record<SegmentType, boolean>;
   autoSkipDelaySec: number;
@@ -564,6 +565,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   skip: {
     enabled: true,
     hotkey: 'Enter',
+    secondaryHotkey: '',
     types: {
       intro: true,
       recap: true,

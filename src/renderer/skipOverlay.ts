@@ -1,3 +1,8 @@
+import {
+  formatSkipHotkeyBadge,
+  matchesSkipKeyBinding,
+  matchesSkipMouseBinding,
+} from '../shared/skipHotkey';
 import { formatTimestamp, SEGMENT_LABELS } from '../shared/skipLogic';
 import type { AppSettings, PlaybackSnapshot, SkipSegment } from '../shared/types';
 import type { PlaybackTracker } from './playbackTracker';
@@ -7,7 +12,7 @@ function segmentKey(mediaId: string | undefined, seg: SkipSegment): string {
   return `${mediaId ?? 'unknown'}:${seg.type}:${seg.startSec.toFixed(1)}-${seg.endSec.toFixed(1)}`;
 }
 
-function isEditableTarget(event: KeyboardEvent): boolean {
+function isEditableTarget(event: Event): boolean {
   const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
   const candidates: Array<EventTarget | null> =
     path.length > 0 ? [path[0], event.target] : [event.target];
@@ -15,6 +20,35 @@ function isEditableTarget(event: KeyboardEvent): boolean {
     if (!(target instanceof HTMLElement)) continue;
     const tag = target.tagName.toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isInteractiveControlTarget(event: Event): boolean {
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const nodes = path.length > 0 ? path : [event.target];
+  for (const node of nodes) {
+    if (!(node instanceof HTMLElement)) continue;
+    if (node.id === 'stremio-enhanced-skip-host') return true;
+    const tag = node.tagName.toLowerCase();
+    if (
+      tag === 'button' ||
+      tag === 'a' ||
+      tag === 'input' ||
+      tag === 'select' ||
+      tag === 'textarea' ||
+      tag === 'label'
+    ) {
+      return true;
+    }
+    const role = node.getAttribute('role');
+    if (role === 'button' || role === 'slider' || role === 'menuitem' || role === 'switch') {
+      return true;
+    }
+    const cls = typeof node.className === 'string' ? node.className.toLowerCase() : '';
+    if (cls.includes('control-bar') || cls.includes('subtitles-menu') || cls.includes('audio-menu')) {
       return true;
     }
   }
@@ -51,6 +85,8 @@ export class SkipOverlay {
 
   private toastTimer: number | null = null;
   private lastUndoTime: number | null = null;
+  private suppressContextMenuUntil = 0;
+  private suppressAuxClickUntil = 0;
 
   constructor(
     tracker: PlaybackTracker,
@@ -277,6 +313,9 @@ export class SkipOverlay {
     this.attachToViewport();
     document.addEventListener('fullscreenchange', () => this.attachToViewport());
     window.addEventListener('keydown', this.handleKeyDown, true);
+    window.addEventListener('mousedown', this.handleMouseDown, true);
+    window.addEventListener('auxclick', this.handleAuxClick, true);
+    window.addEventListener('contextmenu', this.handleContextMenu, true);
 
     this.tracker.on('segment', (snapshot) => this.render(snapshot));
     this.tracker.on('media', (snapshot) => {
@@ -335,11 +374,51 @@ export class SkipOverlay {
     if (this.isPanelOpenFn() || isEditableTarget(event)) return;
     if (event.ctrlKey || event.altKey || event.metaKey) return;
 
-    const configured = this.settings.skip.hotkey.toLowerCase();
-    if (event.key.toLowerCase() === configured) {
+    if (
+      matchesSkipKeyBinding(this.settings.skip.hotkey, event.key) ||
+      matchesSkipKeyBinding(this.settings.skip.secondaryHotkey, event.key)
+    ) {
       event.preventDefault();
       event.stopPropagation();
       this.performSkip();
+    }
+  };
+
+  private handleMouseDown = (event: MouseEvent): void => {
+    if (!this.currentSegment || !this.settings.skip.enabled) return;
+    if (this.isPanelOpenFn() || isEditableTarget(event)) return;
+
+    const matched =
+      matchesSkipMouseBinding(this.settings.skip.hotkey, event.button) ||
+      matchesSkipMouseBinding(this.settings.skip.secondaryHotkey, event.button);
+    if (!matched) return;
+
+    // For Left Click (button 0), avoid stealing normal clicks on player controls or the skip button itself
+    if (event.button === 0 && isInteractiveControlTarget(event)) return;
+
+    event.preventDefault();
+    event.stopPropagation();
+    const now = Date.now();
+    if (event.button === 2) {
+      this.suppressContextMenuUntil = now + 300;
+    }
+    if (event.button >= 1) {
+      this.suppressAuxClickUntil = now + 300;
+    }
+    this.performSkip();
+  };
+
+  private handleAuxClick = (event: MouseEvent): void => {
+    if (Date.now() <= this.suppressAuxClickUntil) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
+  private handleContextMenu = (event: MouseEvent): void => {
+    if (Date.now() <= this.suppressContextMenuUntil) {
+      event.preventDefault();
+      event.stopPropagation();
     }
   };
 
@@ -368,7 +447,12 @@ export class SkipOverlay {
 
     const label = SEGMENT_LABELS[seg.type];
     this.skipLabelEl.textContent = `Skip ${label}`;
-    this.hotkeyBadgeEl.textContent = this.settings.skip.hotkey;
+    const badge = formatSkipHotkeyBadge(
+      this.settings.skip.hotkey,
+      this.settings.skip.secondaryHotkey,
+    );
+    this.hotkeyBadgeEl.textContent = badge;
+    this.hotkeyBadgeEl.style.display = badge ? '' : 'none';
 
     const shouldAutoSkip =
       this.settings.skip.autoSkip[seg.type] && !this.autoSkippedKeys.has(key) && !snapshot.paused;
