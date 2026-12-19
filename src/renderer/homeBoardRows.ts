@@ -242,9 +242,22 @@ export class HomeBoardRows {
       !metaItemLink ||
       posterContainer.parentElement !== metaItemLink;
 
-    // Deduplicate classes on sampleRow & metaItem and strip transient animation class
+    // Deduplicate classes on sampleRow & metaItem and strip transient state/animation classes
     const dedupe = (cls: string) =>
-      Array.from(new Set(cls.split(/\s+/).filter((c) => c && c !== 'animation-fade-in'))).join(' ');
+      Array.from(
+        new Set(
+          cls
+            .split(/\s+/)
+            .filter(
+              (c) =>
+                c &&
+                c !== 'animation-fade-in' &&
+                c !== 'hovered' &&
+                c !== 'active' &&
+                c !== 'selected',
+            ),
+        ),
+      ).join(' ');
 
     return {
       rowClass: dedupe(sampleRow.className),
@@ -434,6 +447,7 @@ export class HomeBoardRows {
         ${cardsHtml}
       </div>
     `;
+    this.bindNativeHover(this.watchlistHost);
   }
 
   private renderRecommended(tpl: NativeRowClasses, allItems: RecommendationItem[]): void {
@@ -471,6 +485,7 @@ export class HomeBoardRows {
         ${cardsHtml}
       </div>
     `;
+    this.bindNativeHover(this.recsHost);
 
     this.recsHost.querySelector('[data-se-refresh]')?.addEventListener('click', (e) => {
       e.preventDefault();
@@ -481,6 +496,27 @@ export class HomeBoardRows {
         void this.loadPersonalizedRecs();
       }
     });
+  }
+
+  /**
+   * Stremio Web v5's native MetaItem uses react-aria's `useHover`, which toggles the literal
+   * `.hovered` class on `.meta-item-container-*` (not CSS `:hover`) to drive the native
+   * `0.2rem` poster outline and `scale(1.05)` zoom animation.
+   */
+  private bindNativeHover(host: HTMLElement): void {
+    const cards = host.querySelectorAll<HTMLElement>('[data-se-meta-item]');
+    for (const card of Array.from(cards)) {
+      card.addEventListener('pointerenter', (e) => {
+        if (e.pointerType === 'touch') return;
+        card.classList.add('hovered');
+      });
+      card.addEventListener('pointerleave', () => {
+        card.classList.remove('hovered');
+      });
+      card.addEventListener('pointercancel', () => {
+        card.classList.remove('hovered');
+      });
+    }
   }
 
   private renderNativeCards(
@@ -506,14 +542,14 @@ export class HomeBoardRows {
 
       if (tpl.posterDirectChild) {
         return `
-          <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemClass)}" href="${href}">
+          <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-meta-item="true" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemClass)}" href="${href}">
             ${innerHtml}
           </a>
         `;
       }
 
       return `
-        <div class="${escapeHtml(tpl.metaItemClass)}">
+        <div data-se-meta-item="true" class="${escapeHtml(tpl.metaItemClass)}">
           <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemLinkClass)}" href="${href}">
             ${innerHtml}
           </a>
