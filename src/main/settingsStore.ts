@@ -256,10 +256,11 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings> | undefine
       patch.enabledPlugins !== undefined
         ? sanitizeStringList(patch.enabledPlugins, base.enabledPlugins)
         : [...base.enabledPlugins],
-    enabledThemes:
+    enabledThemes: (
       patch.enabledThemes !== undefined
         ? sanitizeStringList(patch.enabledThemes, base.enabledThemes)
-        : [...base.enabledThemes],
+        : [...base.enabledThemes]
+    ).slice(0, 1),
   };
 }
 

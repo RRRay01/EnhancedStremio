@@ -21,39 +21,380 @@ import type { SettingsStore } from './settingsStore';
 
 const MAX_EXTENSION_BYTES = 1024 * 1024; // 1 MB safety cap
 
+const LEGACY_STARTER_THEMES = ['amoled-dark.css', 'clean-player.css'];
+const LEGACY_STARTER_PLUGINS = ['playback-hud.js'];
+
 const STARTER_THEMES: Record<string, string> = {
   'amoled-dark.css': `/*
  * @name AMOLED Dark
- * @description Deep pure-black surfaces and crisp purple accents for OLED displays.
- * @version 1.0.0
+ * @description Pure obsidian-black OLED canvas with crisp amethyst accents and hairline chrome.
+ * @version 1.1.0
  * @author Built-in Starter
+ * @swatches #000000, #0d0d12, #8b6cff
  */
 :root {
   --primary-background-color: #000000 !important;
-  --secondary-background-color: #08080c !important;
+  --secondary-background-color: #0b0b10 !important;
+  --primary-accent-color: #8b6cff !important;
+  --secondary-accent-color: #a78bfa !important;
 }
 
-body,
-html,
-#app {
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
   background-color: #000000 !important;
+  background-image: none !important;
 }
 
 [class*="horizontal-nav-bar"],
 [class*="vertical-nav-bar"] {
-  background-color: rgba(5, 5, 8, 0.92) !important;
+  background-color: rgba(4, 4, 7, 0.92) !important;
   backdrop-filter: blur(12px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(255, 255, 255, 0.06) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+
+::selection {
+  background-color: rgba(139, 108, 255, 0.38) !important;
+  color: #ffffff !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(139, 108, 255, 0.28) !important;
 }
 `,
   'clean-player.css': `/*
  * @name Clean Player
- * @description Soft glassmorphic control bar and subtler chrome during playback.
+ * @description Keeps Stremio's default palette while refining the playback control bar with a softer scrim.
  * @version 1.0.0
  * @author Built-in Starter
+ * @swatches #0c0b11, #191824, #7b5bf5
  */
 [class*="control-bar-container"] {
   background: linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(7, 7, 14, 0.86) 100%) !important;
   backdrop-filter: blur(6px) !important;
+}
+`,
+  'cinema-noir.css': `/*
+ * @name Cinema Noir
+ * @description Warm 35mm screening-room charcoal with burnished champagne-gold accents and zero blue glare.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #0c0b0a, #171513, #e5b85c
+ */
+:root {
+  --primary-background-color: #0c0b0a !important;
+  --secondary-background-color: #171513 !important;
+  --primary-accent-color: #e5b85c !important;
+  --secondary-accent-color: #d9823b !important;
+  --primary-foreground-color: #f5f0e6 !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #0c0b0a !important;
+  background-image: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(229, 184, 92, 0.06) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(15, 13, 11, 0.9) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(245, 240, 230, 0.06) !important;
+  border: 1px solid rgba(229, 184, 92, 0.14) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #e5b85c !important;
+  color: #14110b !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(12, 11, 10, 0) 0%, rgba(12, 11, 10, 0.9) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(229, 184, 92, 0.34) !important;
+  color: #fffaf0 !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(229, 184, 92, 0.28) !important;
+}
+`,
+  'midnight-ocean.css': `/*
+ * @name Midnight Ocean
+ * @description Abyssal navy-slate surfaces with bioluminescent cyan accents for calm late-night viewing.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #07111b, #0f1f30, #38bdf8
+ */
+:root {
+  --primary-background-color: #07111b !important;
+  --secondary-background-color: #0f1f30 !important;
+  --primary-accent-color: #38bdf8 !important;
+  --secondary-accent-color: #2dd4bf !important;
+  --primary-foreground-color: #eef6fc !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #07111b !important;
+  background-image: radial-gradient(ellipse 85% 55% at 50% -5%, rgba(56, 189, 248, 0.08) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(7, 17, 27, 0.9) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(186, 224, 255, 0.07) !important;
+  border: 1px solid rgba(56, 189, 248, 0.16) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #38bdf8 !important;
+  color: #04131f !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(7, 17, 27, 0) 0%, rgba(7, 17, 27, 0.9) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(56, 189, 248, 0.34) !important;
+  color: #f0f9ff !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(56, 189, 248, 0.28) !important;
+}
+`,
+  'crimson-theater.css': `/*
+ * @name Crimson Theater
+ * @description Plush obsidian-mahogany backdrop with bold cinema-crimson highlights and warm velvet depth.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #0e0809, #1b1012, #f43f5e
+ */
+:root {
+  --primary-background-color: #0e0809 !important;
+  --secondary-background-color: #1b1012 !important;
+  --primary-accent-color: #f43f5e !important;
+  --secondary-accent-color: #fb7185 !important;
+  --primary-foreground-color: #faf2f3 !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #0e0809 !important;
+  background-image: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(244, 63, 94, 0.08) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(16, 9, 10, 0.92) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(255, 232, 236, 0.06) !important;
+  border: 1px solid rgba(244, 63, 94, 0.16) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #e11d48 !important;
+  color: #ffffff !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(14, 8, 9, 0) 0%, rgba(14, 8, 9, 0.92) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(244, 63, 94, 0.35) !important;
+  color: #fff1f2 !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(244, 63, 94, 0.3) !important;
+}
+`,
+  'nordic-frost.css': `/*
+ * @name Nordic Frost
+ * @description Matte polar-slate surfaces with glacier-blue and aurora-mint accents for effortless binge comfort.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #181c24, #222834, #7aa2f7
+ */
+:root {
+  --primary-background-color: #181c24 !important;
+  --secondary-background-color: #222834 !important;
+  --primary-accent-color: #7aa2f7 !important;
+  --secondary-accent-color: #88c0d0 !important;
+  --primary-foreground-color: #eceff4 !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #181c24 !important;
+  background-image: radial-gradient(ellipse 85% 50% at 50% 0%, rgba(122, 162, 247, 0.07) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(24, 28, 36, 0.9) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(236, 239, 244, 0.07) !important;
+  border: 1px solid rgba(136, 192, 208, 0.16) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #7aa2f7 !important;
+  color: #0d1320 !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(24, 28, 36, 0) 0%, rgba(18, 22, 29, 0.9) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(122, 162, 247, 0.36) !important;
+  color: #f8fafc !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(136, 192, 208, 0.3) !important;
+}
+`,
+  'matcha-grove.css': `/*
+ * @name Matcha Grove
+ * @description Deep botanical pine-ink canvas with luminous sage-emerald and warm honey accents.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #09110e, #121f19, #34d399
+ */
+:root {
+  --primary-background-color: #09110e !important;
+  --secondary-background-color: #121f19 !important;
+  --primary-accent-color: #34d399 !important;
+  --secondary-accent-color: #eab308 !important;
+  --primary-foreground-color: #edf7f2 !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #09110e !important;
+  background-image: radial-gradient(ellipse 80% 50% at 50% 0%, rgba(52, 211, 153, 0.07) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(9, 17, 14, 0.9) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(237, 247, 242, 0.06) !important;
+  border: 1px solid rgba(52, 211, 153, 0.16) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #34d399 !important;
+  color: #041c13 !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(9, 17, 14, 0) 0%, rgba(9, 17, 14, 0.9) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(52, 211, 153, 0.34) !important;
+  color: #ecfdf5 !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(52, 211, 153, 0.28) !important;
+}
+`,
+  'tokyo-dusk.css': `/*
+ * @name Tokyo Dusk
+ * @description Twilight indigo-plum backdrop with warm sakura-rose and periwinkle highlights built for anime nights.
+ * @version 1.0.0
+ * @author Stremio Enhanced
+ * @swatches #0e0b16, #191328, #f472b6
+ */
+:root {
+  --primary-background-color: #0e0b16 !important;
+  --secondary-background-color: #191328 !important;
+  --primary-accent-color: #f472b6 !important;
+  --secondary-accent-color: #818cf8 !important;
+  --primary-foreground-color: #f6f1fa !important;
+}
+
+html:not(.se-offline-playing):not(:has([class*="player-container"])),
+body:not(:has([class*="player-container"])),
+#app:not(:has([class*="player-container"])),
+[class*="main-nav-bars-container"]:not(:has([class*="player-container"])) {
+  background-color: #0e0b16 !important;
+  background-image: radial-gradient(ellipse 85% 55% at 50% 0%, rgba(244, 114, 182, 0.08) 0%, transparent 65%) !important;
+}
+
+[class*="horizontal-nav-bar"],
+[class*="vertical-nav-bar"] {
+  background-color: rgba(14, 11, 22, 0.9) !important;
+  backdrop-filter: blur(14px) !important;
+}
+
+[class*="search-input-container"] {
+  background-color: rgba(246, 241, 250, 0.06) !important;
+  border: 1px solid rgba(244, 114, 182, 0.18) !important;
+}
+
+[class*="watch-button"],
+[class*="primary-button"] {
+  background-color: #f472b6 !important;
+  color: #1b0914 !important;
+}
+
+[class*="control-bar-container"] {
+  background: linear-gradient(180deg, rgba(14, 11, 22, 0) 0%, rgba(14, 11, 22, 0.92) 100%) !important;
+}
+
+::selection {
+  background-color: rgba(244, 114, 182, 0.35) !important;
+  color: #fdf2f8 !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(244, 114, 182, 0.3) !important;
 }
 `,
 };
@@ -134,6 +475,26 @@ export interface ParsedExtensionHeader {
   description: string;
   version: string;
   author: string;
+  swatches?: string[];
+}
+
+function parseSwatchList(raw: string): string[] {
+  const hexMatches = raw.match(/#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/g) ?? [];
+  return Array.from(new Set(hexMatches.map((c) => c.toLowerCase()))).slice(0, 4);
+}
+
+function extractCssFallbackSwatches(content: string): string[] {
+  const vars = [
+    /--primary-background-color\s*:\s*(#[0-9a-fA-F]{3,6})/i,
+    /--secondary-background-color\s*:\s*(#[0-9a-fA-F]{3,6})/i,
+    /--primary-accent-color\s*:\s*(#[0-9a-fA-F]{3,6})/i,
+  ];
+  const found: string[] = [];
+  for (const re of vars) {
+    const m = content.match(re);
+    if (m?.[1]) found.push(m[1].toLowerCase());
+  }
+  return Array.from(new Set(found));
 }
 
 export function parseExtensionHeader(content: string, fallbackId: string): ParsedExtensionHeader {
@@ -141,7 +502,7 @@ export function parseExtensionHeader(content: string, fallbackId: string): Parse
   const fields: Record<string, string> = {};
 
   for (const line of headLines) {
-    const match = line.match(/@(name|description|version|author)\s+(.+?)(?:\s*\*\/)?$/i);
+    const match = line.match(/@(name|description|version|author|swatches)\s+(.+?)(?:\s*\*\/)?$/i);
     if (match) {
       const key = match[1].toLowerCase();
       const value = match[2].trim();
@@ -151,11 +512,18 @@ export function parseExtensionHeader(content: string, fallbackId: string): Parse
     }
   }
 
+  const swatches = fields.swatches
+    ? parseSwatchList(fields.swatches)
+    : fallbackId.toLowerCase().endsWith('.css')
+      ? extractCssFallbackSwatches(content)
+      : [];
+
   return {
     name: fields.name || fallbackId.replace(/\.(js|css)$/i, ''),
     description: fields.description || 'Local extension file.',
     version: fields.version || '1.0.0',
     author: fields.author || 'Local',
+    ...(swatches.length > 0 ? { swatches } : {}),
   };
 }
 
@@ -196,24 +564,74 @@ export class ExtensionManager {
     mkdirSync(this.themesDir, { recursive: true });
     mkdirSync(this.pluginDataDir, { recursive: true });
 
-    const markerPath = join(baseDir, '.extensions-initialized');
-    if (existsSync(markerPath)) return;
+    const legacyMarkerPath = join(baseDir, '.extensions-initialized');
+    const seededPath = join(baseDir, '.extensions-seeded.json');
+
+    let seededThemes = new Set<string>();
+    let seededPlugins = new Set<string>();
+    let dirty = false;
+
+    if (existsSync(seededPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(seededPath, 'utf8')) as {
+          themes?: unknown;
+          plugins?: unknown;
+        };
+        if (Array.isArray(parsed?.themes)) {
+          seededThemes = new Set(parsed.themes.filter((v): v is string => typeof v === 'string'));
+        }
+        if (Array.isArray(parsed?.plugins)) {
+          seededPlugins = new Set(parsed.plugins.filter((v): v is string => typeof v === 'string'));
+        }
+      } catch {
+        dirty = true;
+      }
+    } else if (existsSync(legacyMarkerPath)) {
+      // Existing user upgrading from an earlier release: preserve any deletions of legacy starters,
+      // while still seeding all newly added built-in themes.
+      seededThemes = new Set(LEGACY_STARTER_THEMES);
+      seededPlugins = new Set(LEGACY_STARTER_PLUGINS);
+      dirty = true;
+    }
 
     for (const [filename, content] of Object.entries(STARTER_THEMES)) {
+      if (seededThemes.has(filename)) continue;
       const target = join(this.themesDir, filename);
       if (!existsSync(target)) {
         writeFileSync(target, content, 'utf8');
       }
+      seededThemes.add(filename);
+      dirty = true;
     }
 
     for (const [filename, content] of Object.entries(STARTER_PLUGINS)) {
+      if (seededPlugins.has(filename)) continue;
       const target = join(this.pluginsDir, filename);
       if (!existsSync(target)) {
         writeFileSync(target, content, 'utf8');
       }
+      seededPlugins.add(filename);
+      dirty = true;
     }
 
-    writeFileSync(markerPath, new Date().toISOString(), 'utf8');
+    if (dirty || !existsSync(seededPath)) {
+      writeFileSync(
+        seededPath,
+        JSON.stringify(
+          {
+            themes: Array.from(seededThemes),
+            plugins: Array.from(seededPlugins),
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+
+    if (!existsSync(legacyMarkerPath)) {
+      writeFileSync(legacyMarkerPath, new Date().toISOString(), 'utf8');
+    }
   }
 
   private getDirectoryForKind(kind: ExtensionKind): string {
@@ -275,6 +693,7 @@ export class ExtensionManager {
           enabled: enabledIds.has(entry),
           filePath: fullPath,
           sizeBytes: stats.size,
+          ...(header.swatches ? { swatches: header.swatches } : {}),
         });
       } catch {
         // Ignore unreadable entries
@@ -286,9 +705,10 @@ export class ExtensionManager {
 
   listExtensions(): ExtensionListResponse {
     const settings = this.settingsStore.get();
+    const activeTheme = settings.enabledThemes.slice(0, 1);
     return {
       plugins: this.scanKind('plugin', new Set(settings.enabledPlugins)),
-      themes: this.scanKind('theme', new Set(settings.enabledThemes)),
+      themes: this.scanKind('theme', new Set(activeTheme)),
       pluginsDir: this.pluginsDir,
       themesDir: this.themesDir,
     };
@@ -305,16 +725,16 @@ export class ExtensionManager {
 
   getEnabledThemeSources(): Array<{ id: string; css: string }> {
     const settings = this.settingsStore.get();
-    const results: Array<{ id: string; css: string }> = [];
-    for (const id of settings.enabledThemes) {
+    // Enforce single active theme
+    for (const id of settings.enabledThemes.slice(0, 1)) {
       try {
         const css = this.readSource('theme', id);
-        results.push({ id, css });
+        return [{ id, css }];
       } catch {
         // Theme file may have been removed; skip safely
       }
     }
-    return results;
+    return [];
   }
 
   getEnabledPluginScripts(): PluginScriptEntry[] {
@@ -341,16 +761,22 @@ export class ExtensionManager {
       this.resolveSafePath(kind, id);
     }
     const settings = this.settingsStore.get();
-    const listKey = kind === 'plugin' ? 'enabledPlugins' : 'enabledThemes';
-    const current = new Set(settings[listKey]);
 
+    if (kind === 'theme') {
+      // Strictly one active theme at a time; disabling clears back to Stremio's original theme
+      const nextThemes = enabled ? [id] : settings.enabledThemes.filter((existing) => existing !== id);
+      this.settingsStore.update({ enabledThemes: nextThemes.slice(0, 1) });
+      return this.listExtensions();
+    }
+
+    const current = new Set(settings.enabledPlugins);
     if (enabled) {
       current.add(id);
     } else {
       current.delete(id);
     }
 
-    this.settingsStore.update({ [listKey]: Array.from(current) });
+    this.settingsStore.update({ enabledPlugins: Array.from(current) });
     return this.listExtensions();
   }
 

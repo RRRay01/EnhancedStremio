@@ -278,10 +278,18 @@ export class StremioThemeSync {
   private cachedCanvasBg: string | null = null;
   private cachedPrimaryAccent: string | null = null;
   private cachedSecondaryAccent: string | null = null;
+  // Baseline colors sampled when NO custom user theme is active, so disabling a theme while inside
+  // our Settings overlay immediately restores Stremio's exact original colors.
+  private nativeBaselineBg: string | null = null;
+  private nativeBaselineAccent: string | null = null;
+  private nativeBaselineSecondary: string | null = null;
   private lastThemeNameHint: string | null = null;
+  private lastCustomThemeId: string | null = null;
+  private rafRefreshId: number | null = null;
 
   private readonly onWindowResize = () => this.scheduleSync();
   private readonly onHashChange = () => this.scheduleSync();
+  private readonly onThemeChange = () => this.refreshTheme();
   private readonly onTopBarClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
@@ -297,6 +305,7 @@ export class StremioThemeSync {
     window.addEventListener('resize', this.onWindowResize);
     window.addEventListener('hashchange', this.onHashChange);
     window.addEventListener('se:routechange', this.onHashChange);
+    window.addEventListener('se:themechange', this.onThemeChange);
 
     this.observer = new MutationObserver((mutations) => {
       if (this.isApplying) return;
@@ -444,6 +453,22 @@ export class StremioThemeSync {
     return null;
   }
 
+  refreshTheme(): void {
+    this.cachedCanvasBg = null;
+    this.cachedPrimaryAccent = null;
+    this.cachedSecondaryAccent = null;
+    this.lastSig = '';
+    this.syncNow();
+    if (this.rafRefreshId !== null) {
+      window.cancelAnimationFrame(this.rafRefreshId);
+    }
+    this.rafRefreshId = window.requestAnimationFrame(() => {
+      this.rafRefreshId = null;
+      this.lastSig = '';
+      this.syncNow();
+    });
+  }
+
   syncNow(): void {
     const topbar = this.findHorizontalNavBar();
     if (topbar !== this.observedTopbar) {
@@ -472,31 +497,53 @@ export class StremioThemeSync {
     }
     this.topbarHeightPx = topHeight;
 
+    const customThemeEl = document.getElementById('se-active-theme-style');
+    const activeCustomThemeId = customThemeEl?.getAttribute('data-se-theme-id') || null;
     const liveBg = sampleCanvasBackground();
     const liveAccent = samplePrimaryAccent();
     const liveSecondary = sampleSecondaryAccent();
     const themeNameHint = readStremioThemeNameHint();
 
-    // If Stremio switched themes (background color or theme name changed), clear stale cached accents
+    // If Stremio or our custom theme changed, clear stale cached accents immediately
     if (
+      activeCustomThemeId !== this.lastCustomThemeId ||
       (liveBg && this.cachedCanvasBg && liveBg !== this.cachedCanvasBg) ||
       themeNameHint !== this.lastThemeNameHint
     ) {
+      this.cachedCanvasBg = null;
       this.cachedPrimaryAccent = null;
       this.cachedSecondaryAccent = null;
       this.lastThemeNameHint = themeNameHint;
+      this.lastCustomThemeId = activeCustomThemeId;
+    }
+
+    if (!activeCustomThemeId) {
+      if (liveBg) this.nativeBaselineBg = liveBg;
+      if (liveAccent) this.nativeBaselineAccent = liveAccent;
+      if (liveSecondary) this.nativeBaselineSecondary = liveSecondary;
     }
 
     if (liveBg) this.cachedCanvasBg = liveBg;
     if (liveAccent) this.cachedPrimaryAccent = liveAccent;
     if (liveSecondary) this.cachedSecondaryAccent = liveSecondary;
 
+    const effectiveBg =
+      liveBg ?? this.cachedCanvasBg ?? (!activeCustomThemeId ? this.nativeBaselineBg : null);
+    const effectiveAccent =
+      liveAccent ??
+      this.cachedPrimaryAccent ??
+      (!activeCustomThemeId ? this.nativeBaselineAccent : null);
+    const effectiveSecondary =
+      liveSecondary ??
+      this.cachedSecondaryAccent ??
+      (!activeCustomThemeId ? this.nativeBaselineSecondary : null);
+
     const tokens = deriveStremioThemeTokens({
-      canvasBg: liveBg ?? this.cachedCanvasBg,
-      primaryAccent: liveAccent ?? this.cachedPrimaryAccent,
-      secondaryAccent: liveSecondary ?? this.cachedSecondaryAccent,
+      canvasBg: effectiveBg,
+      primaryAccent: effectiveAccent,
+      secondaryAccent: effectiveSecondary,
       fontFamily: sampleFontFamily(),
-      themeNameHint,
+      themeNameHint: activeCustomThemeId ? null : themeNameHint,
     });
 
     const sig = `${topHeight}|${tokens.bgCanvas}|${tokens.accent}|${tokens.toggleOn}|${tokens.fontFamily}`;
@@ -563,6 +610,11 @@ export class StremioThemeSync {
     window.removeEventListener('resize', this.onWindowResize);
     window.removeEventListener('hashchange', this.onHashChange);
     window.removeEventListener('se:routechange', this.onHashChange);
+    window.removeEventListener('se:themechange', this.onThemeChange);
+    if (this.rafRefreshId !== null) {
+      window.cancelAnimationFrame(this.rafRefreshId);
+      this.rafRefreshId = null;
+    }
     if (this.syncTimer !== null) {
       window.clearTimeout(this.syncTimer);
       this.syncTimer = null;

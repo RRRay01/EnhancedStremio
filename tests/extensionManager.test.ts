@@ -102,4 +102,82 @@ describe('ExtensionManager & SettingsStore', () => {
     expect(manager.pluginStorageGet('custom-test.js', 'offsetSec')).toBe(2.5);
     expect(manager.pluginStorageGet('custom-test.js', 'missing')).toBeUndefined();
   });
+
+  it('enforces a single active theme at a time and restores original theme when disabled', () => {
+    const store = new SettingsStore(tempDir);
+    const manager = new ExtensionManager(tempDir, store);
+
+    const initial = manager.listExtensions();
+    expect(initial.themes.length).toBeGreaterThanOrEqual(8);
+
+    // Enable first theme
+    const afterFirst = manager.toggleExtension('theme', 'cinema-noir.css', true);
+    expect(afterFirst.themes.filter((t) => t.enabled).map((t) => t.id)).toEqual([
+      'cinema-noir.css',
+    ]);
+    expect(manager.getEnabledThemeSources().map((t) => t.id)).toEqual(['cinema-noir.css']);
+
+    // Enabling a second theme must automatically disable the first
+    const afterSecond = manager.toggleExtension('theme', 'midnight-ocean.css', true);
+    expect(afterSecond.themes.filter((t) => t.enabled).map((t) => t.id)).toEqual([
+      'midnight-ocean.css',
+    ]);
+    expect(manager.getEnabledThemeSources().map((t) => t.id)).toEqual(['midnight-ocean.css']);
+
+    // Disabling the active theme must leave zero themes enabled
+    const afterDisable = manager.toggleExtension('theme', 'midnight-ocean.css', false);
+    expect(afterDisable.themes.filter((t) => t.enabled)).toEqual([]);
+    expect(manager.getEnabledThemeSources()).toEqual([]);
+
+    // Persisted settings must also be empty
+    const reloaded = new SettingsStore(tempDir);
+    expect(reloaded.get().enabledThemes).toEqual([]);
+  });
+
+  it('normalizes legacy multi-theme settings to at most one active theme', () => {
+    writeFileSync(
+      join(tempDir, 'settings.json'),
+      JSON.stringify({ enabledThemes: ['cinema-noir.css', 'tokyo-dusk.css'] }),
+      'utf8',
+    );
+    const store = new SettingsStore(tempDir);
+    expect(store.get().enabledThemes).toEqual(['cinema-noir.css']);
+
+    const manager = new ExtensionManager(tempDir, store);
+    expect(manager.listExtensions().themes.filter((t) => t.enabled).map((t) => t.id)).toEqual([
+      'cinema-noir.css',
+    ]);
+  });
+
+  it('seeds newly added built-in themes for existing installs without resurrecting deleted legacy starters', () => {
+    writeFileSync(join(tempDir, '.extensions-initialized'), '2026-01-01T00:00:00.000Z', 'utf8');
+    const store = new SettingsStore(tempDir);
+    const manager = new ExtensionManager(tempDir, store);
+
+    const ids = manager.listExtensions().themes.map((t) => t.id);
+    // Legacy starters are not resurrected if missing on an upgraded install
+    expect(ids).not.toContain('amoled-dark.css');
+    expect(ids).not.toContain('clean-player.css');
+    // Newly added built-in themes ARE seeded automatically
+    expect(ids).toContain('cinema-noir.css');
+    expect(ids).toContain('midnight-ocean.css');
+    expect(ids).toContain('crimson-theater.css');
+    expect(ids).toContain('nordic-frost.css');
+    expect(ids).toContain('matcha-grove.css');
+    expect(ids).toContain('tokyo-dusk.css');
+  });
+
+  it('parses theme swatches and keeps all built-in themes safe for libmpv player transparency', () => {
+    const store = new SettingsStore(tempDir);
+    const manager = new ExtensionManager(tempDir, store);
+
+    for (const theme of manager.listExtensions().themes) {
+      expect(theme.swatches && theme.swatches.length).toBeGreaterThanOrEqual(3);
+      const css = manager.readSource('theme', theme.id);
+      if (css.includes('#app')) {
+        expect(css).toContain(':not(:has([class*="player-container"]))');
+        expect(css).toContain('html:not(.se-offline-playing)');
+      }
+    }
+  });
 });

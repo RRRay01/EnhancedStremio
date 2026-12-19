@@ -174,6 +174,7 @@ export interface ExtensionMetadata {
   enabled: boolean;
   filePath: string;
   sizeBytes: number;
+  swatches?: string[];
 }
 
 export interface ExtensionListResponse {

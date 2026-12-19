@@ -476,7 +476,7 @@ async function syncInjectedThemes(
     const wc = win.webContents;
     if (!isStremioPageUrl(wc.getURL())) return;
 
-    // Remove previously injected CSS keys
+    // Clean up any legacy insertCSS keys if present
     for (const [, key] of insertedThemeKeys) {
       try {
         await wc.removeInsertedCSS(key);
@@ -487,13 +487,43 @@ async function syncInjectedThemes(
     insertedThemeKeys.clear();
 
     const themes = extensionManager.getEnabledThemeSources();
-    for (const theme of themes) {
-      try {
-        const key = await wc.insertCSS(theme.css, { cssOrigin: 'user' });
-        insertedThemeKeys.set(theme.id, key);
-      } catch (err) {
-        console.error(`[StremioEnhanced] Failed to inject theme ${theme.id}:`, err);
+    const activeTheme = themes[0] ?? null;
+
+    // Manage the active theme via a single deterministic <style> element so disabling a theme
+    // removes every rule cleanly and immediately restores Stremio's original theme (unlike
+    // webContents.removeInsertedCSS with cssOrigin: 'user', which can leave :root vars stale).
+    const payload = JSON.stringify(
+      activeTheme ? { id: activeTheme.id, css: activeTheme.css } : null,
+    );
+    const script = `(() => {
+      const theme = ${payload};
+      const existing = document.querySelectorAll('style#se-active-theme-style, style[data-se-theme-id]');
+      for (const el of existing) el.remove();
+      if (theme && typeof theme.css === 'string') {
+        const style = document.createElement('style');
+        style.id = 'se-active-theme-style';
+        style.setAttribute('data-se-theme-id', String(theme.id || ''));
+        style.textContent = theme.css;
+        const container = document.head || document.documentElement;
+        const offlineViewportStyle = document.getElementById('se-offline-player-viewport');
+        if (offlineViewportStyle && offlineViewportStyle.parentNode === container) {
+          container.insertBefore(style, offlineViewportStyle);
+        } else {
+          container.appendChild(style);
+        }
       }
+      if (document.documentElement) {
+        void document.documentElement.offsetHeight;
+      }
+      window.dispatchEvent(new CustomEvent('se:themechange', {
+        detail: { themeId: theme ? theme.id : null },
+      }));
+    })();`;
+
+    try {
+      await wc.executeJavaScript(script, true);
+    } catch (err) {
+      console.error('[StremioEnhanced] Failed to sync active theme:', err);
     }
   };
   themeSyncChain = themeSyncChain.then(run, run);

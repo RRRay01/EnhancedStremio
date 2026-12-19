@@ -1395,6 +1395,28 @@ export class EnhancedPanel {
         .divider-row:last-child {
           padding-bottom: 0;
         }
+        .theme-title-row {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+          flex-wrap: wrap;
+        }
+        .theme-swatches {
+          display: inline-flex;
+          align-items: center;
+          gap: 4px;
+          padding: 3px 6px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.05);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .theme-swatch-dot {
+          width: 10px;
+          height: 10px;
+          border-radius: 50%;
+          border: 1px solid rgba(255, 255, 255, 0.24);
+          display: inline-block;
+        }
 
         .kv-row {
           display: flex;
@@ -2176,6 +2198,7 @@ export class EnhancedPanel {
 
   setExtensions(list: ExtensionListResponse): void {
     this.extensions = list;
+    this.themeSync.refreshTheme();
     if (
       this.isOpen &&
       this.activeView === 'settings' &&
@@ -4031,9 +4054,11 @@ export class EnhancedPanel {
     const dirLabel = kind === 'plugin' ? this.extensions?.pluginsDir : this.extensions?.themesDir;
     const isPlugin = kind === 'plugin';
 
+    const activeTheme = !isPlugin ? items.find((item) => item.enabled) ?? null : null;
+
     const noticeHtml = isPlugin
       ? `<div class="notice"><strong>Opt-in security:</strong> Local <code>.js</code> plugins start disabled by default. Inspect code via <strong>View Source</strong> before enabling.</div>`
-      : `<div class="notice"><strong>Live CSS themes:</strong> Drop any <code>.css</code> file into your Themes folder to hot-reload styles without restarting.</div>`;
+      : `<div class="notice"><strong>Single active theme:</strong> Only one CSS theme can be active at a time. Turn off the active theme (or click <strong>Restore Original</strong>) to return to Stremio's default look. Drop any <code>.css</code> file into your Themes folder to hot-reload.</div>`;
 
     const listHtml =
       items.length === 0
@@ -4056,11 +4081,28 @@ export class EnhancedPanel {
                 }
               }
 
+              const validSwatches =
+                !isPlugin && Array.isArray(item.swatches)
+                  ? item.swatches.filter((c) => /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c))
+                  : [];
+              const swatchesHtml =
+                validSwatches.length > 0
+                  ? `<span class="theme-swatches" aria-hidden="true">${validSwatches
+                      .map(
+                        (hex) =>
+                          `<span class="theme-swatch-dot" style="background:${escapeHtml(hex)};"></span>`,
+                      )
+                      .join('')}</span>`
+                  : '';
+
               return `
                 <div class="divider-row">
                   <div class="row" style="align-items:flex-start;">
                     <div style="min-width:0; flex:1;">
-                      <div class="setting-label">${escapeHtml(item.name)}</div>
+                      <div class="theme-title-row">
+                        <div class="setting-label">${escapeHtml(item.name)}</div>
+                        ${swatchesHtml}
+                      </div>
                       <div class="section-meta se-tabular" style="margin-top:2px;">
                         ${escapeHtml(item.id)} · v${escapeHtml(item.version)} · ${escapeHtml(item.author)} · <span class="se-status ${statusCls}">${statusText}</span>
                       </div>
@@ -4091,6 +4133,7 @@ export class EnhancedPanel {
           <button class="seg-btn ${!isPlugin ? 'active' : ''}" type="button" data-ext-kind="theme">Themes (${themesCount})</button>
         </div>
         <div class="row-wrap">
+          ${activeTheme ? `<button class="btn" type="button" data-action="restore-original-theme" data-active-theme-id="${escapeHtml(activeTheme.id)}">Restore Original</button>` : ''}
           <button class="btn primary" type="button" data-action="open-folder">${SE_ICONS.folder} Open ${isPlugin ? 'Plugins' : 'Themes'} Folder</button>
           <button class="btn" type="button" data-action="refresh-ext">${SE_ICONS.refresh} Refresh</button>
         </div>
@@ -4113,6 +4156,24 @@ export class EnhancedPanel {
       });
     }
 
+    pane
+      .querySelector<HTMLButtonElement>('[data-action="restore-original-theme"]')
+      ?.addEventListener('click', (e) => {
+        const activeId = (e.currentTarget as HTMLButtonElement).dataset.activeThemeId;
+        if (!activeId) return;
+        void this.bridge.toggleExtension('theme', activeId, false).then((updated) => {
+          this.extensions = updated;
+          this.themeSync.refreshTheme();
+          if (
+            this.isOpen &&
+            this.activeView === 'settings' &&
+            this.settingsCategory === 'extensions'
+          ) {
+            this.renderActiveView();
+          }
+        });
+      });
+
     pane.querySelector('[data-action="open-folder"]')?.addEventListener('click', () => {
       void this.bridge.openExtensionsFolder(kind);
     });
@@ -4125,6 +4186,9 @@ export class EnhancedPanel {
         const id = input.dataset.extToggle!;
         void this.bridge.toggleExtension(kind, id, input.checked).then((updated) => {
           this.extensions = updated;
+          if (kind === 'theme') {
+            this.themeSync.refreshTheme();
+          }
           if (
             this.isOpen &&
             this.activeView === 'settings' &&
