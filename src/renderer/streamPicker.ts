@@ -13,6 +13,58 @@ interface ParsedDetailRoute {
   videoId: string;
 }
 
+const GENERIC_PAGE_TITLE_RE = /^stremio(?:\s*[-–—:|]\s*freedom to stream)?$/i;
+
+function extractDetailPageMetadata(imdbId: string): { title: string; poster?: string } {
+  let title = '';
+  const logoImg = document.querySelector<HTMLImageElement>(
+    '[class*="meta-info-container"] img[class*="logo-"], [class*="meta-details"] img[class*="logo-"]',
+  );
+  const logoTitle = (logoImg?.getAttribute('title') || logoImg?.getAttribute('alt') || '').trim();
+  if (logoTitle && !GENERIC_PAGE_TITLE_RE.test(logoTitle)) {
+    title = logoTitle;
+  }
+
+  if (!title) {
+    const titleSelectors = [
+      '[class*="meta-info-container"] [class*="logo-placeholder"]',
+      '[class*="meta-info-container"] [class*="name-"]',
+      '[class*="meta-info-container"] [class*="title-"]',
+      '[class*="meta-details"] h1',
+      '[class*="meta-details"] [class*="name-"]',
+    ];
+    for (const sel of titleSelectors) {
+      const text = document.querySelector<HTMLElement>(sel)?.textContent?.trim() ?? '';
+      if (text && text.length >= 2 && text.length <= 160 && !GENERIC_PAGE_TITLE_RE.test(text)) {
+        title = text;
+        break;
+      }
+    }
+  }
+
+  if (!title) {
+    const docTitle = (document.title || '')
+      .replace(/\s*[-–—|]\s*Stremio.*$/i, '')
+      .replace(/^Stremio\s*[-–—|]\s*/i, '')
+      .trim();
+    if (docTitle && !GENERIC_PAGE_TITLE_RE.test(docTitle) && !/^freedom to stream$/i.test(docTitle)) {
+      title = docTitle;
+    }
+  }
+
+  let poster: string | undefined;
+  const posterImg = document.querySelector<HTMLImageElement>(
+    `img[src*="metahub.space/poster"][src*="${imdbId}"], [class*="meta-info-container"] img[class*="poster-"]`,
+  );
+  if (posterImg?.src && /^https?:\/\//i.test(posterImg.src)) {
+    poster = posterImg.src;
+  } else if (/^tt\d+$/i.test(imdbId)) {
+    poster = `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
+  }
+
+  return { title: title || imdbId, poster };
+}
+
 function parseDetailRouteFromHash(hash: string): ParsedDetailRoute | null {
   const clean = (hash.replace(/^#\/?/, '').split('?')[0] ?? '').replace(/\/+$/, '');
   const parts = clean.split('/').map((p) => {
@@ -675,16 +727,15 @@ export class StreamPickerUI {
         const parts = this.currentRoute.videoId.split(':');
         const season = parts.length >= 3 ? Number(parts[1]) : undefined;
         const episode = parts.length >= 3 ? Number(parts[2]) : undefined;
-        const pageTitle =
-          (document.title || 'Stremio Video').replace(/\s*[-–|]\s*Stremio.*$/i, '').trim() ||
-          this.currentRoute.imdbId;
+        const meta = extractDetailPageMetadata(this.currentRoute.imdbId);
         void this.bridge
           .startDownload({
-            title: pageTitle,
+            title: meta.title,
             imdbId: this.currentRoute.imdbId,
             type: this.currentRoute.type,
             season: Number.isFinite(season) ? season : undefined,
             episode: Number.isFinite(episode) ? episode : undefined,
+            poster: meta.poster,
             streamUrl: target.stream.url,
             infoHash: target.stream.infoHash,
             fileIdx: target.stream.fileIdx,

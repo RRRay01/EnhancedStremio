@@ -1,6 +1,7 @@
 import {
   buildOfflineLibraryViewModel,
   extractEpisodeDisplayName,
+  extractOfflineMovieTitle,
   formatEpisodeTag,
   formatStorageBytes,
   type OfflineFilterMode,
@@ -35,13 +36,27 @@ export interface OfflineLibraryViewCallbacks {
 const POSTER_PLAY_ICON =
   '<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v13.72L19 12 8 5.14z"/></svg>';
 
-function renderPosterArt(poster: string | undefined, title: string, isSeries: boolean): string {
+function resolvePosterUrl(poster: string | undefined, imdbId: string | undefined): string | undefined {
+  if (poster && /^https?:\/\//i.test(poster)) return poster;
+  if (imdbId && /^tt\d+$/i.test(imdbId)) {
+    return `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
+  }
+  return undefined;
+}
+
+function renderPosterArt(
+  poster: string | undefined,
+  title: string,
+  isSeries: boolean,
+  imdbId?: string,
+): string {
   const icon = isSeries ? SE_ICONS.tv : SE_ICONS.film;
-  if (poster) {
+  const resolvedPoster = resolvePosterUrl(poster, imdbId);
+  if (resolvedPoster) {
     return `
       <img
         class="st-poster-img"
-        src="${escapeHtml(poster)}"
+        src="${escapeHtml(resolvedPoster)}"
         alt="${escapeHtml(title)}"
         referrerpolicy="no-referrer"
         loading="lazy"
@@ -162,7 +177,7 @@ function renderSelectedSeriesDrawer(
     <section class="off-series-drawer" aria-label="${escapeHtml(group.title)} episodes">
       <div class="off-series-drawer-head">
         <div class="off-series-drawer-thumb">
-          ${renderPosterArt(group.poster, group.title, true)}
+          ${renderPosterArt(group.poster, group.title, true, group.imdbId)}
         </div>
         <div style="min-width:0; flex:1;">
           <h3 class="off-series-drawer-title">${escapeHtml(group.title)}</h3>
@@ -252,7 +267,7 @@ export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): 
     posterCards.push(`
       <article class="st-poster-card ${isSelected || isPlayingAny ? 'selected' : ''}" data-off-series-card="${escapeHtml(group.key)}">
         <div class="st-poster-frame">
-          ${renderPosterArt(group.poster, group.title, true)}
+          ${renderPosterArt(group.poster, group.title, true, group.imdbId)}
           <span class="st-badge-check" title="Saved offline" aria-hidden="true">${SE_ICONS.check}</span>
           <span class="st-badge-count se-tabular" title="${group.episodes.length} saved episodes">${escapeHtml(epBadge)}</span>
           ${
@@ -285,6 +300,7 @@ export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): 
 
   for (const item of vm.movieItems) {
     const isPlaying = state.activeOfflineFilePath === item.filePath;
+    const displayTitle = extractOfflineMovieTitle(item);
     const sizeText = formatStorageBytes(Math.max(item.bytesDownloaded || 0, item.totalBytes || 0));
     const subLabel = [
       sizeText,
@@ -296,16 +312,16 @@ export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): 
     posterCards.push(`
       <article class="st-poster-card ${isPlaying ? 'selected' : ''}">
         <div class="st-poster-frame">
-          ${renderPosterArt(item.poster, item.title, false)}
+          ${renderPosterArt(item.poster, displayTitle, false, item.imdbId)}
           <span class="st-badge-check" title="Saved offline" aria-hidden="true">${SE_ICONS.check}</span>
-          <button class="st-poster-delete" type="button" data-dl-delete="${escapeHtml(item.id)}" title="Delete ${escapeHtml(item.title)}" aria-label="Delete ${escapeHtml(item.title)}">${SE_ICONS.trash}</button>
+          <button class="st-poster-delete" type="button" data-dl-delete="${escapeHtml(item.id)}" title="Delete ${escapeHtml(displayTitle)}" aria-label="Delete ${escapeHtml(displayTitle)}">${SE_ICONS.trash}</button>
           <button
             class="st-play-circle ${isPlaying ? 'playing' : ''}"
             type="button"
             ${
               isPlaying
-                ? `data-dl-stop-offline="1" aria-label="Stop ${escapeHtml(item.title)}"`
-                : `data-dl-play="${escapeHtml(item.id)}" aria-label="Play ${escapeHtml(item.title)}"`
+                ? `data-dl-stop-offline="1" aria-label="Stop ${escapeHtml(displayTitle)}"`
+                : `data-dl-play="${escapeHtml(item.id)}" aria-label="Play ${escapeHtml(displayTitle)}"`
             }
           >
             ${isPlaying ? SE_ICONS.pause : POSTER_PLAY_ICON}
@@ -316,9 +332,9 @@ export function buildOfflineLibraryContentHtml(state: OfflineLibraryViewState): 
           class="st-poster-title-btn"
           type="button"
           ${isPlaying ? 'data-dl-stop-offline="1"' : `data-dl-play="${escapeHtml(item.id)}"`}
-          title="${escapeHtml(item.title)}"
+          title="${escapeHtml(displayTitle)}"
         >
-          <span class="st-poster-title">${escapeHtml(item.title)}</span>
+          <span class="st-poster-title">${escapeHtml(displayTitle)}</span>
           <span class="st-poster-sub se-tabular">${escapeHtml(subLabel)}</span>
         </button>
       </article>

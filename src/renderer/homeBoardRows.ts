@@ -31,6 +31,7 @@ interface NativeRowClasses {
   itemsContainerClass: string;
   metaItemClass: string;
   metaItemLinkClass: string;
+  posterDirectChild: boolean;
   posterContainerClass: string;
   posterImageLayerClass: string;
   posterImageClass: string;
@@ -219,7 +220,10 @@ export class HomeBoardRows {
     const seeAllIcon = seeAll?.querySelector<SVGElement>('[class*="icon-"]');
     const itemsContainer = sampleRow.querySelector<HTMLElement>('[class*="meta-items-container-"]');
     const metaItem = itemsContainer?.querySelector<HTMLElement>('[class*="meta-item-container-"]');
-    const metaItemLink = metaItem?.querySelector<HTMLElement>('[class*="meta-item-link-"]');
+    const metaItemLink =
+      metaItem?.querySelector<HTMLElement>('[class*="meta-item-link-"]') ??
+      metaItem?.querySelector<HTMLAnchorElement>('a[href]') ??
+      null;
     const posterContainer = metaItem?.querySelector<HTMLElement>('[class*="poster-container-"]');
     const posterImageLayer = metaItem?.querySelector<HTMLElement>('[class*="poster-image-layer-"]');
     const posterImage = metaItem?.querySelector<HTMLElement>('[class*="poster-image-"]:not([class*="poster-image-layer-"])');
@@ -229,6 +233,14 @@ export class HomeBoardRows {
     if (!header || !itemsContainer || !metaItem || !posterContainer || !titleLabel) {
       return null;
     }
+
+    // In Stremio Web v5, MetaItem itself is the <a> (meta-item-container-*) with
+    // poster-container-* and title-bar-container-* as direct children. Preserving exact
+    // direct-child nesting ensures native :hover/:focus outlines & animations match 1:1.
+    const posterDirectChild =
+      posterContainer.parentElement === metaItem ||
+      !metaItemLink ||
+      posterContainer.parentElement !== metaItemLink;
 
     // Deduplicate classes on sampleRow & metaItem and strip transient animation class
     const dedupe = (cls: string) =>
@@ -245,6 +257,7 @@ export class HomeBoardRows {
       itemsContainerClass: itemsContainer.className,
       metaItemClass: dedupe(metaItem.className),
       metaItemLinkClass: metaItemLink?.className ?? '',
+      posterDirectChild,
       posterContainerClass: posterContainer.className,
       posterImageLayerClass: posterImageLayer?.className ?? '',
       posterImageClass: posterImage?.className ?? '',
@@ -480,17 +493,29 @@ export class HomeBoardRows {
         ? `<img class="${escapeHtml(tpl.posterImageClass)}" src="${escapeHtml(item.poster)}" alt=" " loading="lazy">`
         : `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:12px;text-align:center;font-size:0.9rem;font-weight:600;color:rgba(255,255,255,0.65);">${escapeHtml(item.name)}</div>`;
 
+      const innerHtml = `
+        <div class="${escapeHtml(tpl.posterContainerClass)}">
+          <div class="${escapeHtml(tpl.posterImageLayerClass)}">
+            ${posterHtml}
+          </div>
+        </div>
+        <div class="${escapeHtml(tpl.titleBarContainerClass)}">
+          <div class="${escapeHtml(tpl.titleLabelClass)}">${escapeHtml(item.name)}</div>
+        </div>
+      `;
+
+      if (tpl.posterDirectChild) {
+        return `
+          <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemClass)}" href="${href}">
+            ${innerHtml}
+          </a>
+        `;
+      }
+
       return `
         <div class="${escapeHtml(tpl.metaItemClass)}">
           <a tabindex="0" title="${escapeHtml(item.tooltip)}" data-se-item-id="${escapeHtml(item.id)}" class="${escapeHtml(tpl.metaItemLinkClass)}" href="${href}">
-            <div class="${escapeHtml(tpl.posterContainerClass)}">
-              <div class="${escapeHtml(tpl.posterImageLayerClass)}">
-                ${posterHtml}
-              </div>
-            </div>
-            <div class="${escapeHtml(tpl.titleBarContainerClass)}">
-              <div class="${escapeHtml(tpl.titleLabelClass)}">${escapeHtml(item.name)}</div>
-            </div>
+            ${innerHtml}
           </a>
         </div>
       `;

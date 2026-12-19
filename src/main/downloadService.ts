@@ -34,6 +34,33 @@ const MAX_REDIRECTS = 6;
 const PROGRESS_EMIT_INTERVAL_MS = 250;
 const SOCKET_TIMEOUT_MS = 30_000;
 const VALID_INFO_HASH_RE = /^[a-f0-9]{40}$/i;
+const VALID_IMDB_ID_RE = /^tt\d+$/i;
+const GENERIC_DOWNLOAD_TITLE_RE =
+  /^(?:stremio(?:\s*[-–—:|]\s*(?:freedom to stream|video))?|tt\d+)(?:\s*[-–—:|]?\s*S\d{1,2}E\d{1,2}.*)?$/i;
+
+function isGenericOrMissingTitle(title: string | undefined): boolean {
+  const trimmed = (title ?? '').trim();
+  if (!trimmed) return true;
+  return GENERIC_DOWNLOAD_TITLE_RE.test(trimmed);
+}
+
+function buildMetahubPosterUrl(imdbId: string): string {
+  return `https://images.metahub.space/poster/medium/${encodeURIComponent(imdbId)}/img`;
+}
+
+function cleanTitleFromFilenameHint(hint?: string): string {
+  if (!hint) return '';
+  const firstLine = hint.split('\n')[0]?.trim() ?? '';
+  const withoutExt = firstLine.replace(/\.[a-z0-9]{2,5}$/i, '');
+  const stripped = withoutExt
+    .replace(/^\[[^\]]+\]\s*/, '')
+    .replace(/[\s._-]+S\d{1,2}E\d{1,2}.*$/i, '')
+    .replace(/[\s._-]+(?:2160p|1080p|720p|480p|4k|webrip|web-dl|bluray|hevc|x265|x264).*$/i, '')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return stripped;
+}
 
 const safeDownloadLookup = createSafeIpv4Lookup(false) as unknown as LookupFunction;
 const localServerLookup = createSafeIpv4Lookup(true) as unknown as LookupFunction;
@@ -109,6 +136,9 @@ export class DownloadService {
     this.manifestPath = join(userDataDir, 'downloads.json');
     this.defaultDownloadDir = join(defaultVideosDir, 'Stremio Enhanced');
     this.loadManifest();
+    if (!this.allowLocalhostForTest) {
+      void this.backfillMissingMetadata();
+    }
   }
 
   private isTestLoopbackUrl(parsed: URL): boolean {
@@ -239,6 +269,38 @@ export class DownloadService {
       throw new Error('No downloadable stream URL or infoHash provided.');
     }
 
+    let resolvedTitle = (request.title ?? '').trim();
+    let resolvedPoster =
+      request.poster && /^https?:\/\//i.test(request.poster) ? request.poster : undefined;
+    const hasValidImdb = Boolean(request.imdbId && VALID_IMDB_ID_RE.test(request.imdbId));
+
+    if (hasValidImdb && request.imdbId && (!resolvedPoster || isGenericOrMissingTitle(resolvedTitle))) {
+      if (!this.allowLocalhostForTest) {
+        const meta = await this.fetchCinemetaMetadata(
+          request.type === 'series' ? 'series' : 'movie',
+          request.imdbId,
+        );
+        if (meta?.name && isGenericOrMissingTitle(resolvedTitle)) {
+          resolvedTitle = meta.name;
+        }
+        if (meta?.poster && !resolvedPoster) {
+          resolvedPoster = meta.poster;
+        }
+      }
+      if (!resolvedPoster) {
+        resolvedPoster = buildMetahubPosterUrl(request.imdbId);
+      }
+    }
+
+    if (isGenericOrMissingTitle(resolvedTitle)) {
+      const fromHint = cleanTitleFromFilenameHint(request.filenameHint);
+      if (fromHint && !isGenericOrMissingTitle(fromHint)) {
+        resolvedTitle = fromHint;
+      } else {
+        resolvedTitle = request.imdbId || 'Offline Video';
+      }
+    }
+
     const dir = this.getDownloadDirectory();
     mkdirSync(dir, { recursive: true });
 
@@ -246,7 +308,11 @@ export class DownloadService {
       request.type === 'series' && request.season && request.episode
         ? ` S${String(request.season).padStart(2, '0')}E${String(request.episode).padStart(2, '0')}`
         : '';
-    const baseName = sanitizeFileName(`${request.title}${epTag}`);
+    const displayTitle =
+      epTag && !new RegExp(`\\b${epTag.trim()}\\b`, 'i').test(resolvedTitle)
+        ? `${resolvedTitle}${epTag}`
+        : resolvedTitle;
+    const baseName = sanitizeFileName(displayTitle);
     const ext = inferExtension(request.filenameHint, sourceUrl);
     let fileName = `${baseName}${ext}`;
     let filePath = join(dir, fileName);
@@ -260,12 +326,12 @@ export class DownloadService {
     const id = randomUUID().slice(0, 12);
     const item: DownloadItem = {
       id,
-      title: `${request.title}${epTag}`,
+      title: displayTitle,
       imdbId: request.imdbId,
       type: request.type,
       season: request.season,
       episode: request.episode,
-      poster: request.poster,
+      poster: resolvedPoster,
       sourceUrl,
       filePath,
       fileName,
@@ -292,6 +358,76 @@ export class DownloadService {
 
     this.pumpQueue();
     return { ...item, subtitlePaths: [...item.subtitlePaths] };
+  }
+
+  private async fetchCinemetaMetadata(
+    type: 'movie' | 'series',
+    imdbId: string,
+  ): Promise<{ name?: string; poster?: string } | null> {
+    if (!VALID_IMDB_ID_RE.test(imdbId)) return null;
+    const url = `https://v3-cinemeta.strem.io/meta/${type}/${encodeURIComponent(imdbId)}.json`;
+    const parsed = this.validateDownloadUrl(url, false);
+    if (!parsed) return null;
+    try {
+      const raw = await this.fetchSmallTextSafe(parsed, 1024 * 1024, 2, false);
+      if (!raw) return null;
+      const json = JSON.parse(raw) as { meta?: { name?: string; poster?: string } };
+      const name = typeof json.meta?.name === 'string' ? json.meta.name.trim() : undefined;
+      const poster =
+        typeof json.meta?.poster === 'string' && /^https?:\/\//i.test(json.meta.poster)
+          ? json.meta.poster
+          : buildMetahubPosterUrl(imdbId);
+      if (!name && !poster) return null;
+      return { name: name || undefined, poster };
+    } catch {
+      return null;
+    }
+  }
+
+  private async backfillMissingMetadata(): Promise<void> {
+    const candidates = Array.from(this.items.values()).filter(
+      (item) =>
+        item.imdbId &&
+        VALID_IMDB_ID_RE.test(item.imdbId) &&
+        (!item.poster || isGenericOrMissingTitle(item.title)),
+    );
+    if (candidates.length === 0) return;
+
+    const cache = new Map<string, { name?: string; poster?: string } | null>();
+    let changed = false;
+
+    for (const item of candidates) {
+      const imdbId = item.imdbId!;
+      const mediaType: 'movie' | 'series' =
+        item.type === 'series' || typeof item.season === 'number' || typeof item.episode === 'number'
+          ? 'series'
+          : 'movie';
+      const cacheKey = `${mediaType}:${imdbId.toLowerCase()}`;
+      let meta = cache.get(cacheKey);
+      if (meta === undefined) {
+        meta = await this.fetchCinemetaMetadata(mediaType, imdbId);
+        cache.set(cacheKey, meta);
+      }
+
+      if (!item.poster) {
+        item.poster = meta?.poster || buildMetahubPosterUrl(imdbId);
+        changed = true;
+      }
+
+      if (meta?.name && isGenericOrMissingTitle(item.title)) {
+        const epTag =
+          typeof item.season === 'number' && typeof item.episode === 'number'
+            ? ` S${String(item.season).padStart(2, '0')}E${String(item.episode).padStart(2, '0')}`
+            : '';
+        item.title = `${meta.name}${epTag}`;
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.saveManifest();
+      this.emit(true);
+    }
   }
 
   private async downloadSidecarSubtitle(

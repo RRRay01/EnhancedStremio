@@ -77,6 +77,18 @@ export function extractOfflineSeriesTitle(item: DownloadItem): string {
   return cleaned || item.title;
 }
 
+export function extractOfflineMovieTitle(item: DownloadItem): string {
+  const trimmed = item.title.trim();
+  if (trimmed && !GENERIC_STREMIO_TITLE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  const fromFile = extractTitleFromFileName(item.fileName || '');
+  if (fromFile && !GENERIC_STREMIO_TITLE_RE.test(fromFile)) {
+    return fromFile;
+  }
+  return trimmed || item.fileName || item.imdbId || 'Offline Video';
+}
+
 export function formatEpisodeTag(item: DownloadItem): string {
   if (typeof item.season === 'number' && typeof item.episode === 'number') {
     return `S${String(item.season).padStart(2, '0')}E${String(item.episode).padStart(2, '0')}`;

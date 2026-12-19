@@ -189,8 +189,11 @@ function ensureSidebarStyles(): void {
 export class SidebarNavInjector {
   private observer: MutationObserver | null = null;
   private ensureTimer: number | null = null;
+  private hideMetricsRaf: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private observedNavEl: HTMLElement | null = null;
+  private isInjecting = false;
+  private lastTemplate: { btnClass: string; labelClass: string; iconClass: string } | null = null;
 
   private activeView: SidebarViewId | null = null;
   private activeDownloadsCount = 0;
@@ -201,7 +204,10 @@ export class SidebarNavInjector {
   private sidebarWidthPx = 0;
 
   private readonly buttons = new Map<SidebarViewId, HTMLButtonElement>();
-  private readonly onHashChange = () => this.scheduleEnsure();
+  private readonly onHashChange = () => {
+    this.ensureInjected();
+    this.scheduleEnsure();
+  };
   private readonly onWindowResize = () => this.measureSidebar();
 
   private readonly onNativeNavClick = (event: MouseEvent) => {
@@ -224,6 +230,7 @@ export class SidebarNavInjector {
     window.addEventListener('resize', this.onWindowResize);
 
     this.observer = new MutationObserver((mutations) => {
+      if (this.isInjecting) return;
       const relevant = mutations.some((m) => {
         const targetEl = m.target instanceof HTMLElement ? m.target : m.target.parentElement;
         if (targetEl?.closest('[data-se-sidebar-btn]')) return false;
@@ -238,7 +245,21 @@ export class SidebarNavInjector {
         }
         return true;
       });
-      if (relevant) this.scheduleEnsure();
+      if (!relevant) return;
+
+      // Re-inject synchronously inside the MutationObserver microtask (before browser paint)
+      // whenever Stremio swaps/remounts its vertical nav bar on route switches, eliminating flicker.
+      const needsImmediateInject =
+        !this.observedNavEl ||
+        !this.observedNavEl.isConnected ||
+        this.buttons.size < 3 ||
+        Array.from(this.buttons.values()).some((b) => !b.isConnected);
+
+      if (needsImmediateInject) {
+        this.ensureInjected();
+      } else {
+        this.scheduleEnsure();
+      }
     });
 
     if (document.body) {
@@ -275,10 +296,10 @@ export class SidebarNavInjector {
 
   private scheduleEnsure(): void {
     if (this.ensureTimer !== null) return;
-    this.ensureTimer = window.setTimeout(() => {
+    this.ensureTimer = window.requestAnimationFrame(() => {
       this.ensureTimer = null;
       this.ensureInjected();
-    }, 120);
+    });
   }
 
   private findVerticalNavBar(): HTMLElement | null {
@@ -288,6 +309,12 @@ export class SidebarNavInjector {
     for (const el of candidates) {
       const rect = el.getBoundingClientRect();
       if (rect.width >= 44 && rect.height >= 160) {
+        return el;
+      }
+    }
+    // Fallback for newly-mounted nav bars right before first layout pass
+    for (const el of candidates) {
+      if (el.isConnected && el.querySelector('a[href^="#/library"], a[href^="#/settings"]')) {
         return el;
       }
     }
@@ -394,61 +421,86 @@ export class SidebarNavInjector {
   }
 
   private ensureInjected(): void {
-    const navBar = this.findVerticalNavBar();
-    if (!navBar) {
-      this.detachObservedNav();
-      this.updateMetrics(false, 0);
-      return;
-    }
-
-    if (this.observedNavEl !== navBar) {
-      this.detachObservedNav();
-      this.observedNavEl = navBar;
-      navBar.addEventListener('click', this.onNativeNavClick, true);
-      if (typeof ResizeObserver !== 'undefined') {
-        this.resizeObserver = new ResizeObserver(() => this.measureSidebar());
-        this.resizeObserver.observe(navBar);
+    if (this.isInjecting) return;
+    this.isInjecting = true;
+    try {
+      const navBar = this.findVerticalNavBar();
+      if (!navBar) {
+        this.detachObservedNav();
+        // Defer clearing sidebar metrics by one animation frame so transient React
+        // route-switch unmount/remount never causes a 1-frame layout jump.
+        if (this.hideMetricsRaf === null) {
+          this.hideMetricsRaf = window.requestAnimationFrame(() => {
+            this.hideMetricsRaf = null;
+            if (!this.observedNavEl || !this.observedNavEl.isConnected) {
+              this.updateMetrics(false, 0);
+            }
+          });
+        }
+        return;
       }
-    }
 
-    const libraryItem = this.findNativeNavItem(navBar, '#/library', /^library$/i);
-    const settingsItem = this.findNativeNavItem(navBar, '#/settings', /^settings$/i);
-    const fallbackSample =
-      libraryItem ??
-      settingsItem ??
-      Array.from(navBar.children).find(
-        (el): el is HTMLElement =>
-          el instanceof HTMLElement && !el.hasAttribute('data-se-sidebar-btn'),
-      ) ??
-      null;
-    const template = this.extractTemplateClasses(fallbackSample);
-
-    const offlineBtn = this.buildSidebarButton('offline', template);
-    const partyBtn = this.buildSidebarButton('party', template);
-    const enhancedBtn = this.buildSidebarButton('settings', template);
-
-    if (libraryItem && libraryItem.parentElement === navBar) {
-      if (libraryItem.nextElementSibling !== offlineBtn) {
-        libraryItem.insertAdjacentElement('afterend', offlineBtn);
+      if (this.hideMetricsRaf !== null) {
+        window.cancelAnimationFrame(this.hideMetricsRaf);
+        this.hideMetricsRaf = null;
       }
-    } else if (offlineBtn.parentElement !== navBar) {
-      navBar.appendChild(offlineBtn);
-    }
 
-    if (offlineBtn.nextElementSibling !== partyBtn) {
-      offlineBtn.insertAdjacentElement('afterend', partyBtn);
-    }
-
-    if (settingsItem && settingsItem.parentElement === navBar) {
-      if (settingsItem.nextElementSibling !== enhancedBtn) {
-        settingsItem.insertAdjacentElement('afterend', enhancedBtn);
+      if (this.observedNavEl !== navBar) {
+        this.detachObservedNav();
+        this.observedNavEl = navBar;
+        navBar.addEventListener('click', this.onNativeNavClick, true);
+        if (typeof ResizeObserver !== 'undefined') {
+          this.resizeObserver = new ResizeObserver(() => this.measureSidebar());
+          this.resizeObserver.observe(navBar);
+        }
       }
-    } else if (enhancedBtn.parentElement !== navBar || navBar.lastElementChild !== enhancedBtn) {
-      navBar.appendChild(enhancedBtn);
-    }
 
-    this.syncButtonStates();
-    this.measureSidebar();
+      const libraryItem = this.findNativeNavItem(navBar, '#/library', /^library$/i);
+      const settingsItem = this.findNativeNavItem(navBar, '#/settings', /^settings$/i);
+      const fallbackSample =
+        libraryItem ??
+        settingsItem ??
+        Array.from(navBar.children).find(
+          (el): el is HTMLElement =>
+            el instanceof HTMLElement && !el.hasAttribute('data-se-sidebar-btn'),
+        ) ??
+        null;
+      const template = fallbackSample
+        ? this.extractTemplateClasses(fallbackSample)
+        : (this.lastTemplate ?? { btnClass: 'se-sb-fallback', labelClass: '', iconClass: '' });
+      if (fallbackSample && template.btnClass !== 'se-sb-fallback') {
+        this.lastTemplate = template;
+      }
+
+      const offlineBtn = this.buildSidebarButton('offline', template);
+      const partyBtn = this.buildSidebarButton('party', template);
+      const enhancedBtn = this.buildSidebarButton('settings', template);
+
+      if (libraryItem && libraryItem.parentElement === navBar) {
+        if (libraryItem.nextElementSibling !== offlineBtn) {
+          libraryItem.insertAdjacentElement('afterend', offlineBtn);
+        }
+      } else if (offlineBtn.parentElement !== navBar) {
+        navBar.appendChild(offlineBtn);
+      }
+
+      if (offlineBtn.nextElementSibling !== partyBtn) {
+        offlineBtn.insertAdjacentElement('afterend', partyBtn);
+      }
+
+      if (settingsItem && settingsItem.parentElement === navBar) {
+        if (settingsItem.nextElementSibling !== enhancedBtn) {
+          settingsItem.insertAdjacentElement('afterend', enhancedBtn);
+        }
+      } else if (enhancedBtn.parentElement !== navBar || navBar.lastElementChild !== enhancedBtn) {
+        navBar.appendChild(enhancedBtn);
+      }
+
+      this.syncButtonStates();
+      this.measureSidebar();
+    } finally {
+      this.isInjecting = false;
+    }
   }
 
   private syncButtonStates(): void {
@@ -530,8 +582,12 @@ export class SidebarNavInjector {
     window.removeEventListener('se:routechange', this.onHashChange);
     window.removeEventListener('resize', this.onWindowResize);
     if (this.ensureTimer !== null) {
-      window.clearTimeout(this.ensureTimer);
+      window.cancelAnimationFrame(this.ensureTimer);
       this.ensureTimer = null;
+    }
+    if (this.hideMetricsRaf !== null) {
+      window.cancelAnimationFrame(this.hideMetricsRaf);
+      this.hideMetricsRaf = null;
     }
     this.observer?.disconnect();
     this.observer = null;
