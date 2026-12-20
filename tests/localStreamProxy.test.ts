@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   computeDirectSeekBurstEnd,
   LocalStreamProxy,
+  parseRetryAfterMs,
   PROXY_BLOCK_SIZE,
   PROXY_TAIL_PREFETCH_BYTES,
   shouldPreemptStaleBlock,
@@ -422,5 +423,100 @@ describe('LocalStreamProxy', () => {
     expect(droppedDirectBurstOnce).toBe(true);
     expect(body.byteLength).toBe(seekEnd - seekStart + 1);
     expect(body.equals(payload.subarray(seekStart, seekEnd + 1))).toBe(true);
+  });
+
+  it('parses Retry-After seconds, HTTP dates, and exponential backoff safely', () => {
+    const now = 1_700_000_000_000;
+    expect(parseRetryAfterMs('3', 0, now)).toBe(3000);
+    expect(parseRetryAfterMs('0.2', 0, now)).toBe(1000); // clamped to >= 1000ms
+    expect(parseRetryAfterMs('60', 0, now)).toBe(15_000); // clamped to <= 15000ms
+    expect(parseRetryAfterMs(new Date(now + 4000).toUTCString(), 0, now)).toBe(4000);
+    expect(parseRetryAfterMs(undefined, 0, now)).toBe(1200);
+    expect(parseRetryAfterMs(undefined, 1, now)).toBe(2400);
+    expect(parseRetryAfterMs(undefined, 2, now)).toBe(4800);
+  });
+
+  it('streams long sequential reads in coalesced 8 MiB windows (dramatically reducing CDN HTTP requests) while keeping RAM cache hot', async () => {
+    const size = 16 * 1024 * 1024; // 16 MiB = 32 x 512 KiB blocks
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4096) {
+      payload.writeUInt32BE(i, i);
+    }
+
+    const upstream = await createMockUpstream(payload, true);
+    disposables.push(() => upstream.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const localUrl = proxy.registerStream(`${upstream.baseUrl}/resolve/ep1`, true);
+    const res = await fetch(localUrl, { headers: { Range: 'bytes=0-' } });
+    expect(res.status).toBe(206);
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(body.byteLength).toBe(size);
+    expect(body.equals(payload)).toBe(true);
+
+    // Previously 16 MiB fired 32+ separate 512 KiB requests; with 8 MiB sequential windows it must be <= 8 total!
+    expect(upstream.cdnRangeHits).toBeLessThanOrEqual(8);
+
+    // Backward scrub into recently streamed region must hit RAM cache with 0 additional upstream requests!
+    const hitsBeforeScrub = upstream.cdnRangeHits;
+    const scrubStart = 6 * 1024 * 1024;
+    const scrubEnd = scrubStart + 256 * 1024 - 1;
+    const scrubRes = await fetch(localUrl, {
+      headers: { Range: `bytes=${scrubStart}-${scrubEnd}` },
+    });
+    expect(scrubRes.status).toBe(206);
+    const scrubBuf = Buffer.from(await scrubRes.arrayBuffer());
+    expect(scrubBuf.equals(payload.subarray(scrubStart, scrubEnd + 1))).toBe(true);
+    expect(upstream.cdnRangeHits).toBe(hitsBeforeScrub);
+  });
+
+  it('recovers cleanly from mid-stream HTTP 429 rate limits using Retry-After without dropping or duplicating bytes', async () => {
+    const size = 10 * 1024 * 1024; // 10 MiB
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4096) {
+      payload.writeUInt32BE(i, i);
+    }
+
+    let rateLimitHits = 0;
+    const server = http.createServer((req, res) => {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(String(req.headers.range ?? ''));
+      const start = m ? Number(m[1]) : 0;
+      const end = m && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+
+      // Inject 2 consecutive HTTP 429 responses mid-stream (at >= 1.5 MiB)
+      if (start >= 3 * PROXY_BLOCK_SIZE && rateLimitHits < 2) {
+        rateLimitHits++;
+        res.writeHead(429, { 'Retry-After': '1' });
+        res.end('Too Many Requests');
+        return;
+      }
+
+      const slice = payload.subarray(start, end + 1);
+      res.writeHead(206, {
+        'Content-Type': 'video/x-matroska',
+        'Accept-Ranges': 'bytes',
+        'Content-Range': `bytes ${start}-${end}/${size}`,
+        'Content-Length': String(slice.byteLength),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as { port: number }).port;
+    disposables.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const localUrl = proxy.registerStream(`http://127.0.0.1:${port}/rate-limited.mkv`, true);
+    const res = await fetch(localUrl, { headers: { Range: 'bytes=0-' } });
+    expect(res.status).toBe(206);
+    const body = Buffer.from(await res.arrayBuffer());
+    expect(rateLimitHits).toBe(2);
+    expect(body.byteLength).toBe(size);
+    expect(body.equals(payload)).toBe(true);
   });
 });

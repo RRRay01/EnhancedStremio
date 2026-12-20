@@ -4,17 +4,45 @@ import https from 'node:https';
 import { cachedIpv4Lookup, safeCachedIpv4Lookup } from './fastMediaProber';
 import { validateOutboundHttpUrl } from './safeNet';
 
-export const PROXY_BLOCK_SIZE = 512 * 1024; // 512 KiB aligned blocks for half-latency TTFB & finer parallelism
+export const PROXY_BLOCK_SIZE = 512 * 1024; // 512 KiB aligned blocks for fast startup header & 48 MiB RAM LRU cache
 export const PROXY_TAIL_PREFETCH_BYTES = 1024 * 1024; // 1 MiB tail prefetch for large 4K MKV Cues / MP4 moov
+export const PROXY_SEQUENTIAL_WINDOW_BYTES = 8 * 1024 * 1024; // 8 MiB continuous upstream reads during playback (16x fewer HTTP requests -> prevents CDN 429s)
 const BLOCK_SIZE = PROXY_BLOCK_SIZE;
 const TAIL_PREFETCH_BYTES = PROXY_TAIL_PREFETCH_BYTES;
 const MAX_CACHE_BLOCKS = 96; // 96 x 512 KiB = 48 MiB bounded RAM cache for instant timeline scrubbing
-const READAHEAD_BLOCKS = 6; // 6 x 512 KiB = 3 MiB parallel read-ahead
+const READAHEAD_BLOCKS = 2; // 2 x 512 KiB = 1 MiB lightweight parallel startup prefetch (avoids CDN rate-limit bursts)
 const DIRECT_SEEK_MIN_OFFSET = 32 * 1024; // Avoid discarding >=32 KiB on mid-block seeks
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
 const UPSTREAM_TIMEOUT_MS = 18_000;
 const MAX_BLOCK_RETRIES = 2;
+const MAX_RATE_LIMIT_RETRIES = 5;
+
+export function parseRetryAfterMs(
+  retryAfterHeader: string | string[] | undefined,
+  consecutive429s: number,
+  nowMs = Date.now(),
+): number {
+  const raw = Array.isArray(retryAfterHeader) ? retryAfterHeader[0] : retryAfterHeader;
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const trimmed = raw.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const sec = Number(trimmed);
+      if (Number.isFinite(sec) && sec > 0) {
+        return Math.max(1000, Math.min(15_000, Math.round(sec * 1000)));
+      }
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isFinite(parsedDate)) {
+      const delta = parsedDate - nowMs;
+      if (delta > 0) {
+        return Math.max(1000, Math.min(15_000, Math.round(delta)));
+      }
+    }
+  }
+  const exp = Math.min(4, Math.max(0, consecutive429s));
+  return Math.min(12_000, 1200 * 2 ** exp);
+}
 
 export function shouldPreemptStaleBlock(
   inFlightBlockIdx: number,
@@ -79,6 +107,8 @@ interface ActiveStreamState {
   tailBuffer: Buffer | null;
   tailPromise: Promise<Buffer | null> | null;
   lastServedBlock: number;
+  rateLimitedUntil: number;
+  consecutive429s: number;
   abortController: AbortController;
 }
 
@@ -364,6 +394,8 @@ export class LocalStreamProxy {
         tailBuffer: null,
         tailPromise: null,
         lastServedBlock: -1,
+        rateLimitedUntil: 0,
+        consecutive429s: 0,
         abortController: new AbortController(),
       };
       this.urlToId.set(rawUrl, id);
@@ -1021,6 +1053,40 @@ export class LocalStreamProxy {
     return task;
   }
 
+  private recordRateLimit(
+    state: ActiveStreamState,
+    retryAfterHeader: string | string[] | undefined,
+  ): number {
+    const attemptIdx = state.consecutive429s;
+    state.consecutive429s = Math.min(state.consecutive429s + 1, 8);
+    const waitMs = parseRetryAfterMs(retryAfterHeader, attemptIdx);
+    const until = Date.now() + waitMs;
+    if (until > state.rateLimitedUntil) {
+      state.rateLimitedUntil = until;
+    }
+    return waitMs;
+  }
+
+  private async waitForRateLimitCooldown(
+    state: ActiveStreamState,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const remaining = state.rateLimitedUntil - Date.now();
+    if (remaining <= 0) return !signal.aborted;
+    if (signal.aborted) return false;
+    return await new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(!signal.aborted);
+      }, remaining);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
   private startBlockFetch(
     state: ActiveStreamState,
     meta: StreamMetadata,
@@ -1077,7 +1143,7 @@ export class LocalStreamProxy {
     };
     blockAbort.signal.addEventListener('abort', onBlockAbortCleanup, { once: true });
 
-    const runAttempt = (attempt: number): void => {
+    const runAttempt = (attempt: number, rateLimitAttempts = 0): void => {
       clearRetryTimer();
       if (signal.aborted || blockAbort.signal.aborted || inFlight.done) {
         blockAbort.signal.removeEventListener('abort', onBlockAbortCleanup);
@@ -1097,24 +1163,36 @@ export class LocalStreamProxy {
       inFlight.bytesReceived = 0;
       let attemptSettled = false;
 
-      const scheduleRetryOrFail = (statusCode?: number, errMsg?: string) => {
+      const scheduleRetryOrFail = (
+        statusCode?: number,
+        errMsg?: string,
+        retryAfterHeader?: string | string[],
+      ) => {
         if (attemptSettled || inFlight.done) return;
         attemptSettled = true;
-        const canRetry = !signal.aborted && !blockAbort.signal.aborted && attempt < MAX_BLOCK_RETRIES;
+        const is429 = statusCode === 429;
+        const canRetry =
+          !signal.aborted &&
+          !blockAbort.signal.aborted &&
+          (is429 ? rateLimitAttempts < MAX_RATE_LIMIT_RETRIES : attempt < MAX_BLOCK_RETRIES);
         if (canRetry) {
+          const delayMs = is429
+            ? this.recordRateLimit(state, retryAfterHeader)
+            : attempt === 0
+              ? 200
+              : 550;
           this.diag(
             'warn',
-            `Block ${blockIdx} retry #${attempt + 1} (${statusCode ? `HTTP ${statusCode}` : errMsg ?? 'stream error'})`,
+            `Block ${blockIdx} retry #${(is429 ? rateLimitAttempts : attempt) + 1} (${statusCode ? `HTTP ${statusCode}` : errMsg ?? 'stream error'}${is429 ? `, backoff ${delayMs}ms` : ''})`,
           );
           // If CDN link expired (403/404/410), fall back to rawUrl on retry
           if (statusCode === 403 || statusCode === 404 || statusCode === 410) {
             meta.finalUrl = state.rawUrl;
           }
-          const delayMs = attempt === 0 ? 200 : 550;
           clearRetryTimer();
           pendingRetryTimer = setTimeout(() => {
             pendingRetryTimer = null;
-            runAttempt(attempt + 1);
+            runAttempt(is429 ? attempt : attempt + 1, is429 ? rateLimitAttempts + 1 : rateLimitAttempts);
           }, delayMs);
           return;
         }
@@ -1133,14 +1211,26 @@ export class LocalStreamProxy {
         resolvePromise(null);
       };
 
-      void this.openUpstreamRange(meta.finalUrl, `bytes=${start}-${end}`, blockAbort.signal)
-        .then(({ res, finalUrl }) => {
+      const startUpstream = async () => {
+        const ready = await this.waitForRateLimitCooldown(state, blockAbort.signal);
+        if (!ready || inFlight.done) {
+          scheduleRetryOrFail(undefined, 'aborted');
+          return;
+        }
+        try {
+          const { res, finalUrl } = await this.openUpstreamRange(
+            meta.finalUrl,
+            `bytes=${start}-${end}`,
+            blockAbort.signal,
+          );
           const status = res.statusCode ?? 0;
           if (status !== 206 && !(status === 200 && start === 0)) {
+            const retryAfter = res.headers['retry-after'];
             res.resume();
-            scheduleRetryOrFail(status);
+            scheduleRetryOrFail(status, undefined, retryAfter);
             return;
           }
+          state.consecutive429s = 0;
           if (finalUrl && finalUrl !== meta.finalUrl) {
             meta.finalUrl = finalUrl;
           }
@@ -1210,10 +1300,12 @@ export class LocalStreamProxy {
           };
           res.on('aborted', onPrematureClose);
           res.on('close', onPrematureClose);
-        })
-        .catch((err) => {
+        } catch (err) {
           scheduleRetryOrFail(undefined, err instanceof Error ? err.message : String(err));
-        });
+        }
+      };
+
+      void startUpstream();
     };
 
     runAttempt(0);
@@ -1222,6 +1314,8 @@ export class LocalStreamProxy {
 
   private triggerReadahead(state: ActiveStreamState, meta: StreamMetadata, fromBlock: number): void {
     if (!meta.totalSize) return;
+    // Never fire speculative parallel requests while the CDN is rate-limiting this stream
+    if (Date.now() < state.rateLimitedUntil) return;
     const totalBlocks = Math.ceil(meta.totalSize / BLOCK_SIZE);
     for (let offset = 1; offset <= READAHEAD_BLOCKS; offset++) {
       const idx = fromBlock + offset;
@@ -1386,6 +1480,7 @@ export class LocalStreamProxy {
     // If a seek lands >=32 KiB into an uncached, non-in-flight block, fetch directly from
     // `cursor` to `blockEnd` so the VERY FIRST TCP packet reaches libmpv with zero discarded bytes!
     const burstEnd = computeDirectSeekBurstEnd(cursor, end, totalSize, BLOCK_SIZE);
+    const isLongSequentialRequest = end - start + 1 >= 2 * BLOCK_SIZE;
     if (
       burstEnd !== null &&
       !state.blocks.has(firstBlockIdx) &&
@@ -1400,6 +1495,7 @@ export class LocalStreamProxy {
         res,
         reqAbort.signal,
         isClosed,
+        !isLongSequentialRequest,
       );
       if (burstSent > 0) {
         cursor += burstSent;
@@ -1416,17 +1512,13 @@ export class LocalStreamProxy {
       const wantFromBlock = Math.min(end - cursor + 1, blockLen - blockOffset);
       state.lastServedBlock = blockIdx;
 
-      // On the initial block of a seek jump, give the sought block 100% first-RTT priority
-      // and launch striped read-ahead as soon as its first chunk lands!
-      if (!firstSeekBlock) {
-        this.triggerReadahead(state, meta, blockIdx);
-      }
-
       // 1) Completed block in RAM cache -> write immediately
       const cached = state.blocks.get(blockIdx);
       if (cached) {
         if (firstSeekBlock) {
           firstSeekBlock = false;
+        }
+        if (!isLongSequentialRequest) {
           this.triggerReadahead(state, meta, blockIdx);
         }
         state.blocks.delete(blockIdx);
@@ -1446,7 +1538,58 @@ export class LocalStreamProxy {
         continue;
       }
 
-      // 2) Live in-flight block -> stream chunks straight to libmpv as they arrive!
+      // 2) Continuous Sequential Streaming Fast-Path (prevents CDN HTTP 429s during playback!):
+      // When libmpv is streaming >= 1 MiB sequentially and the next block isn't already in-flight,
+      // fetch up to 8 MiB in ONE continuous upstream HTTP Range request instead of firing 16+
+      // separate 512 KiB requests, streaming straight to libmpv while populating the 512 KiB cache.
+      if (
+        !state.inFlightBlocks.has(blockIdx) &&
+        end - cursor + 1 >= 2 * BLOCK_SIZE
+      ) {
+        firstSeekBlock = false;
+        const maxWindowEnd = Math.min(end, cursor + PROXY_SEQUENTIAL_WINDOW_BYTES - 1, totalSize - 1);
+        let windowEnd = maxWindowEnd;
+        // Align upper bound cleanly to a 512 KiB block boundary when stopping short of `end`
+        if (windowEnd < end && windowEnd < totalSize - 1) {
+          const alignedEnd = Math.floor((windowEnd + 1) / BLOCK_SIZE) * BLOCK_SIZE - 1;
+          if (alignedEnd >= cursor) {
+            windowEnd = alignedEnd;
+          }
+        }
+        // Stop before any already-cached or in-flight block so we never re-fetch buffered bytes
+        const lastWinBlock = Math.floor(windowEnd / BLOCK_SIZE);
+        for (let b = blockIdx + 1; b <= lastWinBlock; b++) {
+          if (state.blocks.has(b) || state.inFlightBlocks.has(b)) {
+            windowEnd = b * BLOCK_SIZE - 1;
+            break;
+          }
+        }
+        if (windowEnd >= cursor) {
+          const seqResult = await this.streamSequentialRange(
+            state,
+            meta,
+            cursor,
+            windowEnd,
+            totalSize,
+            res,
+            reqAbort.signal,
+            isClosed,
+          );
+          cursor = seqResult.nextCursor;
+          if (!seqResult.ok) {
+            if (!res.writableEnded && !res.destroyed) res.destroy();
+            return;
+          }
+          continue;
+        }
+      }
+
+      // On short block-mode reads (header probes / small seeks), trigger lightweight read-ahead
+      if (!firstSeekBlock && !isLongSequentialRequest) {
+        this.triggerReadahead(state, meta, blockIdx);
+      }
+
+      // 3) Live in-flight block -> stream chunks straight to libmpv as they arrive!
       const inFlight = this.startBlockFetch(state, meta, blockIdx);
       if (!inFlight) {
         // Race: block finished between cache check and startBlockFetch; loop will hit cache
@@ -1461,7 +1604,9 @@ export class LocalStreamProxy {
           if (inFlight.bytesReceived > localOff) {
             if (firstSeekBlock) {
               firstSeekBlock = false;
-              this.triggerReadahead(state, meta, blockIdx);
+              if (!isLongSequentialRequest) {
+                this.triggerReadahead(state, meta, blockIdx);
+              }
             }
             const chunk = sliceInFlight(inFlight, localOff, targetEndOff - localOff);
             if (chunk.byteLength > 0) {
@@ -1483,7 +1628,9 @@ export class LocalStreamProxy {
             if (doneBuf && doneBuf.byteLength > localOff) {
               if (firstSeekBlock) {
                 firstSeekBlock = false;
-                this.triggerReadahead(state, meta, blockIdx);
+                if (!isLongSequentialRequest) {
+                  this.triggerReadahead(state, meta, blockIdx);
+                }
               }
               const take = Math.min(targetEndOff - localOff, doneBuf.byteLength - localOff);
               const ok = await this.writeChunkWithBackpressure(
@@ -1527,6 +1674,230 @@ export class LocalStreamProxy {
   }
 
   /**
+   * Streams a multi-block sequential window (up to 8 MiB) over ONE single upstream HTTP Range
+   * request, writing chunks straight to libmpv while populating the 512 KiB RAM cache as aligned
+   * blocks complete. Automatically backs off and retries on HTTP 429 (respecting Retry-After)
+   * or transient mid-stream resets from the exact current byte offset (never duplicating bytes).
+   */
+  private async streamSequentialRange(
+    state: ActiveStreamState,
+    meta: StreamMetadata,
+    startOffset: number,
+    windowEnd: number,
+    totalSize: number,
+    res: ServerResponse,
+    reqSignal: AbortSignal,
+    isClosed: () => boolean,
+  ): Promise<{ ok: boolean; nextCursor: number }> {
+    const combined = new AbortController();
+    const onAbort = () => combined.abort();
+    state.abortController.signal.addEventListener('abort', onAbort, { once: true });
+    reqSignal.addEventListener('abort', onAbort, { once: true });
+
+    let currentCursor = startOffset;
+    let transientRetries = 0;
+    let rateLimitRetries = 0;
+
+    // Aligned 512 KiB block cache accumulator so scrubbing backward stays instant in RAM
+    let accBlockIdx = -1;
+    let accChunks: Buffer[] = [];
+    let accBytes = 0;
+    let accExpectedLen = 0;
+
+    const resetBlockAcc = () => {
+      accBlockIdx = -1;
+      accChunks = [];
+      accBytes = 0;
+      accExpectedLen = 0;
+    };
+
+    const feedBlockCache = (offsetBeforeChunk: number, buf: Buffer) => {
+      let pos = offsetBeforeChunk;
+      let off = 0;
+      while (off < buf.byteLength) {
+        const bIdx = Math.floor(pos / BLOCK_SIZE);
+        const bStart = bIdx * BLOCK_SIZE;
+        const bLen = Math.min(BLOCK_SIZE, totalSize - bStart);
+        const inBlockOff = pos - bStart;
+        const remainInBlock = bLen - inBlockOff;
+        const take = Math.min(remainInBlock, buf.byteLength - off);
+
+        if (inBlockOff === 0) {
+          accBlockIdx = bIdx;
+          accChunks = [];
+          accBytes = 0;
+          accExpectedLen = bLen;
+        }
+        if (accBlockIdx === bIdx) {
+          accChunks.push(buf.subarray(off, off + take));
+          accBytes += take;
+          if (accBytes === accExpectedLen) {
+            this.storeBlock(state, bIdx, Buffer.concat(accChunks, accBytes));
+            resetBlockAcc();
+          }
+        }
+        pos += take;
+        off += take;
+      }
+    };
+
+    try {
+      while (currentCursor <= windowEnd && !isClosed() && !combined.signal.aborted) {
+        const ready = await this.waitForRateLimitCooldown(state, combined.signal);
+        if (!ready || isClosed()) {
+          return { ok: false, nextCursor: currentCursor };
+        }
+
+        const expectedLen = windowEnd - currentCursor + 1;
+        resetBlockAcc();
+
+        try {
+          const { res: upRes, finalUrl } = await this.openUpstreamRange(
+            meta.finalUrl,
+            `bytes=${currentCursor}-${windowEnd}`,
+            combined.signal,
+          );
+          const status = upRes.statusCode ?? 0;
+
+          if (status !== 206 && !(status === 200 && currentCursor === 0)) {
+            const retryAfter = upRes.headers['retry-after'];
+            upRes.resume();
+            if (status === 429 && rateLimitRetries < MAX_RATE_LIMIT_RETRIES) {
+              rateLimitRetries++;
+              const waitMs = this.recordRateLimit(state, retryAfter);
+              this.diag(
+                'warn',
+                `Sequential stream retry #${rateLimitRetries} at byte ${currentCursor} (HTTP 429, backoff ${waitMs}ms)`,
+              );
+              continue;
+            }
+            if (
+              (status === 403 || status === 404 || status === 410) &&
+              transientRetries < MAX_BLOCK_RETRIES
+            ) {
+              transientRetries++;
+              meta.finalUrl = state.rawUrl;
+              this.diag(
+                'warn',
+                `Sequential stream retry #${transientRetries} at byte ${currentCursor} (HTTP ${status}, refreshing CDN URL)`,
+              );
+              continue;
+            }
+            if (transientRetries < MAX_BLOCK_RETRIES) {
+              transientRetries++;
+              const delayMs = transientRetries === 1 ? 250 : 650;
+              this.diag(
+                'warn',
+                `Sequential stream retry #${transientRetries} at byte ${currentCursor} (HTTP ${status})`,
+              );
+              await new Promise((r) => setTimeout(r, delayMs));
+              continue;
+            }
+            this.diag(
+              'error',
+              `Sequential stream failed permanently at byte ${currentCursor} (HTTP ${status})`,
+            );
+            return { ok: false, nextCursor: currentCursor };
+          }
+
+          state.consecutive429s = 0;
+          if (finalUrl && finalUrl !== meta.finalUrl) {
+            meta.finalUrl = finalUrl;
+          }
+
+          const preserveKeepAlive = canPreserveKeepAlive(upRes, expectedLen);
+          const onCombinedAbort = () => {
+            if (!upRes.destroyed) upRes.destroy();
+          };
+          combined.signal.addEventListener('abort', onCombinedAbort, { once: true });
+
+          let sentInAttempt = 0;
+          try {
+            for await (const rawChunk of upRes) {
+              if (isClosed() || combined.signal.aborted) {
+                if (!upRes.destroyed) upRes.destroy();
+                return { ok: false, nextCursor: currentCursor };
+              }
+              const chunk = Buffer.isBuffer(rawChunk)
+                ? rawChunk
+                : Buffer.from(rawChunk as Uint8Array);
+              const remaining = expectedLen - sentInAttempt;
+              if (remaining <= 0) {
+                if (!preserveKeepAlive && !upRes.destroyed) upRes.destroy();
+                break;
+              }
+              const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+              const chunkOffset = currentCursor;
+              const ok = await this.writeChunkWithBackpressure(res, slice, isClosed);
+              if (!ok) {
+                if (!upRes.destroyed) upRes.destroy();
+                return { ok: false, nextCursor: currentCursor };
+              }
+              feedBlockCache(chunkOffset, slice);
+              currentCursor += slice.byteLength;
+              sentInAttempt += slice.byteLength;
+              state.lastServedBlock = Math.floor((currentCursor - 1) / BLOCK_SIZE);
+              if (sentInAttempt >= expectedLen && !preserveKeepAlive) {
+                if (!upRes.destroyed) upRes.destroy();
+                break;
+              }
+            }
+          } finally {
+            combined.signal.removeEventListener('abort', onCombinedAbort);
+          }
+
+          if (currentCursor > windowEnd) {
+            return { ok: true, nextCursor: currentCursor };
+          }
+
+          // Premature upstream EOF before windowEnd -> retry from exact currentCursor
+          if (sentInAttempt > 0) {
+            // Made forward progress; keep transientRetries fresh for long streams
+            transientRetries = 0;
+          } else {
+            transientRetries++;
+          }
+          if (transientRetries > MAX_BLOCK_RETRIES) {
+            this.diag(
+              'error',
+              `Sequential stream failed permanently at byte ${currentCursor} (upstream closed prematurely)`,
+            );
+            return { ok: false, nextCursor: currentCursor };
+          }
+          this.diag(
+            'warn',
+            `Sequential stream resumed at byte ${currentCursor} after premature close`,
+          );
+        } catch (err) {
+          if (isClosed() || combined.signal.aborted) {
+            return { ok: false, nextCursor: currentCursor };
+          }
+          transientRetries++;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (transientRetries > MAX_BLOCK_RETRIES) {
+            this.diag(
+              'error',
+              `Sequential stream failed permanently at byte ${currentCursor} (${msg})`,
+            );
+            return { ok: false, nextCursor: currentCursor };
+          }
+          const delayMs = transientRetries === 1 ? 250 : 650;
+          this.diag(
+            'warn',
+            `Sequential stream retry #${transientRetries} at byte ${currentCursor} (${msg})`,
+          );
+          await new Promise((r) => setTimeout(r, delayMs));
+        }
+      }
+
+      return { ok: currentCursor > windowEnd, nextCursor: currentCursor };
+    } finally {
+      state.abortController.signal.removeEventListener('abort', onAbort);
+      reqSignal.removeEventListener('abort', onAbort);
+    }
+  }
+
+  /**
    * Streams the exact unaligned tail of a mid-block seek (`bytes=startOffset-burstEnd`)
    * directly to libmpv so the very first TCP packet carries needed video bytes instead of
    * waiting to discard 32–511 KiB before the seek offset, while preserving keep-alive sockets.
@@ -1540,6 +1911,7 @@ export class LocalStreamProxy {
     res: ServerResponse,
     reqSignal: AbortSignal,
     isClosed: () => boolean,
+    shouldTriggerReadahead = true,
   ): Promise<number> {
     const expectedLen = burstEnd - startOffset + 1;
     if (expectedLen <= 0 || isClosed() || state.abortController.signal.aborted) return 0;
@@ -1551,15 +1923,21 @@ export class LocalStreamProxy {
 
     let sent = 0;
     try {
+      const ready = await this.waitForRateLimitCooldown(state, combined.signal);
+      if (!ready || isClosed()) return 0;
       const { res: upRes, finalUrl } = await this.openUpstreamRange(
         meta.finalUrl,
         `bytes=${startOffset}-${burstEnd}`,
         combined.signal,
       );
       if (upRes.statusCode !== 206) {
+        if (upRes.statusCode === 429) {
+          this.recordRateLimit(state, upRes.headers['retry-after']);
+        }
         upRes.resume();
         return 0;
       }
+      state.consecutive429s = 0;
       if (finalUrl && finalUrl !== meta.finalUrl) {
         meta.finalUrl = finalUrl;
       }
@@ -1585,7 +1963,7 @@ export class LocalStreamProxy {
             break;
           }
           const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
-          if (!triggeredReadahead) {
+          if (!triggeredReadahead && shouldTriggerReadahead) {
             triggeredReadahead = true;
             this.triggerReadahead(state, meta, blockIdx);
           }
