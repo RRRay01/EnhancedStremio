@@ -109,7 +109,37 @@ interface ActiveStreamState {
   lastServedBlock: number;
   rateLimitedUntil: number;
   consecutive429s: number;
+  sequentialWindowsLogged: number;
   abortController: AbortController;
+}
+
+export interface ProxyTimingEvent {
+  type: 'meta' | 'phase';
+  streamId: string;
+  isActive: boolean;
+  prewarmHit?: boolean;
+  cdnHost?: string;
+  fileSizeBytes?: number;
+  phaseName?: string;
+  durationMs?: number;
+  detail?: string;
+}
+
+interface UpstreamOpenTiming {
+  redirectHops: number;
+  redirectMs: number;
+  ttfbMs: number;
+  totalMs: number;
+  sourceHost: string;
+  cdnHost: string;
+}
+
+function safeHostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return 'unknown';
+  }
 }
 
 export interface PrewarmOptions {
@@ -231,6 +261,7 @@ export class LocalStreamProxy {
         message: string,
         details?: string,
       ) => void;
+      onLoadTiming?: (event: ProxyTimingEvent) => void;
     },
   ) {
     const lookupFn = options?.allowLocalhostForTest ? cachedIpv4Lookup : safeCachedIpv4Lookup;
@@ -365,6 +396,14 @@ export class LocalStreamProxy {
     return null;
   }
 
+  isStreamPrewarmed(rawUrl: string): boolean {
+    const id = this.urlToId.get(rawUrl);
+    if (!id) return false;
+    const state = this.streams.get(id);
+    if (!state?.meta) return false;
+    return Date.now() - state.meta.resolvedAt < METADATA_TTL_MS;
+  }
+
   canProxyUrl(rawUrl: string): boolean {
     if (!this.server || this.port <= 0 || !isHttpUrl(rawUrl) || looksLikePlaylistUrl(rawUrl)) {
       return false;
@@ -396,6 +435,7 @@ export class LocalStreamProxy {
         lastServedBlock: -1,
         rateLimitedUntil: 0,
         consecutive429s: 0,
+        sequentialWindowsLogged: 0,
         abortController: new AbortController(),
       };
       this.urlToId.set(rawUrl, id);
@@ -414,7 +454,30 @@ export class LocalStreamProxy {
         this.abortStreamById(this.activeStreamId);
       }
       this.activeStreamId = id;
-      this.diag('info', `registerStream ${id} (active)`, rawUrl);
+      const warmHit = Boolean(state.meta && Date.now() - state.meta.resolvedAt < METADATA_TTL_MS);
+      this.diag(
+        'info',
+        `registerStream ${id} (active, ${warmHit ? 'prewarm=HIT' : 'prewarm=cold'})`,
+        rawUrl,
+      );
+      if (warmHit && state.meta) {
+        this.options?.onLoadTiming?.({
+          type: 'meta',
+          streamId: id,
+          isActive: true,
+          prewarmHit: true,
+          cdnHost: safeHostOf(state.meta.finalUrl),
+          fileSizeBytes: state.meta.totalSize ?? undefined,
+        });
+        this.options?.onLoadTiming?.({
+          type: 'phase',
+          streamId: id,
+          isActive: true,
+          phaseName: 'proxy-prewarm-cache',
+          durationMs: 0,
+          detail: `cached blocks=${state.blocks.size} tail=${state.tailBuffer ? 'ready' : 'pending'} cdn=${safeHostOf(state.meta.finalUrl)}`,
+        });
+      }
       // If this stream was already prewarmed, start striped read-ahead immediately before libmpv opens HTTP
       if (state.meta?.acceptRanges) {
         this.triggerReadahead(state, state.meta, 0);
@@ -591,10 +654,13 @@ export class LocalStreamProxy {
     startUrl: string,
     rangeHeader: string | undefined,
     signal: AbortSignal,
-  ): Promise<{ res: IncomingMessage; finalUrl: string }> {
+  ): Promise<{ res: IncomingMessage; finalUrl: string; timing: UpstreamOpenTiming }> {
     return new Promise((resolve, reject) => {
       let currentUrl = startUrl;
       let redirects = 0;
+      let redirectMs = 0;
+      const startedAt = Date.now();
+      const sourceHost = safeHostOf(startUrl);
       let activeReq: http.ClientRequest | null = null;
 
       const onAbort = () => {
@@ -612,6 +678,7 @@ export class LocalStreamProxy {
       };
 
       const attempt = () => {
+        const hopStartAt = Date.now();
         const parsed = this.parseAllowedUpstreamUrl(currentUrl);
         if (!parsed) {
           cleanup();
@@ -643,6 +710,7 @@ export class LocalStreamProxy {
               timeout: UPSTREAM_TIMEOUT_MS,
             },
             (res) => {
+              const hopMs = Math.max(0, Date.now() - hopStartAt);
               const status = res.statusCode ?? 0;
               const loc = res.headers.location;
               if (
@@ -664,13 +732,26 @@ export class LocalStreamProxy {
                   reject(new Error('Blocked redirect destination'));
                   return;
                 }
+                redirectMs += hopMs;
                 redirects++;
                 currentUrl = nextUrl;
                 attempt();
                 return;
               }
               cleanup();
-              resolve({ res, finalUrl: currentUrl });
+              const totalMs = Math.max(0, Date.now() - startedAt);
+              resolve({
+                res,
+                finalUrl: currentUrl,
+                timing: {
+                  redirectHops: redirects,
+                  redirectMs,
+                  ttfbMs: hopMs,
+                  totalMs,
+                  sourceHost,
+                  cdnHost: safeHostOf(currentUrl),
+                },
+              });
             },
           );
         } catch (err) {
@@ -792,6 +873,7 @@ export class LocalStreamProxy {
       blockAbort.signal.removeEventListener('abort', onAbort);
     };
 
+    const attachedAt = Date.now();
     const finishSuccess = () => {
       if (inFlight.done) return;
       cleanupAbort();
@@ -801,6 +883,23 @@ export class LocalStreamProxy {
       inFlight.done = true;
       state.inFlightBlocks.delete(blockIdx);
       notifyWaiters(inFlight);
+      if (blockIdx === 0) {
+        const block0Ms = Math.max(0, Date.now() - attachedAt);
+        const mbps =
+          block0Ms > 0 ? ((trimmed.byteLength * 8) / (block0Ms * 1000)).toFixed(1) : 'instant';
+        this.diag(
+          'info',
+          `Block 0 (${Math.round(trimmed.byteLength / 1024)} KiB) loaded in ${block0Ms}ms (${mbps} Mbps)`,
+        );
+        this.options?.onLoadTiming?.({
+          type: 'phase',
+          streamId: state.id,
+          isActive: this.activeStreamId === state.id,
+          phaseName: 'proxy-block0-download',
+          durationMs: block0Ms,
+          detail: `${Math.round(trimmed.byteLength / 1024)} KiB (${mbps} Mbps)`,
+        });
+      }
       resolvePromise(trimmed);
     };
 
@@ -881,10 +980,12 @@ export class LocalStreamProxy {
     if (state.metaPromise) return state.metaPromise;
 
     const signal = state.abortController.signal;
+    const metaStartAt = Date.now();
     const task = (async (): Promise<StreamMetadata | null> => {
       try {
         const seeded = this.getCachedFinalUrl(state.rawUrl);
-        let opened: { res: IncomingMessage; finalUrl: string };
+        let usedSeeded = false;
+        let opened: { res: IncomingMessage; finalUrl: string; timing: UpstreamOpenTiming };
         if (seeded && seeded !== state.rawUrl) {
           try {
             opened = await this.openUpstreamRange(seeded, `bytes=0-${BLOCK_SIZE - 1}`, signal);
@@ -892,6 +993,8 @@ export class LocalStreamProxy {
               opened.res.resume();
               this.seededFinalUrls.delete(state.rawUrl);
               opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
+            } else {
+              usedSeeded = true;
             }
           } catch (seededErr) {
             if (signal.aborted) throw seededErr;
@@ -901,13 +1004,14 @@ export class LocalStreamProxy {
         } else {
           opened = await this.openUpstreamRange(state.rawUrl, `bytes=0-${BLOCK_SIZE - 1}`, signal);
         }
-        const { res, finalUrl } = opened;
+        const { res, finalUrl, timing } = opened;
+        const metaElapsedMs = Math.max(0, Date.now() - metaStartAt);
         const status = res.statusCode ?? 0;
         if (status < 200 || status >= 300) {
           res.resume();
           this.diag(
             'warn',
-            `ensureMetadata ${state.id} failed HTTP ${status}`,
+            `ensureMetadata ${state.id} failed HTTP ${status} in ${metaElapsedMs}ms`,
             `raw=${state.rawUrl} final=${finalUrl}`,
           );
           return null;
@@ -947,11 +1051,40 @@ export class LocalStreamProxy {
           resolvedAt: Date.now(),
         };
         state.meta = meta;
+        const isActive = this.activeStreamId === state.id;
+        const sizeMb = totalSize ? `${(totalSize / (1024 * 1024)).toFixed(1)}MiB` : 'unknown';
         this.diag(
           'info',
-          `ensureMetadata ${state.id} OK HTTP ${status}`,
-          `acceptRanges=${acceptRanges} size=${totalSize ?? 'unknown'} type=${contentType} final=${finalUrl}`,
+          `ensureMetadata ${state.id} OK HTTP ${status} in ${metaElapsedMs}ms (redirect=${timing.redirectMs}ms/${timing.redirectHops}hops ttfb=${timing.ttfbMs}ms${usedSeeded ? ' seeded=HIT' : ''})`,
+          `acceptRanges=${acceptRanges} size=${sizeMb} cdn=${timing.cdnHost} type=${contentType} final=${finalUrl}`,
         );
+
+        this.options?.onLoadTiming?.({
+          type: 'meta',
+          streamId: state.id,
+          isActive,
+          prewarmHit: usedSeeded,
+          cdnHost: timing.cdnHost,
+          fileSizeBytes: totalSize ?? undefined,
+        });
+        if (timing.redirectHops > 0) {
+          this.options?.onLoadTiming?.({
+            type: 'phase',
+            streamId: state.id,
+            isActive,
+            phaseName: `proxy-redirect (${timing.redirectHops} hop${timing.redirectHops > 1 ? 's' : ''})`,
+            durationMs: timing.redirectMs,
+            detail: `${timing.sourceHost} -> ${timing.cdnHost}`,
+          });
+        }
+        this.options?.onLoadTiming?.({
+          type: 'phase',
+          streamId: state.id,
+          isActive,
+          phaseName: 'proxy-cdn-ttfb',
+          durationMs: timing.ttfbMs,
+          detail: `${timing.cdnHost} (${sizeMb}${usedSeeded ? ', seeded' : ''})`,
+        });
 
         if (acceptRanges && totalSize !== null) {
           // Immediately start parallel tail prefetch for MKV Cues
@@ -1024,9 +1157,10 @@ export class LocalStreamProxy {
     const tailEnd = meta.totalSize - 1;
     const signal = state.abortController.signal;
 
+    const tailStartedAt = Date.now();
     const task = (async (): Promise<Buffer | null> => {
       try {
-        const { res } = await this.openUpstreamRange(
+        const { res, timing } = await this.openUpstreamRange(
           meta.finalUrl,
           `bytes=${tailStart}-${tailEnd}`,
           signal,
@@ -1041,6 +1175,19 @@ export class LocalStreamProxy {
         }
         state.tailStart = tailStart;
         state.tailBuffer = buf;
+        const tailMs = Math.max(0, Date.now() - tailStartedAt);
+        this.diag(
+          'info',
+          `Tail prefetch (${(buf.byteLength / (1024 * 1024)).toFixed(1)} MiB) completed in ${tailMs}ms (ttfb=${timing.ttfbMs}ms)`,
+        );
+        this.options?.onLoadTiming?.({
+          type: 'phase',
+          streamId: state.id,
+          isActive: this.activeStreamId === state.id,
+          phaseName: 'proxy-tail-prefetch',
+          durationMs: tailMs,
+          detail: `${(buf.byteLength / (1024 * 1024)).toFixed(1)} MiB parallel (ttfb=${timing.ttfbMs}ms)`,
+        });
         return buf;
       } catch {
         return null;
@@ -1749,10 +1896,11 @@ export class LocalStreamProxy {
         }
 
         const expectedLen = windowEnd - currentCursor + 1;
+        const attemptStartedAt = Date.now();
         resetBlockAcc();
 
         try {
-          const { res: upRes, finalUrl } = await this.openUpstreamRange(
+          const { res: upRes, finalUrl, timing } = await this.openUpstreamRange(
             meta.finalUrl,
             `bytes=${currentCursor}-${windowEnd}`,
             combined.signal,
@@ -1847,6 +1995,17 @@ export class LocalStreamProxy {
           }
 
           if (currentCursor > windowEnd) {
+            const winMs = Math.max(1, Date.now() - attemptStartedAt);
+            const winMb = (sentInAttempt / (1024 * 1024)).toFixed(1);
+            const mbps = ((sentInAttempt * 8) / (winMs * 1000)).toFixed(1);
+            if (state.sequentialWindowsLogged === 0 || winMs >= 2000) {
+              state.sequentialWindowsLogged++;
+              this.diag(
+                winMs >= 4000 ? 'warn' : 'info',
+                `CDN stream window ${winMb} MiB in ${winMs}ms (${mbps} Mbps, ttfb=${timing.ttfbMs}ms)`,
+                `cdn=${timing.cdnHost}`,
+              );
+            }
             return { ok: true, nextCursor: currentCursor };
           }
 

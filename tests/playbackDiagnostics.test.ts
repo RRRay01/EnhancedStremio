@@ -37,7 +37,7 @@ describe('playbackDiagnostics', () => {
     expect(redactedUuid).toContain('Movie.2024.mp4');
   });
 
-  it('records redacted entries, caps ring buffer at 500, writes log file, and clears cleanly', () => {
+  it('records redacted entries, caps ring buffer at 1000, writes log file, and clears cleanly', () => {
     const dir = mkdtempSync(join(tmpdir(), 'se-diag-test-'));
     try {
       const diag = new PlaybackDiagnostics(dir);
@@ -67,17 +67,68 @@ describe('playbackDiagnostics', () => {
       expect(fileContent).toContain('[MPV][ERROR]');
       expect(fileContent).not.toContain('TOPSECRET');
 
-      for (let i = 0; i < 520; i++) {
+      for (let i = 0; i < 1020; i++) {
         diag.log('proxy', 'debug', `event ${i}`);
       }
-      expect(diag.getEntries().length).toBe(500);
-      expect(diag.getEntries()[499].message).toBe('event 519');
+      expect(diag.getEntries().length).toBe(1000);
+      expect(diag.getEntries()[999].message).toBe('event 1019');
 
       diag.clear();
       expect(diag.getEntries().length).toBe(0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('tracks structured per-load timing traces and formats a waterfall breakdown safely', () => {
+    const diag = new PlaybackDiagnostics();
+    diag.markPlayerRouteEntered(Date.now() - 350);
+    diag.startLoadTrace({
+      loadId: 1,
+      label: 'Jujutsu Kaisen S01E18.mkv',
+      mode: 'direct-proxy',
+      prewarmHit: false,
+      startOffsetSec: 120,
+    });
+    diag.updateLoadTrace({
+      cdnHost: 'nexus.erth.tb-cdn.earth',
+      fileSizeBytes: 583 * 1024 * 1024,
+    });
+    diag.recordLoadPhase('proxy-redirect (1 hop)', 1420, 'torrentio.strem.fun -> nexus.erth.tb-cdn.earth');
+    diag.recordLoadPhase('proxy-cdn-ttfb', 380, 'nexus.erth.tb-cdn.earth');
+    diag.recordLoadPhase('mpv-file-loaded', 2650, 'mkv / hevc / aac / hwdec=d3d11va');
+    diag.updateLoadTrace({ status: 'ready', fileLoadedMs: 2650, firstFrameMs: 3120, totalMs: 3120 });
+
+    const traces = diag.getLoadTimings();
+    expect(traces.length).toBe(1);
+    expect(traces[0].routeToLoadfileMs).toBeGreaterThanOrEqual(300);
+    expect(traces[0].phases.length).toBe(3);
+
+    const report = formatDiagnosticReport({
+      generatedAt: Date.now(),
+      appVersion: '1.7.46',
+      electronVersion: '36.9.5',
+      platform: 'win32',
+      arch: 'x64',
+      useLibmpv: true,
+      hardwareDecoding: true,
+      bypassLocalProxy: false,
+      verboseMpvLogs: false,
+      proxyPort: 54321,
+      logFilePath: null,
+      mpvStatus: { available: true, enabled: true, initialized: true },
+      mpvProps: {},
+      serverStatus: null,
+      loadTimings: traces,
+      entries: [],
+    });
+
+    expect(report).toContain('=== Load Performance Breakdown (Last 1 Loads) ===');
+    expect(report).toContain('#1 Jujutsu Kaisen S01E18.mkv [direct-proxy, cold');
+    expect(report).toContain('fileLoaded=2650ms | firstFrame=3120ms');
+    expect(report).toContain('route->loadfile:');
+    expect(report).toContain('proxy-redirect (1 hop): 1420ms');
+    expect(report).toContain('proxy-cdn-ttfb: 380ms');
   });
 
   it('formats a readable, secret-safe diagnostic report', () => {

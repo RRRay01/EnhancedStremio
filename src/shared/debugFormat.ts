@@ -104,6 +104,40 @@ export function formatDiagnosticReport(snapshot: DebugDiagnosticsSnapshot): stri
     );
   }
 
+  if (snapshot.loadTimings && snapshot.loadTimings.length > 0) {
+    lines.push('');
+    lines.push(`=== Load Performance Breakdown (Last ${snapshot.loadTimings.length} Loads) ===`);
+    for (const trace of snapshot.loadTimings) {
+      const warmTag =
+        trace.prewarmHit === true ? 'warm' : trace.prewarmHit === false ? 'cold' : 'unknown';
+      const sizePart =
+        trace.fileSizeBytes && trace.fileSizeBytes > 0
+          ? ` | ${(trace.fileSizeBytes / (1024 * 1024)).toFixed(1)} MiB`
+          : '';
+      const hostPart = trace.cdnHost ? ` | cdn=${trace.cdnHost}` : '';
+      const startPart =
+        trace.startOffsetSec && trace.startOffsetSec > 0 ? ` | start=+${Math.round(trace.startOffsetSec)}s` : '';
+      const timingPart =
+        trace.status === 'ready'
+          ? `fileLoaded=${trace.fileLoadedMs ?? trace.totalMs ?? 0}ms${trace.firstFrameMs !== undefined ? ` | firstFrame=${trace.firstFrameMs}ms` : ''}`
+          : `${trace.status}${trace.totalMs !== undefined ? ` (${trace.totalMs}ms)` : ''}${trace.error ? ` err=${trace.error}` : ''}`;
+      lines.push(
+        `#${trace.loadId} ${redactUrlForLogs(trace.label)} [${trace.mode}, ${warmTag}${sizePart}${hostPart}${startPart}] -> ${timingPart}`,
+      );
+      if (trace.routeToLoadfileMs !== undefined) {
+        lines.push(`   ├─ route->loadfile: ${trace.routeToLoadfileMs}ms (Stremio Web UI prep before mpv)`);
+      }
+      const denom = Math.max(1, trace.firstFrameMs ?? trace.fileLoadedMs ?? trace.totalMs ?? 0);
+      trace.phases.forEach((p, idx) => {
+        const branch = idx === trace.phases.length - 1 ? '└─' : '├─';
+        const pct = Math.min(100, Math.round((p.durationMs / denom) * 100));
+        const off = p.offsetMs !== undefined ? ` @+${p.offsetMs}ms` : '';
+        const detail = p.detail ? ` (${redactUrlForLogs(p.detail)})` : '';
+        lines.push(`   ${branch} ${p.name}: ${p.durationMs}ms (${pct}%${off})${detail}`);
+      });
+    }
+  }
+
   lines.push('');
   lines.push(`--- Recent Events (${snapshot.entries.length}) ---`);
   const baseTs = snapshot.entries[0]?.ts ?? snapshot.generatedAt;

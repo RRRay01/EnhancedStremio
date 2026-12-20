@@ -597,7 +597,19 @@ function registerIpcHandlers(
 
   ipcMain.handle('se:skip:getSegments', async (event, request: SkipLookupRequest) => {
     assertMainWindowSender(event);
-    return skipService.lookup(request);
+    const t0 = Date.now();
+    const res = await skipService.lookup(request);
+    const ms = Date.now() - t0;
+    const epTag =
+      request.season !== undefined && request.episode !== undefined
+        ? ` S${String(request.season).padStart(2, '0')}E${String(request.episode).padStart(2, '0')}`
+        : '';
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Skip segments (${request.imdbId ?? 'unknown'}${epTag}) loaded in ${ms}ms (${res.segments.length} segments)`,
+    );
+    return res;
   });
 
   ipcMain.handle('se:subtitles:getAssFallbackFont', (event) => {
@@ -656,7 +668,15 @@ function registerIpcHandlers(
 
   ipcMain.handle('se:library:sync', async (event) => {
     assertMainWindowSender(event);
-    return syncAndBroadcastLibrary(mainWindow, stremioDataService);
+    const t0 = Date.now();
+    const snap = await syncAndBroadcastLibrary(mainWindow, stremioDataService);
+    const ms = Date.now() - t0;
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Library synced in ${ms}ms (watching=${snap.watching.length}, watchlist=${snap.watchlist.length})`,
+    );
+    return snap;
   });
 
   ipcMain.handle('se:library:reimportLocal', async (event) => {
@@ -966,7 +986,15 @@ function registerIpcHandlers(
         fetchedAt: Date.now(),
       };
     }
-    return streamPickerService.getRecommendedStreams(request);
+    const t0 = Date.now();
+    const res = await streamPickerService.getRecommendedStreams(request);
+    const ms = Date.now() - t0;
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Stream Picker (${request.videoId}) loaded in ${ms}ms (streams=${res.streams.length}, addons=${res.queriedAddons}, probed=${res.probedCount})`,
+    );
+    return res;
   });
 
   ipcMain.handle(
@@ -974,9 +1002,17 @@ function registerIpcHandlers(
     async (event, stream: StremioStreamRaw, options?: { userInitiated?: boolean }) => {
       assertMainWindowSender(event);
       if (!streamPickerService) return { ok: false };
+      const t0 = Date.now();
       const res = await streamPickerService.prewarmStream(stream, undefined, 2 * 1024 * 1024, {
         userInitiated: Boolean(options?.userInitiated),
       });
+      const ms = Date.now() - t0;
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `Stream prewarm ${res.ok ? 'OK' : 'skipped'} in ${ms}ms (${options?.userInitiated ? 'click' : 'background'})`,
+        stream.url ?? stream.infoHash ?? '',
+      );
       return { ok: res.ok };
     },
   );
@@ -997,7 +1033,15 @@ function registerIpcHandlers(
     ) => {
       assertMainWindowSender(event);
       if (!nextEpisodePreloader) return { status: 'idle' as const };
-      return nextEpisodePreloader.preload(request);
+      const t0 = Date.now();
+      const res = await nextEpisodePreloader.preload(request);
+      const ms = Date.now() - t0;
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `Next episode preload (${request.imdbId} S${String(request.season).padStart(2, '0')}E${String(request.episode).padStart(2, '0')}) -> ${res.status} in ${ms}ms`,
+      );
+      return res;
     },
   );
 
@@ -1019,7 +1063,14 @@ function registerIpcHandlers(
       if (!recommendationService) {
         return { items: [], sourceLabel: 'Unavailable', cached: false, fetchedAt: Date.now() };
       }
-      return recommendationService.getMoreLikeThis(request);
+      const t0 = Date.now();
+      const res = await recommendationService.getMoreLikeThis(request);
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `More Like This (${request.imdbId}) loaded in ${Date.now() - t0}ms (${res.items.length} items, cached=${res.cached})`,
+      );
+      return res;
     },
   );
 
@@ -1028,7 +1079,16 @@ function registerIpcHandlers(
     if (!recommendationService) {
       return { items: [], sourceLabel: 'Unavailable', cached: false, fetchedAt: Date.now() };
     }
-    return recommendationService.getPersonalizedRecommendations(stremioDataService.getSnapshot());
+    const t0 = Date.now();
+    const res = await recommendationService.getPersonalizedRecommendations(
+      stremioDataService.getSnapshot(),
+    );
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Recommended For You loaded in ${Date.now() - t0}ms (${res.items.length} items, cached=${res.cached})`,
+    );
+    return res;
   });
 
   // Auto-Sync Subtitles & Batch Verification
@@ -1044,7 +1104,15 @@ function registerIpcHandlers(
         message: 'Subtitle sync service unavailable.',
       };
     }
-    return subtitleSyncService.autoSync(request);
+    const t0 = Date.now();
+    const res = await subtitleSyncService.autoSync(request);
+    playbackDiagnostics?.log(
+      'perf',
+      res.ok ? 'info' : 'warn',
+      `Subtitle auto-sync finished in ${Date.now() - t0}ms (ok=${res.ok}, method=${res.method}, offset=${res.offsetSec.toFixed(2)}s)`,
+      res.message,
+    );
+    return res;
   });
 
   ipcMain.handle('se:subtitles:verifyBatch', async (event, request: SubtitleBatchVerifyRequest) => {
@@ -1060,7 +1128,14 @@ function registerIpcHandlers(
         message: 'Subtitle sync service unavailable.',
       };
     }
-    return subtitleSyncService.verifyBatch(request);
+    const t0 = Date.now();
+    const res = await subtitleSyncService.verifyBatch(request);
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Subtitle batch verify finished in ${Date.now() - t0}ms (verified=${res.verified.length}/${res.totalChecked}, method=${res.method})`,
+    );
+    return res;
   });
 
   ipcMain.handle(
@@ -1201,6 +1276,7 @@ function registerIpcHandlers(
       },
       mpvProps: mpvController?.getDiagnosticProps() ?? {},
       serverStatus,
+      loadTimings: playbackDiagnostics?.getLoadTimings() ?? [],
       entries: playbackDiagnostics?.getEntries() ?? [],
     };
   };
@@ -1300,10 +1376,14 @@ function registerIpcHandlers(
         level === 'error' || level === 'warn' || level === 'info' || level === 'debug'
           ? level
           : 'info';
+      if (message.startsWith('Navigated to player route')) {
+        playbackDiagnostics?.markPlayerRouteEntered();
+      }
+      const isPerf = message.startsWith('[PERF] ');
       playbackDiagnostics?.log(
-        'renderer',
+        isPerf ? 'perf' : 'renderer',
         safeLevel,
-        message,
+        isPerf ? message.slice(7) : message,
         typeof details === 'string' ? details : undefined,
       );
     },
@@ -1454,12 +1534,49 @@ async function createMainWindow(
           return { url: rawUrl, proxied: false };
         }
         if (localStreamProxy?.canProxyUrl(rawUrl)) {
-          return { url: localStreamProxy.registerStream(rawUrl, true), proxied: true };
+          const prewarmHit = localStreamProxy.isStreamPrewarmed(rawUrl);
+          return {
+            url: localStreamProxy.registerStream(rawUrl, true),
+            proxied: true,
+            prewarmHit,
+          };
         }
         return { url: rawUrl, proxied: false };
       },
       onDiagnosticLog: (source, level, message, details) => {
         playbackDiagnostics?.log(source, level, message, details);
+      },
+      onLoadTiming: (ev) => {
+        if (!playbackDiagnostics) return;
+        if (ev.type === 'start') {
+          playbackDiagnostics.startLoadTrace({
+            loadId: ev.loadId,
+            label: ev.label ?? 'Stream',
+            mode: ev.mode ?? 'unknown',
+            prewarmHit: ev.prewarmHit,
+            startOffsetSec: ev.startOffsetSec,
+          });
+        } else if (ev.type === 'phase' && ev.phaseName && ev.durationMs !== undefined) {
+          playbackDiagnostics.recordLoadPhase(ev.phaseName, ev.durationMs, ev.detail, ev.loadId);
+        } else if (ev.type === 'file-loaded' && ev.durationMs !== undefined) {
+          playbackDiagnostics.updateLoadTrace({ fileLoadedMs: ev.durationMs }, ev.loadId);
+          playbackDiagnostics.recordLoadPhase('mpv-file-loaded', ev.durationMs, ev.detail, ev.loadId);
+        } else if (ev.type === 'first-frame' && ev.durationMs !== undefined) {
+          playbackDiagnostics.updateLoadTrace(
+            { status: 'ready', firstFrameMs: ev.durationMs, totalMs: ev.durationMs },
+            ev.loadId,
+          );
+          playbackDiagnostics.recordLoadPhase('mpv-first-frame', ev.durationMs, ev.detail, ev.loadId);
+        } else if (ev.type === 'ended') {
+          playbackDiagnostics.updateLoadTrace(
+            {
+              status: ev.status ?? 'aborted',
+              totalMs: ev.durationMs,
+              error: ev.error,
+            },
+            ev.loadId,
+          );
+        }
       },
     },
     settings.player.useLibmpv,
@@ -1484,8 +1601,14 @@ async function createMainWindow(
       autoHideMenuBar: true,
       show: false,
     });
+    const mpvAttachT0 = Date.now();
     await hostWin.loadURL('data:text/html,<body style="margin:0;background:#000"></body>');
     mpvReady = mpvController.attachToWindowHandle(hostWin.getNativeWindowHandle());
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `libmpv init & attach ${mpvReady ? 'OK' : 'FAILED'} in ${Date.now() - mpvAttachT0}ms`,
+    );
     if (!mpvReady) {
       hostWin.destroy();
       hostWin = null;
@@ -1730,13 +1853,21 @@ async function createMainWindow(
     }
   });
 
+  const pageLoadT0 = Date.now();
   win.webContents.on('did-finish-load', async () => {
+    const pageLoadMs = Date.now() - pageLoadT0;
     insertedThemeKeys.clear();
     loadedPluginIds.clear();
     const reloaded = await hydrateWebSessionIfEmpty(win, stremioDataService);
     if (reloaded) return;
+    const injectT0 = Date.now();
     await syncInjectedThemes(win, extensionManager);
     await injectRendererRuntime(win);
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Stremio Web loaded in ${pageLoadMs}ms (runtime+theme inject=${Date.now() - injectT0}ms)`,
+    );
     if (pendingWatchPartyInviteCode) {
       const code = pendingWatchPartyInviteCode;
       pendingWatchPartyInviteCode = null;
@@ -1796,9 +1927,27 @@ app.whenReady().then(async () => {
     onDiagnosticLog: (level, message, details) => {
       playbackDiagnostics?.log('proxy', level, message, details);
     },
+    onLoadTiming: (ev) => {
+      if (!playbackDiagnostics || !ev.isActive) return;
+      if (ev.type === 'meta') {
+        playbackDiagnostics.updateLoadTrace({
+          ...(ev.prewarmHit !== undefined ? { prewarmHit: ev.prewarmHit } : {}),
+          ...(ev.cdnHost ? { cdnHost: ev.cdnHost } : {}),
+          ...(ev.fileSizeBytes !== undefined ? { fileSizeBytes: ev.fileSizeBytes } : {}),
+        });
+      } else if (ev.type === 'phase' && ev.phaseName && ev.durationMs !== undefined) {
+        playbackDiagnostics.recordLoadPhase(ev.phaseName, ev.durationMs, ev.detail);
+      }
+    },
   });
+  const proxyStartT0 = Date.now();
   try {
     await localStreamProxy.start();
+    playbackDiagnostics.log(
+      'perf',
+      'info',
+      `LocalStreamProxy started in ${Date.now() - proxyStartT0}ms (port=${localStreamProxy.getPort()})`,
+    );
   } catch (err) {
     console.warn('[StremioEnhanced] LocalStreamProxy failed to start, using direct URLs:', err);
     playbackDiagnostics.log(
@@ -1886,11 +2035,29 @@ app.whenReady().then(async () => {
   );
 
   // Start local streaming server before web.stremio.com loads so it connects immediately
+  const srvStartT0 = Date.now();
   await streamingServerManager.ensureRunning(7000);
+  playbackDiagnostics.log(
+    'perf',
+    'info',
+    `StreamingServer ensureRunning finished in ${Date.now() - srvStartT0}ms`,
+  );
 
   // Start local import & cloud sync immediately during initialization
-  stremioDataService.refreshLocalImport();
+  const localImportT0 = Date.now();
+  const imported = stremioDataService.refreshLocalImport();
+  playbackDiagnostics.log(
+    'perf',
+    'info',
+    `Local Stremio import finished in ${Date.now() - localImportT0}ms (found=${imported.found})`,
+  );
+  const cloudSyncT0 = Date.now();
   void stremioDataService.sync().then((snapshot) => {
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `Initial cloud library sync finished in ${Date.now() - cloudSyncT0}ms (watching=${snapshot.watching.length}, watchlist=${snapshot.watchlist.length})`,
+    );
     void streamPickerService?.prewarmContinueWatching(snapshot);
   });
 

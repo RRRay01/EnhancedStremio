@@ -2,11 +2,18 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { formatDiagnosticReport, redactUrlForLogs } from '../shared/debugFormat';
-import type { DebugLogEntry, DebugLogLevel, DebugLogSource } from '../shared/types';
+import type {
+  DebugLogEntry,
+  DebugLogLevel,
+  DebugLogSource,
+  LoadTimingPhase,
+  LoadTimingTrace,
+} from '../shared/types';
 
 export { formatDiagnosticReport, redactUrlForLogs };
 
-const MAX_IN_MEMORY_ENTRIES = 500;
+const MAX_IN_MEMORY_ENTRIES = 1000;
+const MAX_LOAD_TRACES = 12;
 const MAX_MESSAGE_LEN = 600;
 const MAX_DETAILS_LEN = 1200;
 const FLUSH_INTERVAL_MS = 250;
@@ -21,6 +28,9 @@ function truncateText(text: string, maxLen: number): string {
 export class PlaybackDiagnostics {
   private readonly logFilePath: string | null;
   private readonly entries: DebugLogEntry[] = [];
+  private readonly loadTraces: LoadTimingTrace[] = [];
+  private activeLoadId: number | null = null;
+  private lastPlayerRouteAt = 0;
   private readonly pendingLines: string[] = [];
   private flushTimer: NodeJS.Timeout | null = null;
   private flushInFlight = false;
@@ -162,8 +172,127 @@ export class PlaybackDiagnostics {
     return entry;
   }
 
+  markPlayerRouteEntered(ts = Date.now()): void {
+    this.lastPlayerRouteAt = ts;
+  }
+
+  startLoadTrace(params: {
+    loadId: number;
+    label: string;
+    mode: string;
+    startOffsetSec?: number;
+    prewarmHit?: boolean;
+  }): LoadTimingTrace {
+    const now = Date.now();
+    const routeGap =
+      this.lastPlayerRouteAt > 0 && now - this.lastPlayerRouteAt >= 0 && now - this.lastPlayerRouteAt <= 30_000
+        ? now - this.lastPlayerRouteAt
+        : undefined;
+    this.lastPlayerRouteAt = 0;
+
+    // Mark any prior still-loading trace as aborted
+    if (this.activeLoadId !== null && this.activeLoadId !== params.loadId) {
+      const prev = this.loadTraces.find((t) => t.loadId === this.activeLoadId);
+      if (prev && prev.status === 'loading') {
+        prev.status = 'aborted';
+        prev.totalMs = Math.max(0, now - prev.startedAt);
+      }
+    }
+
+    const trace: LoadTimingTrace = {
+      loadId: params.loadId,
+      label: truncateText(redactUrlForLogs(params.label), 140),
+      mode: params.mode,
+      startedAt: now,
+      status: 'loading',
+      ...(params.prewarmHit !== undefined ? { prewarmHit: params.prewarmHit } : {}),
+      ...(params.startOffsetSec !== undefined && params.startOffsetSec > 0
+        ? { startOffsetSec: params.startOffsetSec }
+        : {}),
+      ...(routeGap !== undefined ? { routeToLoadfileMs: routeGap } : {}),
+      phases: [],
+    };
+
+    this.loadTraces.push(trace);
+    if (this.loadTraces.length > MAX_LOAD_TRACES) {
+      this.loadTraces.splice(0, this.loadTraces.length - MAX_LOAD_TRACES);
+    }
+    this.activeLoadId = params.loadId;
+    return trace;
+  }
+
+  private resolveTrace(loadId?: number): LoadTimingTrace | undefined {
+    const id = loadId ?? this.activeLoadId;
+    if (id === null || id === undefined) return undefined;
+    for (let i = this.loadTraces.length - 1; i >= 0; i--) {
+      if (this.loadTraces[i].loadId === id) return this.loadTraces[i];
+    }
+    return undefined;
+  }
+
+  updateLoadTrace(
+    patch: Partial<
+      Pick<
+        LoadTimingTrace,
+        | 'mode'
+        | 'prewarmHit'
+        | 'cdnHost'
+        | 'fileSizeBytes'
+        | 'fileLoadedMs'
+        | 'firstFrameMs'
+        | 'totalMs'
+        | 'status'
+        | 'error'
+      >
+    >,
+    loadId?: number,
+  ): void {
+    const trace = this.resolveTrace(loadId);
+    if (!trace) return;
+    if (patch.mode !== undefined) trace.mode = patch.mode;
+    if (patch.prewarmHit !== undefined) trace.prewarmHit = patch.prewarmHit;
+    if (patch.cdnHost !== undefined) trace.cdnHost = patch.cdnHost;
+    if (patch.fileSizeBytes !== undefined) trace.fileSizeBytes = patch.fileSizeBytes;
+    if (patch.fileLoadedMs !== undefined) trace.fileLoadedMs = patch.fileLoadedMs;
+    if (patch.firstFrameMs !== undefined) trace.firstFrameMs = patch.firstFrameMs;
+    if (patch.totalMs !== undefined) trace.totalMs = patch.totalMs;
+    if (patch.status !== undefined) trace.status = patch.status;
+    if (patch.error !== undefined) trace.error = truncateText(redactUrlForLogs(patch.error), 200);
+  }
+
+  recordLoadPhase(
+    name: string,
+    durationMs: number,
+    detail?: string,
+    loadId?: number,
+  ): void {
+    const trace = this.resolveTrace(loadId);
+    if (!trace) return;
+    const rounded = Math.max(0, Math.round(durationMs));
+    const offsetMs = Math.max(0, Date.now() - trace.startedAt);
+    const phase: LoadTimingPhase = {
+      name,
+      durationMs: rounded,
+      offsetMs,
+      ...(detail ? { detail: truncateText(redactUrlForLogs(detail), 180) } : {}),
+    };
+    trace.phases.push(phase);
+    if (trace.phases.length > 24) {
+      trace.phases.splice(24);
+    }
+  }
+
+  getLoadTimings(): LoadTimingTrace[] {
+    return this.loadTraces.map((t) => ({
+      ...t,
+      phases: t.phases.map((p) => ({ ...p })),
+    }));
+  }
+
   clear(): void {
     this.entries.length = 0;
+    this.loadTraces.length = 0;
+    this.activeLoadId = null;
     this.pendingLines.length = 0;
     if (this.flushTimer) {
       clearTimeout(this.flushTimer);

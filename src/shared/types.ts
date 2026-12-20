@@ -703,7 +703,7 @@ export interface UpdateStatus {
   error?: string;
 }
 
-export type DebugLogSource = 'mpv' | 'shell' | 'proxy' | 'server' | 'renderer' | 'system';
+export type DebugLogSource = 'perf' | 'mpv' | 'shell' | 'proxy' | 'server' | 'renderer' | 'system';
 export type DebugLogLevel = 'error' | 'warn' | 'info' | 'debug';
 
 export interface DebugLogEntry {
@@ -713,6 +713,31 @@ export interface DebugLogEntry {
   level: DebugLogLevel;
   message: string;
   details?: string;
+}
+
+export interface LoadTimingPhase {
+  name: string;
+  durationMs: number;
+  offsetMs?: number;
+  detail?: string;
+}
+
+export interface LoadTimingTrace {
+  loadId: number;
+  label: string;
+  mode: string;
+  startedAt: number;
+  status: 'loading' | 'ready' | 'failed' | 'aborted';
+  prewarmHit?: boolean;
+  cdnHost?: string;
+  fileSizeBytes?: number;
+  startOffsetSec?: number;
+  routeToLoadfileMs?: number;
+  fileLoadedMs?: number;
+  firstFrameMs?: number;
+  totalMs?: number;
+  error?: string;
+  phases: LoadTimingPhase[];
 }
 
 export interface DebugDiagnosticsSnapshot {
@@ -730,6 +755,7 @@ export interface DebugDiagnosticsSnapshot {
   mpvStatus: MpvRuntimeStatus;
   mpvProps: Record<string, string | null>;
   serverStatus: StreamingServerStatus | null;
+  loadTimings?: LoadTimingTrace[];
   entries: DebugLogEntry[];
   formattedReport?: string;
 }

@@ -32,6 +32,7 @@ async function bootstrap(): Promise<void> {
   }
 
   window.__seRuntimeBootstrapped = true;
+  const bootT0 = performance.now();
 
   const debugCollector = new DebugCollector(bridge);
   debugCollector.install();
@@ -186,6 +187,10 @@ async function bootstrap(): Promise<void> {
     offlinePlayerOverlay.mount();
     subtitleAssist.mount();
     void bridge.notifyRuntimeReady();
+    bridge.logRendererDiagnostic(
+      'info',
+      `[PERF] Renderer bootstrap & UI mount finished in ${Math.round(performance.now() - bootT0)}ms`,
+    );
   };
 
   if (document.body) {

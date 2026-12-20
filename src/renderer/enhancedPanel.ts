@@ -1897,11 +1897,67 @@ export class EnhancedPanel {
           color: var(--se-text-secondary);
           flex-shrink: 0;
         }
+        .debug-src.src-perf { color: #fde047; background: rgba(234, 179, 8, 0.2); }
         .debug-src.src-mpv { color: #93c5fd; background: rgba(59, 130, 246, 0.18); }
         .debug-src.src-shell { color: #c4b5fd; background: rgba(139, 92, 246, 0.18); }
         .debug-src.src-proxy { color: #6ee7b7; background: rgba(16, 185, 129, 0.18); }
         .debug-src.src-server { color: #fcd34d; background: rgba(245, 158, 11, 0.18); }
         .debug-src.src-renderer { color: #fda4af; background: rgba(244, 63, 94, 0.18); }
+        .perf-trace-list { display: flex; flex-direction: column; gap: 8px; }
+        .perf-trace-card {
+          padding: 10px 12px;
+          border-radius: 10px;
+          background: rgba(255, 255, 255, 0.035);
+          border: 1px solid var(--se-border);
+        }
+        .perf-trace-head {
+          display: flex;
+          align-items: baseline;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+        }
+        .perf-trace-title {
+          font-size: 12.5px;
+          font-weight: 600;
+          color: var(--se-text);
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .perf-trace-total {
+          font-family: var(--se-font-mono);
+          font-size: 11.5px;
+          font-weight: 600;
+          color: #fde047;
+          flex-shrink: 0;
+        }
+        .perf-trace-meta {
+          margin-top: 3px;
+          font-size: 11px;
+          color: var(--se-text-muted);
+          font-family: var(--se-font-mono);
+        }
+        .perf-phases {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 5px;
+          margin-top: 7px;
+        }
+        .perf-phase-chip {
+          font-family: var(--se-font-mono);
+          font-size: 10.5px;
+          padding: 2px 7px;
+          border-radius: 999px;
+          background: rgba(255, 255, 255, 0.06);
+          border: 1px solid rgba(255, 255, 255, 0.08);
+          color: var(--se-text-secondary);
+        }
+        .perf-phase-chip strong {
+          color: var(--se-text);
+          font-weight: 600;
+        }
         .debug-msg { color: #ffffff; }
         .debug-row.level-error .debug-msg { color: #fca5a5; }
         .debug-row.level-warn .debug-msg { color: #fde68a; }
@@ -4391,8 +4447,10 @@ export class EnhancedPanel {
       return `${hh}:${mm}:${ss}.${ms}`;
     };
 
+    const perfCount = snap.entries.filter((e) => e.source === 'perf').length;
     const filterItems: Array<{ id: DebugFilter; label: string }> = [
       { id: 'all', label: `All (${snap.entries.length})` },
+      { id: 'perf', label: `Perf (${perfCount})` },
       { id: 'error', label: `Issues (${errorCount + warnCount})` },
       { id: 'mpv', label: 'MPV' },
       { id: 'shell', label: 'Shell' },
@@ -4400,6 +4458,57 @@ export class EnhancedPanel {
       { id: 'server', label: 'Server' },
       { id: 'renderer', label: 'Web' },
     ];
+
+    const recentTraces = (snap.loadTimings ?? []).slice(-5).reverse();
+    const loadTimingsHtml =
+      recentTraces.length === 0
+        ? ''
+        : `
+      <div class="st-group">
+        <div class="st-group-head">
+          <h4 class="st-group-title">Recent load timings</h4>
+          <span class="section-meta">Newest first · millisecond breakdown</span>
+        </div>
+        <section class="section">
+          <div class="perf-trace-list">
+            ${recentTraces
+              .map((tr) => {
+                const warmLabel =
+                  tr.prewarmHit === true ? 'warm' : tr.prewarmHit === false ? 'cold' : 'n/a';
+                const totalText =
+                  tr.status === 'ready'
+                    ? `first frame ${tr.firstFrameMs ?? tr.totalMs ?? 0}ms${tr.fileLoadedMs !== undefined ? ` (header ${tr.fileLoadedMs}ms)` : ''}`
+                    : `${tr.status}${tr.totalMs !== undefined ? ` ${tr.totalMs}ms` : ''}`;
+                const metaParts = [tr.mode, warmLabel];
+                if (tr.cdnHost) metaParts.push(tr.cdnHost);
+                if (tr.fileSizeBytes && tr.fileSizeBytes > 0) {
+                  metaParts.push(`${(tr.fileSizeBytes / (1024 * 1024)).toFixed(1)} MiB`);
+                }
+                if (tr.routeToLoadfileMs !== undefined) {
+                  metaParts.push(`ui-prep ${tr.routeToLoadfileMs}ms`);
+                }
+                const chipsHtml = tr.phases
+                  .map(
+                    (p) =>
+                      `<span class="perf-phase-chip" title="${escapeHtml(p.detail ?? p.name)}">${escapeHtml(p.name)}: <strong>${p.durationMs}ms</strong></span>`,
+                  )
+                  .join('');
+                return `
+                  <div class="perf-trace-card">
+                    <div class="perf-trace-head">
+                      <span class="perf-trace-title" title="${escapeHtml(tr.label)}">#${tr.loadId} ${escapeHtml(tr.label)}</span>
+                      <span class="perf-trace-total">${escapeHtml(totalText)}</span>
+                    </div>
+                    <div class="perf-trace-meta">${escapeHtml(metaParts.join(' · '))}</div>
+                    ${chipsHtml ? `<div class="perf-phases">${chipsHtml}</div>` : ''}
+                  </div>
+                `;
+              })
+              .join('')}
+          </div>
+        </section>
+      </div>
+    `;
 
     const logRowsHtml =
       filtered.length === 0
@@ -4487,6 +4596,8 @@ export class EnhancedPanel {
           </div>
         </section>
       </div>
+
+      ${loadTimingsHtml}
 
       <div class="st-group">
         <div class="st-group-head">

@@ -67,13 +67,15 @@ export class DebugCollector {
 
     this.send('info', 'Renderer debug collector active', describeShellEnv());
 
-    // 1. Track route transitions (especially entering #/player/...)
+    // 1. Track route transitions (especially entering #/detail/... and #/player/...)
     window.addEventListener('hashchange', () => {
       const route = sanitizeHashRoute(window.location.hash);
       const onPlayer = route.startsWith('#/player/');
       this.setErrorObserverActive(onPlayer);
       if (onPlayer) {
         this.send('info', 'Navigated to player route', describeShellEnv());
+      } else if (route.startsWith('#/detail/')) {
+        this.send('info', `[PERF] Navigated to detail route (${route})`);
       }
     });
 
@@ -142,7 +144,7 @@ export class DebugCollector {
       origWarn(...args);
     };
 
-    // 5. Observe local server / HLSv2 fetch failures without touching response streams
+    // 5. Observe local server, addon, and slow network fetches with millisecond timing
     if (typeof window.fetch === 'function') {
       const origFetch = window.fetch.bind(window);
       window.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -153,21 +155,32 @@ export class DebugCollector {
               ? input.toString()
               : input.url;
         const isLocalServer = /^https?:\/\/(?:127\.0\.0\.1|localhost):11470\//i.test(url);
+        const isAddonOrMeta = /\/(stream|subtitles|meta|catalog)\//i.test(url);
+        const method = init?.method ?? 'GET';
+        const t0 = performance.now();
         try {
           const res = await origFetch(input, init);
-          if (isLocalServer && (!res.ok || /\/hlsv2\//i.test(url))) {
+          const ms = Math.round(performance.now() - t0);
+          if (isLocalServer && (!res.ok || /\/hlsv2\//i.test(url) || ms >= 300)) {
             this.send(
               res.ok ? 'info' : 'error',
-              `fetch ${init?.method ?? 'GET'} HTTP ${res.status}`,
+              `${res.ok ? '[PERF] ' : ''}fetch ${method} HTTP ${res.status} in ${ms}ms`,
+              url,
+            );
+          } else if (isAddonOrMeta && (!res.ok || ms >= 400)) {
+            this.send(
+              res.ok ? 'info' : 'warn',
+              `[PERF] addon fetch ${method} HTTP ${res.status} in ${ms}ms`,
               url,
             );
           }
           return res;
         } catch (err) {
-          if (isLocalServer) {
+          const ms = Math.round(performance.now() - t0);
+          if (isLocalServer || isAddonOrMeta) {
             this.send(
               'error',
-              `fetch failed: ${err instanceof Error ? err.message : String(err)}`,
+              `fetch failed after ${ms}ms: ${err instanceof Error ? err.message : String(err)}`,
               url,
             );
           }
