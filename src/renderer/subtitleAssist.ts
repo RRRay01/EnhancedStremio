@@ -861,10 +861,10 @@ export class SubtitleAssist {
     selectNow();
     this.showToast('Auto Sub', `${best.displayLabel} (1/${totalCount})`, totalCount > 1, false);
 
-    // Guard against Stremio Web's own late-arriving external-subtitle addons overwriting
-    // our embedded selection (only re-applies if an external track actually hijacks selection
-    // or if Stremio explicitly clears our embedded track, capped at 2 retries max).
-    for (const guardDelay of [700, 2200, 5000]) {
+    // Guard against Stremio Web's video-ready `sid=no` reset or late-arriving external-subtitle
+    // addons overwriting our embedded selection (capped at 2 retries max; cancelled immediately
+    // if the user manually interacts with the subtitle menu).
+    for (const guardDelay of [300, 900, 2400, 5000]) {
       const guardTimer = window.setTimeout(() => {
         if (
           this.currentMediaKey !== mediaKey ||
@@ -873,12 +873,10 @@ export class SubtitleAssist {
         ) {
           return;
         }
+        const notSelected = !this.subtitleFixer.isExclusivelyEmbeddedTrackSelected(best.track.id);
         const externalHijacked =
           this.subtitleFixer.hasActiveExternalSubtitle() || this.subtitleFixer.getHasRetimedMpvSub();
-        const clearedToNone =
-          this.subtitleFixer.hasKnownSelectionState() &&
-          this.subtitleFixer.getActiveSelectedSubtitleInfo() === null;
-        if (externalHijacked || clearedToNone) {
+        if (notSelected || externalHijacked) {
           reapplyCount++;
           selectNow();
         }

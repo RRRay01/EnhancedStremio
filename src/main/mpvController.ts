@@ -1003,6 +1003,8 @@ export class MpvController {
   private retimedSubTrackId: number | null = null;
   private retimedSubLoadedAt = 0;
   private lastSelectedSid: string | number | false | null = null;
+  private lastNumericSidSelectedAt = 0;
+  private videoReadyAt = 0;
   private pendingLocalSubtitlePaths: string[] = [];
   private appliedUpscalePreset: AnimeUpscalePreset | null = null;
   private retriedDirectFallback = false;
@@ -1764,6 +1766,27 @@ export class MpvController {
           this.diag('shell', 'debug', 'Ignored stale sid=no echo while retimed subtitle is active');
           break;
         }
+        // Protect a freshly selected embedded track from Stremio Web's stale `sid=no` startup
+        // reset that fires ~30ms after `mpv-event-video-ready`.
+        const isStaleStartupSidClear =
+          propName === 'sid' &&
+          typeof this.lastSelectedSid === 'number' &&
+          this.lastSelectedSid > 0 &&
+          (formattedVal === 'no' || formattedVal === 'false' || formattedVal === '') &&
+          Date.now() - this.lastNumericSidSelectedAt < 500 &&
+          (this.videoReadyAt === 0 || Date.now() - this.videoReadyAt < 1000);
+        if (isStaleStartupSidClear) {
+          this.diag(
+            'shell',
+            'debug',
+            `Ignored stale startup sid=no reset right after sid=${this.lastSelectedSid}`,
+          );
+          this.emitShellSignal('mpv-prop-change', {
+            name: 'sid',
+            data: this.lastSelectedSid,
+          });
+          break;
+        }
         // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
         let setRc = 0;
         if (
@@ -1791,6 +1814,9 @@ export class MpvController {
             typeof parsedSid === 'number' || typeof parsedSid === 'string' || parsedSid === false
               ? parsedSid
               : null;
+          if (typeof parsedSid === 'number' && parsedSid > 0) {
+            this.lastNumericSidSelectedAt = Date.now();
+          }
           if (shouldResetDelay) {
             this.resetSubDelayToZero(`sid=${formattedVal}`);
           }
@@ -2537,6 +2563,7 @@ export class MpvController {
     const durationRaw = this.getPropString('duration');
     if (videoParamsRaw && durationRaw && Number(durationRaw) > 0) {
       this.videoReadyEmitted = true;
+      this.videoReadyAt = Date.now();
       this.hideHostOccluders();
       if (this.loadStartedAt > 0) {
         this.lastLoadMs = Date.now() - this.loadStartedAt;
@@ -2570,6 +2597,8 @@ export class MpvController {
     this.cachedAudioTracks = [];
     this.cachedSubTracks = [];
     this.learnedTracksForUrl = null;
+    this.lastNumericSidSelectedAt = 0;
+    this.videoReadyAt = 0;
     for (const key of [
       'time-pos',
       'duration',
