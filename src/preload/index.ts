@@ -131,6 +131,8 @@ const bridge: EnhancedBridgeAPI = {
   clearDebugLogs: () => ipcRenderer.invoke('se:debug:clear'),
   runDebugHealthCheck: () => ipcRenderer.invoke('se:debug:runHealthCheck'),
   openDebugLogFile: () => ipcRenderer.invoke('se:debug:openLogFile'),
+  openDebugLogsFolder: () => ipcRenderer.invoke('se:debug:openLogsFolder'),
+  openPreviousDebugLog: () => ipcRenderer.invoke('se:debug:openPreviousLog'),
   logRendererDiagnostic: (level: DebugLogLevel, message: string, details?: string) => {
     ipcRenderer.send('se:debug:logRenderer', level, message, details);
   },

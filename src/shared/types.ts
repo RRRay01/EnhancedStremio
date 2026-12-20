@@ -743,6 +743,13 @@ export interface LoadTimingTrace {
   phases: LoadTimingPhase[];
 }
 
+export interface PreviousSessionInfo {
+  crashed: boolean;
+  logFilePath: string | null;
+  startedAt?: number;
+  tail?: string;
+}
+
 export interface DebugDiagnosticsSnapshot {
   generatedAt: number;
   appVersion: string;
@@ -755,6 +762,9 @@ export interface DebugDiagnosticsSnapshot {
   verboseMpvLogs: boolean;
   proxyPort: number;
   logFilePath: string | null;
+  logsDir?: string | null;
+  crashDumpsDir?: string | null;
+  previousSession?: PreviousSessionInfo | null;
   mpvStatus: MpvRuntimeStatus;
   mpvProps: Record<string, string | null>;
   serverStatus: StreamingServerStatus | null;
@@ -877,6 +887,8 @@ export interface EnhancedBridgeAPI {
   clearDebugLogs(): Promise<DebugDiagnosticsSnapshot>;
   runDebugHealthCheck(): Promise<DebugDiagnosticsSnapshot>;
   openDebugLogFile(): Promise<boolean>;
+  openDebugLogsFolder(): Promise<boolean>;
+  openPreviousDebugLog(): Promise<boolean>;
   logRendererDiagnostic(level: DebugLogLevel, message: string, details?: string): void;
   // Subscriptions
   onExtensionsChanged(listener: (list: ExtensionListResponse) => void): () => void;

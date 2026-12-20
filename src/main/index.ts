@@ -1,4 +1,13 @@
-import { app, BrowserWindow, dialog, ipcMain, screen, shell, type IpcMainInvokeEvent } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  crashReporter,
+  dialog,
+  ipcMain,
+  screen,
+  shell,
+  type IpcMainInvokeEvent,
+} from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
@@ -167,6 +176,19 @@ function isStremioPageUrl(rawUrl: string): boolean {
   }
 }
 
+// Enable local minidump generation (no upload) so native crashes (libmpv, GPU, renderer, koffi)
+// always leave inspectable .dmp files in app.getPath('crashDumps').
+try {
+  crashReporter.start({
+    productName: 'Stremio Enhanced',
+    submitURL: '',
+    uploadToServer: false,
+    compress: false,
+  });
+} catch {
+  // Non-fatal if crashReporter is unavailable
+}
+
 // Allow video autoplay, native HEVC hardware decode, and loopback access to local Stremio streaming server
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('enable-features', 'PlatformHEVCDecoderSupport');
@@ -174,6 +196,42 @@ app.commandLine.appendSwitch(
   'disable-features',
   'BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,LocalNetworkAccessChecks',
 );
+
+function formatUnknownError(err: unknown): { message: string; stack?: string } {
+  if (err instanceof Error) {
+    return {
+      message: err.message || err.name || 'Error',
+      stack: err.stack,
+    };
+  }
+  return { message: String(err) };
+}
+
+process.on('uncaughtException', (err, origin) => {
+  const { message, stack } = formatUnknownError(err);
+  console.error(`[StremioEnhanced] Uncaught exception (${origin}):`, err);
+  playbackDiagnostics?.recordCrash(`uncaughtException:${origin}`, message, stack ?? String(err));
+});
+
+process.on('unhandledRejection', (reason) => {
+  const { message, stack } = formatUnknownError(reason);
+  console.error('[StremioEnhanced] Unhandled promise rejection:', reason);
+  playbackDiagnostics?.recordCrash('unhandledRejection', message, stack ?? String(reason));
+});
+
+app.on('render-process-gone', (_event, _webContents, details) => {
+  if (details.reason === 'clean-exit') return;
+  const msg = `Renderer process gone (reason=${details.reason}, exitCode=${details.exitCode})`;
+  console.error(`[StremioEnhanced] ${msg}`);
+  playbackDiagnostics?.recordCrash('render-process-gone', msg, JSON.stringify(details));
+});
+
+app.on('child-process-gone', (_event, details) => {
+  if (details.reason === 'clean-exit') return;
+  const msg = `Child process gone (type=${details.type}, reason=${details.reason}, exitCode=${details.exitCode}, name=${details.name ?? 'n/a'})`;
+  console.error(`[StremioEnhanced] ${msg}`);
+  playbackDiagnostics?.recordCrash('child-process-gone', msg, JSON.stringify(details));
+});
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -502,7 +560,7 @@ async function syncAndBroadcastLibrary(
   if (win && !win.isDestroyed()) {
     win.webContents.send('se:library:changed', snapshot);
   }
-  void streamPickerService?.prewarmContinueWatching(snapshot);
+  void streamPickerService?.prewarmContinueWatching(snapshot).catch(() => {});
   return snapshot;
 }
 
@@ -742,7 +800,7 @@ function registerIpcHandlers(
     if (mainWindow) {
       loadedPluginIds.clear();
       await syncInjectedPlugins(mainWindow, extensionManager, true);
-      void syncAndBroadcastLibrary(mainWindow, stremioDataService);
+      void syncAndBroadcastLibrary(mainWindow, stremioDataService).catch(() => {});
     }
   });
 
@@ -1382,6 +1440,9 @@ function registerIpcHandlers(
       verboseMpvLogs: playbackDiagnostics?.isVerboseMpvLogs() ?? false,
       proxyPort: localStreamProxy?.getPort() ?? 0,
       logFilePath: playbackDiagnostics?.getLogFilePath() ?? null,
+      logsDir: playbackDiagnostics?.getLogsDir() ?? null,
+      crashDumpsDir: playbackDiagnostics?.getCrashDumpsDir() ?? null,
+      previousSession: playbackDiagnostics?.getPreviousSessionInfo() ?? null,
       mpvStatus: mpvController?.getStatus() ?? {
         available: false,
         enabled: settings.player.useLibmpv,
@@ -1476,7 +1537,24 @@ function registerIpcHandlers(
     assertMainWindowSender(event);
     const logPath = playbackDiagnostics?.getLogFilePath();
     if (!logPath) return false;
+    playbackDiagnostics?.flushSync();
     const err = await shell.openPath(logPath);
+    return err === '';
+  });
+
+  ipcMain.handle('se:debug:openLogsFolder', async (event) => {
+    assertMainWindowSender(event);
+    const logsDir = playbackDiagnostics?.getLogsDir();
+    if (!logsDir) return false;
+    const err = await shell.openPath(logsDir);
+    return err === '';
+  });
+
+  ipcMain.handle('se:debug:openPreviousLog', async (event) => {
+    assertMainWindowSender(event);
+    const prevPath = playbackDiagnostics?.getPreviousSessionInfo()?.logFilePath;
+    if (!prevPath) return false;
+    const err = await shell.openPath(prevPath);
     return err === '';
   });
 
@@ -1962,7 +2040,7 @@ async function createMainWindow(
   // Safe external link handling
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('https://') || url.startsWith('http://')) {
-      void shell.openExternal(url);
+      void shell.openExternal(url).catch(() => {});
     }
     return { action: 'deny' };
   });
@@ -1971,7 +2049,7 @@ async function createMainWindow(
     if (!isAllowedAppUrl(targetUrl)) {
       event.preventDefault();
       if (targetUrl.startsWith('https://')) {
-        void shell.openExternal(targetUrl);
+        void shell.openExternal(targetUrl).catch(() => {});
       }
     }
   });
@@ -1980,9 +2058,27 @@ async function createMainWindow(
     if (!isAllowedAppUrl(targetUrl)) {
       event.preventDefault();
       if (targetUrl.startsWith('https://')) {
-        void shell.openExternal(targetUrl);
+        void shell.openExternal(targetUrl).catch(() => {});
       }
     }
+  });
+
+  win.webContents.on('unresponsive', () => {
+    playbackDiagnostics?.log('system', 'warn', 'Main window renderer became unresponsive');
+  });
+
+  win.webContents.on('responsive', () => {
+    playbackDiagnostics?.log('system', 'info', 'Main window renderer became responsive again');
+  });
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (errorCode === -3) return; // ERR_ABORTED (normal navigation cancellation)
+    playbackDiagnostics?.log(
+      'system',
+      isMainFrame ? 'error' : 'warn',
+      `WebContents did-fail-load (code=${errorCode}, mainFrame=${isMainFrame}): ${errorDescription}`,
+      validatedURL,
+    );
   });
 
   // DevTools shortcut (F12 or Ctrl+Shift+I) and F11 fullscreen for two-layer host
@@ -2003,27 +2099,33 @@ async function createMainWindow(
 
   let pageLoadT0 = Date.now();
   win.webContents.on('did-finish-load', async () => {
-    const pageLoadMs = Date.now() - pageLoadT0;
-    insertedThemeKeys.clear();
-    loadedPluginIds.clear();
-    const reloaded = await hydrateWebSessionIfEmpty(win, stremioDataService);
-    if (reloaded) return;
-    const injectT0 = Date.now();
-    await syncInjectedThemes(win, extensionManager);
-    await injectRendererRuntime(win);
-    playbackDiagnostics?.log(
-      'perf',
-      'info',
-      `Stremio Web loaded in ${pageLoadMs}ms (runtime+theme inject=${Date.now() - injectT0}ms)`,
-    );
-    if (pendingWatchPartyInviteCode) {
-      const code = pendingWatchPartyInviteCode;
-      pendingWatchPartyInviteCode = null;
-      setTimeout(() => {
-        if (!win.isDestroyed()) {
-          win.webContents.send('se:watchParty:invite', code);
-        }
-      }, 1200);
+    try {
+      const pageLoadMs = Date.now() - pageLoadT0;
+      insertedThemeKeys.clear();
+      loadedPluginIds.clear();
+      const reloaded = await hydrateWebSessionIfEmpty(win, stremioDataService);
+      if (reloaded || win.isDestroyed()) return;
+      const injectT0 = Date.now();
+      await syncInjectedThemes(win, extensionManager);
+      if (win.isDestroyed()) return;
+      await injectRendererRuntime(win);
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `Stremio Web loaded in ${pageLoadMs}ms (runtime+theme inject=${Date.now() - injectT0}ms)`,
+      );
+      if (pendingWatchPartyInviteCode) {
+        const code = pendingWatchPartyInviteCode;
+        pendingWatchPartyInviteCode = null;
+        setTimeout(() => {
+          if (!win.isDestroyed()) {
+            win.webContents.send('se:watchParty:invite', code);
+          }
+        }, 1200);
+      }
+    } catch (err) {
+      const { message, stack } = formatUnknownError(err);
+      playbackDiagnostics?.log('system', 'error', `did-finish-load failed: ${message}`, stack);
     }
   });
 
@@ -2034,7 +2136,13 @@ async function createMainWindow(
   pageLoadT0 = Date.now();
   const urlArg = process.argv.find((arg) => arg.startsWith('--url='));
   const startUrl = urlArg ? urlArg.slice('--url='.length) : STREMIO_WEB_URL;
-  await win.loadURL(isAllowedAppUrl(startUrl) ? startUrl : STREMIO_WEB_URL);
+  const targetUrl = isAllowedAppUrl(startUrl) ? startUrl : STREMIO_WEB_URL;
+  try {
+    await win.loadURL(targetUrl);
+  } catch (err) {
+    const { message } = formatUnknownError(err);
+    playbackDiagnostics?.log('system', 'error', `Initial loadURL failed: ${message}`, targetUrl);
+  }
 
   return win;
 }
@@ -2062,13 +2170,27 @@ if (gotLock) {
 app.whenReady().then(async () => {
   const userDataDir = app.getPath('userData');
   playbackDiagnostics = new PlaybackDiagnostics(userDataDir);
+  try {
+    playbackDiagnostics.setCrashDumpsDir(app.getPath('crashDumps'));
+  } catch {
+    // Non-fatal
+  }
+  const prevSession = playbackDiagnostics.getPreviousSessionInfo();
+  if (prevSession?.crashed) {
+    playbackDiagnostics.log(
+      'system',
+      'warn',
+      'Previous session ended unexpectedly (possible crash) — archived log preserved',
+      prevSession.logFilePath ?? undefined,
+    );
+  }
   const settingsStore = new SettingsStore(userDataDir);
   const bootSettings = settingsStore.get();
   playbackDiagnostics.log(
     'system',
     'info',
     `App starting v${app.getVersion()} (Electron ${process.versions.electron ?? 'n/a'}, ${process.platform}/${process.arch})`,
-    `useLibmpv=${bootSettings.player.useLibmpv} hwdec=${bootSettings.player.hardwareDecoding}`,
+    `useLibmpv=${bootSettings.player.useLibmpv} hwdec=${bootSettings.player.hardwareDecoding} crashDumps=${playbackDiagnostics.getCrashDumpsDir() ?? 'n/a'}`,
   );
   const extensionManager = new ExtensionManager(userDataDir, settingsStore);
   const skipService = new SkipSegmentService();
@@ -2187,6 +2309,7 @@ app.whenReady().then(async () => {
       mpvController?.dispose();
       localStreamProxy?.dispose();
       streamingServerManager?.stop();
+      playbackDiagnostics?.markCleanShutdown();
       playbackDiagnostics?.dispose();
     },
   );
@@ -2201,6 +2324,10 @@ app.whenReady().then(async () => {
       `StreamingServer ensureRunning finished in ${Date.now() - srvStartT0}ms`,
     );
     return status;
+  }).catch((err) => {
+    const { message } = formatUnknownError(err);
+    playbackDiagnostics?.log('server', 'warn', `StreamingServer ensureRunning failed: ${message}`);
+    return null;
   });
 
   // Start local import, TLS keep-alive preconnect, & cloud sync immediately in parallel
@@ -2213,15 +2340,21 @@ app.whenReady().then(async () => {
   );
   warmProxyKeepAliveSockets(stremioDataService);
   const cloudSyncT0 = Date.now();
-  void stremioDataService.sync().then((snapshot) => {
-    playbackDiagnostics?.log(
-      'perf',
-      'info',
-      `Initial cloud library sync finished in ${Date.now() - cloudSyncT0}ms (watching=${snapshot.watching.length}, watchlist=${snapshot.watchlist.length})`,
-    );
-    warmProxyKeepAliveSockets(stremioDataService);
-    void streamPickerService?.prewarmContinueWatching(snapshot);
-  });
+  void stremioDataService
+    .sync()
+    .then((snapshot) => {
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `Initial cloud library sync finished in ${Date.now() - cloudSyncT0}ms (watching=${snapshot.watching.length}, watchlist=${snapshot.watchlist.length})`,
+      );
+      warmProxyKeepAliveSockets(stremioDataService);
+      void streamPickerService?.prewarmContinueWatching(snapshot).catch(() => {});
+    })
+    .catch((err) => {
+      const { message } = formatUnknownError(err);
+      playbackDiagnostics?.log('system', 'warn', `Initial cloud library sync failed: ${message}`);
+    });
 
   registerIpcHandlers(
     settingsStore,
@@ -2242,24 +2375,38 @@ app.whenReady().then(async () => {
 
   // Hot-reload themes & plugins and refresh extension list when local files change
   stopWatchingExtensions = extensionManager.watch(async () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    await syncInjectedThemes(mainWindow, extensionManager);
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    await syncInjectedPlugins(mainWindow, extensionManager, true);
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.webContents.send('se:extensions:changed', extensionManager.listExtensions());
+    try {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      await syncInjectedThemes(mainWindow, extensionManager);
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      await syncInjectedPlugins(mainWindow, extensionManager, true);
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.webContents.send('se:extensions:changed', extensionManager.listExtensions());
+    } catch (err) {
+      const { message } = formatUnknownError(err);
+      playbackDiagnostics?.log('system', 'warn', `Extension hot-reload failed: ${message}`);
+    }
   });
 
   app.on('activate', async () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      mainWindow = await createMainWindow(
-        userDataDir,
-        settingsStore,
-        extensionManager,
-        stremioDataService,
-      );
+    try {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        mainWindow = await createMainWindow(
+          userDataDir,
+          settingsStore,
+          extensionManager,
+          stremioDataService,
+        );
+      }
+    } catch (err) {
+      const { message, stack } = formatUnknownError(err);
+      playbackDiagnostics?.recordCrash('activate', message, stack);
     }
   });
+}).catch((err) => {
+  const { message, stack } = formatUnknownError(err);
+  console.error('[StremioEnhanced] Fatal startup error:', err);
+  playbackDiagnostics?.recordCrash('startup', message, stack);
 });
 }
 
@@ -2273,6 +2420,7 @@ app.on('before-quit', () => {
   mpvController?.dispose();
   localStreamProxy?.dispose();
   streamingServerManager?.stop();
+  playbackDiagnostics?.markCleanShutdown();
   playbackDiagnostics?.dispose();
 });
 
@@ -2287,6 +2435,7 @@ app.on('window-all-closed', () => {
   mpvController?.dispose();
   localStreamProxy?.dispose();
   streamingServerManager?.stop();
+  playbackDiagnostics?.markCleanShutdown();
   playbackDiagnostics?.dispose();
   if (process.platform !== 'darwin') {
     app.quit();

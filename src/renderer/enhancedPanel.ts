@@ -4528,10 +4528,42 @@ export class EnhancedPanel {
             )
             .join('');
 
+    const prevSession = snap.previousSession;
+    const prevCrashHtml =
+      prevSession?.crashed
+        ? `
+      <div class="st-group">
+        <div class="st-group-head">
+          <h4 class="st-group-title">Previous session crashed</h4>
+          <span class="section-meta">Preserved automatically · included in Copy Debug Report</span>
+        </div>
+        <section class="section">
+          <div class="row-wrap" style="margin-bottom:8px;">
+            ${
+              prevSession.logFilePath
+                ? `<button class="btn compact" type="button" data-dbg-open-prev>Open Previous Crash Log</button>`
+                : ''
+            }
+            ${
+              snap.logsDir
+                ? `<button class="btn compact" type="button" data-dbg-open-dir>Open Logs Folder</button>`
+                : ''
+            }
+          </div>
+          ${
+            prevSession.tail
+              ? `<pre class="debug-log-box" style="max-height:180px;margin:0;white-space:pre-wrap;font-size:11px;">${escapeHtml(prevSession.tail)}</pre>`
+              : `<div class="empty">Previous session ended unexpectedly before writing log entries.</div>`
+          }
+        </section>
+      </div>
+    `
+        : '';
+
     pane.innerHTML = `
       <div class="settings-cat-head">
         <h3 class="settings-cat-title">Diagnostics</h3>
-        <p class="settings-cat-desc">Shortcut: Ctrl+Shift+D · API keys and Debrid tokens are automatically redacted in reports.</p>
+        <p class="settings-cat-desc">Shortcut: Ctrl+Shift+D · Logs are archived across restarts/crashes · API keys and Debrid tokens are redacted.</p>
       </div>
 
       <div class="row-wrap">
@@ -4542,8 +4574,16 @@ export class EnhancedPanel {
           ${this.debugBusy ? 'Checking...' : 'Run Health Check'}
         </button>
         <button class="btn compact" type="button" data-dbg-open-file>Open Log File</button>
+        ${snap.logsDir ? `<button class="btn compact" type="button" data-dbg-open-dir>Logs Folder</button>` : ''}
+        ${
+          prevSession?.logFilePath && !prevSession.crashed
+            ? `<button class="btn compact" type="button" data-dbg-open-prev>Previous Log</button>`
+            : ''
+        }
         <button class="btn compact" type="button" data-dbg-clear>Clear</button>
       </div>
+
+      ${prevCrashHtml}
 
       <div class="st-group">
         <div class="st-group-head"><h4 class="st-group-title">Runtime health</h4></div>
@@ -4668,6 +4708,18 @@ export class EnhancedPanel {
     pane.querySelector('[data-dbg-open-file]')?.addEventListener('click', () => {
       void this.bridge.openDebugLogFile();
     });
+
+    for (const btn of Array.from(pane.querySelectorAll('[data-dbg-open-dir]'))) {
+      btn.addEventListener('click', () => {
+        void this.bridge.openDebugLogsFolder();
+      });
+    }
+
+    for (const btn of Array.from(pane.querySelectorAll('[data-dbg-open-prev]'))) {
+      btn.addEventListener('click', () => {
+        void this.bridge.openPreviousDebugLog();
+      });
+    }
 
     pane.querySelector('[data-dbg-clear]')?.addEventListener('click', async () => {
       await this.bridge.clearDebugLogs();

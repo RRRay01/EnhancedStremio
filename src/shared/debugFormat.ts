@@ -138,6 +138,18 @@ export function formatDiagnosticReport(snapshot: DebugDiagnosticsSnapshot): stri
     }
   }
 
+  if (snapshot.logsDir) {
+    lines.push(`Logs Dir: ${snapshot.logsDir}`);
+  }
+  if (snapshot.crashDumpsDir) {
+    lines.push(`Crash Dumps Dir: ${snapshot.crashDumpsDir}`);
+  }
+  if (snapshot.previousSession) {
+    lines.push(
+      `Previous Session: crashed=${snapshot.previousSession.crashed} archivedLog=${snapshot.previousSession.logFilePath ?? 'none'}`,
+    );
+  }
+
   lines.push('');
   lines.push(`--- Recent Events (${snapshot.entries.length}) ---`);
   const baseTs = snapshot.entries[0]?.ts ?? snapshot.generatedAt;
@@ -147,5 +159,12 @@ export function formatDiagnosticReport(snapshot: DebugDiagnosticsSnapshot): stri
     const tag = `[${e.source.toUpperCase()}:${e.level.toUpperCase()}]`;
     lines.push(`+${secs}s ${tag} ${e.message}${e.details ? ` | ${e.details}` : ''}`);
   }
+
+  if (snapshot.previousSession?.crashed && snapshot.previousSession.tail) {
+    lines.push('');
+    lines.push('=== Previous Session Crash Log (Tail) ===');
+    lines.push(snapshot.previousSession.tail);
+  }
+
   return lines.join('\n');
 }

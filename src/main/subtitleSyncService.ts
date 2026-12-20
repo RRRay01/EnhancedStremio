@@ -518,6 +518,8 @@ export class SubtitleSyncService {
     this.vttServerStartPromise = new Promise<number>((resolve, reject) => {
       const expectedTokenBuf = Buffer.from(this.sessionToken, 'utf8');
       const srv = http.createServer((req, res) => {
+        req.on('error', () => {});
+        res.on('error', () => {});
         const reqPath = (req.url ?? '').split('?')[0];
         const parts = reqPath.split('/');
         // Expected shape: /sub/<token>/<id>
@@ -549,12 +551,21 @@ export class SubtitleSyncService {
         res.end(content, 'utf8');
       });
 
+      srv.on('clientError', (_err, socket) => {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore
+        }
+      });
+
       srv.once('error', (err) => {
         this.vttServerStartPromise = null;
         reject(err);
       });
       srv.listen(0, '127.0.0.1', () => {
         srv.removeAllListeners('error');
+        srv.on('error', () => {});
         const addr = srv.address();
         const port = typeof addr === 'object' && addr ? addr.port : 0;
         this.vttServer = srv;

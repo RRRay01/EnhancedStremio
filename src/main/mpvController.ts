@@ -422,6 +422,7 @@ const BOOLEAN_PROPS = new Set([
 
 const JSON_PROPS = new Set(['track-list', 'video-params', 'metadata', 'chapter-list']);
 
+const MPV_EVENT_SHUTDOWN = 1;
 const MPV_EVENT_LOG_MESSAGE = 2;
 const MPV_EVENT_START_FILE = 6;
 const MPV_EVENT_END_FILE = 7;
@@ -1168,13 +1169,13 @@ export class MpvController {
       try {
         const user32 = koffi.load('user32.dll');
         const FindWindowExW = user32.func(
-          'void* __stdcall FindWindowExW(void*, void*, const char16*, const char16*)',
+          'uintptr_t __stdcall FindWindowExW(uintptr_t, uintptr_t, const char16*, const char16*)',
         );
-        const GetClassNameW = user32.func('int __stdcall GetClassNameW(void*, uint16*, int)');
-        const ShowWindow = user32.func('bool __stdcall ShowWindow(void*, int)');
+        const GetClassNameW = user32.func('int __stdcall GetClassNameW(uintptr_t, uint16*, int)');
+        const ShowWindow = user32.func('bool __stdcall ShowWindow(uintptr_t, int)');
         this.hostHwnd = hwnd;
         this.hideOccludersFn = (parentHwnd: bigint) => {
-          let child: unknown = null;
+          let child: bigint | number = 0n;
           for (let i = 0; i < 16; i++) {
             child = FindWindowExW(parentHwnd, child, null, null);
             if (!child) break;
@@ -2004,8 +2005,13 @@ export class MpvController {
   private startEventLoop(): void {
     if (this.pollTimer) return;
     this.pollTimer = setInterval(() => {
-      this.drainEvents();
-      this.pollObservedProperties(false);
+      try {
+        this.drainEvents();
+        this.pollObservedProperties(false);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.diag('mpv', 'error', `Event loop tick threw: ${msg}`);
+      }
     }, 125);
   }
 
@@ -2054,15 +2060,35 @@ export class MpvController {
 
     let nonLogEvents = 0;
     let logEvents = 0;
-    while (nonLogEvents < 128 && logEvents < 512) {
-      const evPtr = mpv_wait_event(this.ctx, 0);
-      if (!evPtr) break;
-      const ev = koffi.decode(evPtr, eventStruct as never) as {
-        event_id: number;
-        error: number;
-        data: unknown;
-      };
+    while (this.ctx && nonLogEvents < 128 && logEvents < 512) {
+      let ev: { event_id: number; error: number; data: unknown } | null = null;
+      try {
+        const evPtr = mpv_wait_event(this.ctx, 0);
+        if (!evPtr) break;
+        ev = koffi.decode(evPtr, eventStruct as never) as {
+          event_id: number;
+          error: number;
+          data: unknown;
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.diag('mpv', 'error', `mpv_wait_event/decode failed: ${msg}`);
+        break;
+      }
       if (!ev || ev.event_id === 0) break;
+
+      if (ev.event_id === MPV_EVENT_SHUTDOWN) {
+        this.diag('mpv', 'warn', 'Received MPV_EVENT_SHUTDOWN from libmpv; stopping event polling');
+        this.stopFastStartupPolling();
+        this.stopFastSeekPolling();
+        if (this.pollTimer) {
+          clearInterval(this.pollTimer);
+          this.pollTimer = null;
+        }
+        this.hasActiveFile = false;
+        this.videoReadyEmitted = false;
+        break;
+      }
 
       if (ev.event_id === MPV_EVENT_LOG_MESSAGE) {
         logEvents++;

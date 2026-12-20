@@ -342,6 +342,12 @@ export class LocalStreamProxy {
     if (this.server && this.port > 0) return this.port;
 
     const srv = http.createServer((req, res) => {
+      req.on('error', () => {
+        // Client disconnected abruptly (common on libmpv seeks)
+      });
+      res.on('error', () => {
+        // Response socket closed abruptly
+      });
       req.socket?.setNoDelay(true);
       void this.handleRequest(req, res).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -360,6 +366,17 @@ export class LocalStreamProxy {
     });
     srv.keepAliveTimeout = 60_000;
     srv.headersTimeout = 65_000;
+    srv.on('clientError', (_err, socket) => {
+      try {
+        if (socket.writable && !socket.destroyed) {
+          socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+        } else {
+          socket.destroy();
+        }
+      } catch {
+        // Ignore
+      }
+    });
 
     await new Promise<void>((resolve, reject) => {
       srv.once('error', reject);
@@ -367,6 +384,10 @@ export class LocalStreamProxy {
         srv.removeListener('error', reject);
         resolve();
       });
+    });
+
+    srv.on('error', (err) => {
+      this.diag('error', `LocalStreamProxy server error: ${err.message}`);
     });
 
     const addr = srv.address();
@@ -1665,20 +1686,31 @@ export class LocalStreamProxy {
     chunk: Buffer,
     isClientClosed: () => boolean,
   ): Promise<boolean> {
-    if (isClientClosed() || res.destroyed) return false;
-    const ok = res.write(chunk);
+    if (isClientClosed() || res.destroyed || res.writableEnded) return false;
+    let ok = false;
+    try {
+      ok = res.write(chunk);
+    } catch {
+      return false;
+    }
     if (ok) return true;
     return await new Promise<boolean>((resolve) => {
-      const onDrain = () => {
+      const cleanup = () => {
+        res.removeListener('drain', onDrain);
         res.removeListener('close', onClose);
+        res.removeListener('error', onClose);
+      };
+      const onDrain = () => {
+        cleanup();
         resolve(!isClientClosed() && !res.destroyed);
       };
       const onClose = () => {
-        res.removeListener('drain', onDrain);
+        cleanup();
         resolve(false);
       };
       res.once('drain', onDrain);
       res.once('close', onClose);
+      res.once('error', onClose);
     });
   }
 

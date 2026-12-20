@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -216,6 +216,84 @@ describe('playbackDiagnostics', () => {
       expect(logs.some((m) => m.includes(`127.0.0.1:${port}`))).toBe(true);
     } finally {
       proxy.dispose();
+    }
+  });
+
+  it('archives previous log on restart, detects unclean crashes, and includes crash tail in reports', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'se-diag-crash-'));
+    try {
+      // Session 1: simulate a crash (no markCleanShutdown call)
+      const session1 = new PlaybackDiagnostics(dir);
+      session1.log('mpv', 'warn', 'Last warning before crash');
+      session1.recordCrash(
+        'uncaughtException:uncaughtException',
+        'Boom on https://cdn.example.com/dl/abcdef0123456789abcdef0123456789/Movie.mkv?token=SECRET99',
+        'Error: Boom\n    at crashSite (main.js:42:10)',
+      );
+
+      // Verify standalone crash report was written synchronously
+      const logsDir = session1.getLogsDir()!;
+      const reportsAfterCrash = readdirSync(logsDir).filter((f) => f.startsWith('crash-report-'));
+      expect(reportsAfterCrash.length).toBe(1);
+      const crashReportText = readFileSync(join(logsDir, reportsAfterCrash[0]), 'utf8');
+      expect(crashReportText).toContain('Kind: uncaughtException:uncaughtException');
+      expect(crashReportText).toContain('at crashSite (main.js:42:10)');
+      expect(crashReportText).not.toContain('SECRET99');
+      expect(crashReportText).toContain('Movie.mkv');
+
+      // Session 2: restarts after crash -> previous log must be archived as crash-*.log, NOT deleted
+      const session2 = new PlaybackDiagnostics(dir);
+      const prev = session2.getPreviousSessionInfo();
+      expect(prev).not.toBeNull();
+      expect(prev?.crashed).toBe(true);
+      expect(prev?.logFilePath).toBeTruthy();
+      expect(existsSync(prev!.logFilePath!)).toBe(true);
+      expect(prev?.logFilePath).toMatch(/crash-\d{8}-\d{6}/);
+      expect(prev?.tail).toContain('[CRASH:uncaughtException:uncaughtException]');
+      expect(prev?.tail).not.toContain('SECRET99');
+
+      // Calling clear() on Session 2 must NOT delete archived crash logs
+      session2.clear();
+      expect(existsSync(prev!.logFilePath!)).toBe(true);
+      expect(existsSync(join(logsDir, reportsAfterCrash[0]))).toBe(true);
+
+      // Diagnostic report must include the previous session crash tail
+      const report = formatDiagnosticReport({
+        generatedAt: Date.now(),
+        appVersion: '1.7.48',
+        electronVersion: '36.9.5',
+        platform: 'win32',
+        arch: 'x64',
+        useLibmpv: true,
+        hardwareDecoding: true,
+        bypassLocalProxy: false,
+        verboseMpvLogs: false,
+        proxyPort: 54321,
+        logFilePath: session2.getLogFilePath(),
+        logsDir: session2.getLogsDir(),
+        previousSession: prev,
+        mpvStatus: { available: true, enabled: true, initialized: true },
+        mpvProps: {},
+        serverStatus: null,
+        entries: [],
+      });
+      expect(report).toContain('Previous Session: crashed=true');
+      expect(report).toContain('=== Previous Session Crash Log (Tail) ===');
+      expect(report).toContain('[CRASH:uncaughtException:uncaughtException]');
+
+      // Session 2 shuts down cleanly
+      session2.markCleanShutdown();
+      session2.dispose();
+
+      // Session 3: restarts after clean shutdown -> crashed=false, archived as session-*.log
+      const session3 = new PlaybackDiagnostics(dir);
+      const prevClean = session3.getPreviousSessionInfo();
+      expect(prevClean?.crashed).toBe(false);
+      expect(prevClean?.logFilePath).toMatch(/session-\d{8}-\d{6}/);
+      session3.markCleanShutdown();
+      session3.dispose();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
