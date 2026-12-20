@@ -432,6 +432,7 @@ export interface SubtitleBatchVerifyRequest {
   currentTimeSec: number;
   durationSec?: number;
   preferredLang: string;
+  activeReleaseText?: string;
   mediaType?: 'movie' | 'series';
   videoId?: string;
 }

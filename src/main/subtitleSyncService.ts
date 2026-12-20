@@ -19,6 +19,7 @@ import {
   getPreviewCueAtTime,
   parseSubtitleCues,
 } from '../shared/subtitleRetimer';
+import { rankSubtitleTracks } from '../shared/subtitleRanker';
 import {
   computeMultiWindowSync,
   extractSpeechActivityEnvelope,
@@ -918,11 +919,14 @@ export class SubtitleSyncService {
       mergedCandidates.push(c);
     };
 
+    const preferredSpec = getLanguageSpec(request.preferredLang || 'ara');
     for (const c of request.candidates ?? []) {
-      pushCandidate(c);
+      const normLang = normalizeSubtitleLanguageCode(c.lang, c.label);
+      if (normLang !== preferredSpec.code) continue;
+      pushCandidate({ ...c, lang: normLang });
     }
 
-    // If renderer found fewer than 5 external subtitle URLs, supplement directly from installed subtitle addons!
+    // If renderer found fewer than 5 preferred external subtitle URLs, supplement directly from installed subtitle addons!
     if (mergedCandidates.length < 5 && request.mediaType && request.videoId) {
       const addonSubs = await this.fetchFallbackAddonSubtitles(
         request.mediaType,
@@ -934,7 +938,37 @@ export class SubtitleSyncService {
       }
     }
 
-    const candidates = mergedCandidates.slice(0, 12);
+    // Release-rank merged candidates before taking top 12 so fallback addon subtitles with matching
+    // BluRay/WEB-DL/group tokens are prioritized over arbitrary addon order.
+    const rankedInputs =
+      mergedCandidates.length > 1
+        ? rankSubtitleTracks(
+            mergedCandidates.map((c) => ({
+              id: c.id,
+              kind: 'external' as const,
+              lang: c.lang,
+              label: c.label,
+              origin: c.origin,
+              url: c.url,
+            })),
+            {
+              preferredLang: request.preferredLang || 'ara',
+              activeReleaseText: request.activeReleaseText,
+            },
+          ).map((r) => {
+            const orig = mergedCandidates.find((m) => m.id === r.track.id && m.url === r.track.url);
+            return {
+              id: r.track.id,
+              url: r.track.url!,
+              lang: r.track.lang,
+              origin: orig?.origin ?? r.track.origin,
+              label: orig?.label ?? r.track.label,
+              releaseTags: orig?.releaseTags && orig.releaseTags.length > 0 ? orig.releaseTags : r.tags.slice(0, 3),
+            };
+          })
+        : mergedCandidates;
+
+    const candidates = rankedInputs.slice(0, 12);
     if (candidates.length === 0) {
       return {
         ok: false,
@@ -1113,46 +1147,46 @@ export class SubtitleSyncService {
     scored.sort((a, b) => b.rankScore - a.rankScore);
     const topFive = scored.slice(0, 5);
 
-    const verified: VerifiedSubtitleCandidate[] = [];
-    for (const entry of topFive) {
-      const { item, sync } = entry;
-      const needsRetimedVtt =
-        sync.syncMode === 'fps-fixed' ||
-        sync.syncMode === 'piecewise' ||
-        item.encodingRepaired;
-      let retimedVttUrl: string | undefined;
-      if (needsRetimedVtt) {
+      const verified: VerifiedSubtitleCandidate[] = [];
+      for (const entry of topFive) {
+        const { item, sync } = entry;
+        const needsRetimedVtt =
+          sync.syncMode === 'fps-fixed' ||
+          sync.syncMode === 'piecewise' ||
+          item.encodingRepaired;
+        // Always publish a clean UTF-8 VTT on our local VTT server so libmpv can load any verified
+        // Top-5 candidate (including fallback addon tracks not in Stremio's extraSubtitlesTracks)
+        // in <2 ms without extra network fetches or encoding issues.
         const vttText = buildRetimedVtt(item.cues, sync.transform);
-        retimedVttUrl = await this.publishRetimedVtt(vttText);
+        const retimedVttUrl = await this.publishRetimedVtt(vttText);
+        const preview =
+          getPreviewCueAtTime(item.cues, current, sync.transform) ??
+          item.cues.find((c) => c.text.trim().length > 2) ??
+          null;
+        verified.push({
+          trackId: item.cand.id,
+          url: item.cand.url,
+          origin: (item.cand.origin ?? 'External').replace(/\s*subtitles\s*$/i, '').trim() || 'External',
+          label: item.cand.label,
+          confidence: sync.confidence,
+          syncMode: sync.syncMode,
+          offsetSec: sync.offsetSec,
+          scale: sync.scale,
+          fpsLabel: sync.fpsLabel,
+          encodingRepaired: item.encodingRepaired,
+          cueCount: item.cues.length,
+          previewLine: preview?.text,
+          previewTimestampSec: preview
+            ? 'displayStartSec' in preview
+              ? preview.displayStartSec
+              : preview.startSec
+            : undefined,
+          releaseTags: item.cand.releaseTags,
+          retimedVttUrl,
+          needsRetimedVtt,
+          transform: sync.transform,
+        });
       }
-      const preview =
-        getPreviewCueAtTime(item.cues, current, sync.transform) ??
-        item.cues.find((c) => c.text.trim().length > 2) ??
-        null;
-      verified.push({
-        trackId: item.cand.id,
-        url: item.cand.url,
-        origin: (item.cand.origin ?? 'External').replace(/\s*subtitles\s*$/i, '').trim() || 'External',
-        label: item.cand.label,
-        confidence: sync.confidence,
-        syncMode: sync.syncMode,
-        offsetSec: sync.offsetSec,
-        scale: sync.scale,
-        fpsLabel: sync.fpsLabel,
-        encodingRepaired: item.encodingRepaired,
-        cueCount: item.cues.length,
-        previewLine: preview?.text,
-        previewTimestampSec: preview
-          ? 'displayStartSec' in preview
-            ? preview.displayStartSec
-            : preview.startSec
-          : undefined,
-        releaseTags: item.cand.releaseTags,
-        retimedVttUrl,
-        needsRetimedVtt,
-        transform: sync.transform,
-      });
-    }
 
     return {
       ok: verified.length > 0,

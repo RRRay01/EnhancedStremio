@@ -1168,10 +1168,7 @@ export class SubtitleFixer {
 
     if (ctrl.dispatch) {
       try {
-        const active = this.getActiveSelectedSubtitleInfo();
-        if (active?.kind === 'embedded') {
-          ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: null });
-        }
+        ctrl.dispatch({ type: 'setProp', propName: 'selectedSubtitlesTrackId', propValue: null });
         ctrl.dispatch({ type: 'setProp', propName: 'selectedExtraSubtitlesTrackId', propValue: trackId });
         applied = true;
       } catch {
@@ -1180,8 +1177,7 @@ export class SubtitleFixer {
     }
     if (!applied && ctrl.onExtraSubtitlesTrackSelected) {
       try {
-        const active = this.getActiveSelectedSubtitleInfo();
-        if (active?.kind === 'embedded' && ctrl.onSubtitlesTrackSelected) {
+        if (ctrl.onSubtitlesTrackSelected) {
           ctrl.onSubtitlesTrackSelected(null);
         }
         ctrl.onExtraSubtitlesTrackSelected(trackId);
@@ -1192,8 +1188,7 @@ export class SubtitleFixer {
     }
     if (!applied && ctrl.setSelectedExtraSubtitlesTrack) {
       try {
-        const active = this.getActiveSelectedSubtitleInfo();
-        if (active?.kind === 'embedded' && ctrl.setSelectedSubtitlesTrack) {
+        if (ctrl.setSelectedSubtitlesTrack) {
           ctrl.setSelectedSubtitlesTrack(null);
         }
         ctrl.setSelectedExtraSubtitlesTrack(trackId);
@@ -1206,6 +1201,42 @@ export class SubtitleFixer {
       this.invalidateVideoControllerCache();
     }
     return applied;
+  }
+
+  disableEmbeddedStremioSubtitle(): boolean {
+    const ctrl = this.findStremioVideoController();
+    if (ctrl.dispatch) {
+      try {
+        ctrl.dispatch({
+          type: 'setProp',
+          propName: 'selectedSubtitlesTrackId',
+          propValue: null,
+        });
+        this.invalidateVideoControllerCache();
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (ctrl.setSelectedSubtitlesTrack) {
+      try {
+        ctrl.setSelectedSubtitlesTrack(null);
+        this.invalidateVideoControllerCache();
+        return true;
+      } catch {
+        // Fallback below
+      }
+    }
+    if (ctrl.onSubtitlesTrackSelected) {
+      try {
+        ctrl.onSubtitlesTrackSelected(null);
+        this.invalidateVideoControllerCache();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   disableExternalStremioSubtitle(): boolean {

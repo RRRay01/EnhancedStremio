@@ -948,6 +948,7 @@ export class MpvController {
   private awaitingStartFile = false;
   private activeExternalSubUrl: string | null = null;
   private retimedSubTrackId: number | null = null;
+  private retimedSubLoadedAt = 0;
   private lastSelectedSid: string | number | false | null = null;
   private pendingLocalSubtitlePaths: string[] = [];
   private appliedUpscalePreset: AnimeUpscalePreset | null = null;
@@ -1627,6 +1628,17 @@ export class MpvController {
         }
 
         const formattedVal = formatMpvPropertyArg(propVal);
+        // Protect a freshly loaded Enhanced retimed VTT track from Stremio Web's async `sid=no` echo
+        // when we clear Stremio's non-preferred embedded track selection right before/during handoff.
+        if (
+          propName === 'sid' &&
+          this.retimedSubTrackId !== null &&
+          Date.now() - this.retimedSubLoadedAt < 2500 &&
+          (formattedVal === 'no' || formattedVal === 'false' || formattedVal === '')
+        ) {
+          this.diag('shell', 'debug', 'Ignored stale sid=no echo while retimed subtitle is active');
+          break;
+        }
         // Prevent Stremio Web's default subtitle theme from clobbering the user's chosen preset & bundled font
         let setRc = 0;
         if (
@@ -1741,6 +1753,7 @@ export class MpvController {
             this.activeLoadArgs = [...cmdArgs];
             this.activeExternalSubUrl = null;
             this.retimedSubTrackId = null;
+            this.retimedSubLoadedAt = 0;
             this.retriedDirectFallback = false;
             if (/\/hlsv2\//i.test(rawUrl)) {
               this.streamMode = 'hlsv2';
@@ -1826,6 +1839,7 @@ export class MpvController {
           this.pendingLocalSubtitlePaths = [];
           this.activeExternalSubUrl = null;
           this.retimedSubTrackId = null;
+          this.retimedSubLoadedAt = 0;
           this.lastSelectedSid = null;
           this.retriedDirectFallback = false;
           this.hasActiveFile = false;
@@ -2916,6 +2930,8 @@ export class MpvController {
     const rc = this.runCommand(['sub-add', vttUrl, 'select', title]);
     if (rc < 0) return { ok: false };
     this.activeExternalSubUrl = vttUrl;
+    this.retimedSubLoadedAt = Date.now();
+    this.applyActiveSubtitlePresetProps();
 
     const rawTracks = this.getPropString('track-list');
     if (rawTracks) {
@@ -2947,6 +2963,7 @@ export class MpvController {
   }
 
   clearRetimedSubtitle(): void {
+    this.retimedSubLoadedAt = 0;
     if (!this.ctx || !this.bindings) {
       this.retimedSubTrackId = null;
       return;

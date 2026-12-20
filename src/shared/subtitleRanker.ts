@@ -279,3 +279,107 @@ export function rankSubtitleTracks(
   ranked.sort((a, b) => b.score - a.score);
   return ranked;
 }
+
+export interface SubtitleAutoPickInput {
+  ranked: readonly RankedSubtitleTrack[];
+  embeddedLoaded: boolean;
+  videoReady: boolean;
+  hasAddonQueryContext: boolean;
+  attempts: number;
+  alreadyPickedEmbedded: boolean;
+  alreadyPickedExternal: boolean;
+  alreadyVerifiedExternal: boolean;
+  smartAutoPick: boolean;
+  autoVerifyExternalBatch: boolean;
+}
+
+export type SubtitleAutoPickDecision =
+  | { action: 'pick-embedded'; track: RankedSubtitleTrack; preferredCount: number }
+  | { action: 'verify-external-batch'; preferredExternalCount: number }
+  | { action: 'pick-external'; track: RankedSubtitleTrack; preferredCount: number }
+  | { action: 'wait' }
+  | { action: 'done' };
+
+/**
+ * Pure state-machine decision for automatic preferred-language subtitle selection:
+ * 1. Always prioritizes embedded preferred-language subtitles (non-Forced first).
+ * 2. Never auto-picks a non-preferred language (e.g. English/French) when preferred (e.g. Arabic)
+ *    is missing from embedded tracks — instead waits for / verifies external preferred-language
+ *    subtitles and selects the best verified candidate.
+ */
+export function decideSubtitleAutoPick(input: SubtitleAutoPickInput): SubtitleAutoPickDecision {
+  if (input.alreadyPickedEmbedded || (!input.smartAutoPick && !input.autoVerifyExternalBatch)) {
+    return { action: 'done' };
+  }
+
+  const preferredOnly = input.ranked.filter((r) => r.isPreferredLang);
+  const embeddedPreferred = preferredOnly.filter((r) => r.track.kind === 'embedded');
+  const externalPreferred = preferredOnly.filter(
+    (r) => r.track.kind === 'external' && Boolean(r.track.url),
+  );
+
+  // 1. Embedded preferred-language subtitle found -> select immediately (even if external loaded earlier)
+  if (embeddedPreferred.length > 0 && input.smartAutoPick) {
+    const bestEmbedded =
+      embeddedPreferred.find((r) => !r.tags.includes('Forced')) ?? embeddedPreferred[0];
+    return {
+      action: 'pick-embedded',
+      track: bestEmbedded,
+      preferredCount: preferredOnly.length,
+    };
+  }
+
+  // 2. If libmpv's embedded track list hasn't arrived yet, wait up to ~2.4s before falling back to external
+  if (!input.embeddedLoaded && !input.alreadyPickedExternal && input.attempts < 14) {
+    return { action: 'wait' };
+  }
+
+  // 3. No embedded preferred-language track -> find & select the best external preferred-language track
+  if (!input.alreadyPickedExternal) {
+    if (input.autoVerifyExternalBatch) {
+      if (!input.alreadyVerifiedExternal) {
+        if (externalPreferred.length > 0) {
+          // Wait briefly for video duration/header so batch verify can align against embedded/audio reference
+          if (input.videoReady || input.attempts >= 16) {
+            return {
+              action: 'verify-external-batch',
+              preferredExternalCount: externalPreferred.length,
+            };
+          }
+          return { action: 'wait' };
+        }
+        // Even if Stremio's UI catalog hasn't delivered external preferred subs yet,
+        // query installed subtitle addons directly from main process once video/embedded state is known.
+        if (
+          input.hasAddonQueryContext &&
+          (input.embeddedLoaded || input.attempts >= 14) &&
+          (input.videoReady || input.attempts >= 18) &&
+          input.attempts >= 8
+        ) {
+          return { action: 'verify-external-batch', preferredExternalCount: 0 };
+        }
+        return input.attempts < 52 ? { action: 'wait' } : { action: 'done' };
+      }
+      // Already verified with 0 winners; keep watching briefly in case slow addons deliver tracks late
+      return input.attempts < 52 ? { action: 'wait' } : { action: 'done' };
+    }
+
+    if (input.smartAutoPick) {
+      if (externalPreferred.length > 0) {
+        return {
+          action: 'pick-external',
+          track: externalPreferred[0],
+          preferredCount: preferredOnly.length,
+        };
+      }
+      return input.attempts < 52 ? { action: 'wait' } : { action: 'done' };
+    }
+  }
+
+  // 4. After external pick, gently keep watching until embedded tracks finish loading
+  if (!input.embeddedLoaded && input.attempts < 52) {
+    return { action: 'wait' };
+  }
+
+  return { action: 'done' };
+}

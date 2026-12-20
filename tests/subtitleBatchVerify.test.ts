@@ -195,6 +195,7 @@ describe('SubtitleSyncService.verifyBatch', () => {
       expect(res.verified[0].syncMode).toBe('unverified');
       expect(res.verified[0].previewLine).toContain('ترجمة');
       expect(res.verified[0].previewTimestampSec).toBeGreaterThan(0);
+      expect(res.verified[0].retimedVttUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/sub\/[a-f0-9]+\/r\d+\.vtt$/);
       const itemA = res.verified.find((v) => v.trackId === 'c-a');
       expect(itemA?.releaseTags).toContain('1080p');
     } finally {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { normalizeMpvTrackList, parseMpvPropertyValue } from '../src/main/mpvController';
 import { getMpvSlangList, normalizeSubtitleLanguageCode } from '../src/shared/streamScorer';
 import {
+  decideSubtitleAutoPick,
   extractSubtitleMetadataTags,
   rankSubtitleTracks,
   type SubtitleTrackCandidate,
@@ -186,6 +187,136 @@ describe('embedded subtitle language normalization', () => {
     >;
     expect(parsed[2].lang).toBe('ara');
     expect(parsed[4].lang).toBe('ara');
+  });
+});
+
+describe('decideSubtitleAutoPick', () => {
+  const nonArabicEmbeddedOnly: SubtitleTrackCandidate[] = [
+    { id: 'EMBEDDED_1', kind: 'embedded', lang: 'eng', label: 'English SDH', codec: 'hdmv_pgs_subtitle' },
+    { id: 'EMBEDDED_2', kind: 'embedded', lang: 'fre', label: 'French', codec: 'hdmv_pgs_subtitle' },
+  ];
+
+  const externalArabicTracks: SubtitleTrackCandidate[] = [
+    ...nonArabicEmbeddedOnly,
+    {
+      id: 'ext-ar-bluray',
+      kind: 'external',
+      lang: 'ara',
+      origin: 'SubSource',
+      url: 'https://subsource.net/The.Mentalist.S01E18.1080p.BluRay.srt',
+    },
+    {
+      id: 'ext-ar-web',
+      kind: 'external',
+      lang: 'ara',
+      origin: 'OpenSubtitles',
+      url: 'https://opensubtitles.org/The.Mentalist.S01E18.WEB-DL.srt',
+    },
+  ];
+
+  it('never picks non-preferred embedded tracks (eng/fre) when Arabic embedded is absent and external Arabic has not loaded yet', () => {
+    const ranked = rankSubtitleTracks(nonArabicEmbeddedOnly, {
+      preferredLang: 'ara',
+      activeReleaseText: 'The.Mentalist.S01E18.1080p.BluRay.x265.mkv',
+    });
+
+    // With batch verify disabled: waits for external Arabic instead of selecting French/English
+    const d1 = decideSubtitleAutoPick({
+      ranked,
+      embeddedLoaded: true,
+      videoReady: true,
+      hasAddonQueryContext: true,
+      attempts: 15,
+      alreadyPickedEmbedded: false,
+      alreadyPickedExternal: false,
+      alreadyVerifiedExternal: false,
+      smartAutoPick: true,
+      autoVerifyExternalBatch: false,
+    });
+    expect(d1.action).toBe('wait');
+
+    // With batch verify enabled: triggers main-process addon fallback verify instead of selecting French/English
+    const d2 = decideSubtitleAutoPick({
+      ranked,
+      embeddedLoaded: true,
+      videoReady: true,
+      hasAddonQueryContext: true,
+      attempts: 15,
+      alreadyPickedEmbedded: false,
+      alreadyPickedExternal: false,
+      alreadyVerifiedExternal: false,
+      smartAutoPick: true,
+      autoVerifyExternalBatch: true,
+    });
+    expect(d2).toEqual({ action: 'verify-external-batch', preferredExternalCount: 0 });
+  });
+
+  it('selects best release-matched external Arabic track when no embedded Arabic exists', () => {
+    const ranked = rankSubtitleTracks(externalArabicTracks, {
+      preferredLang: 'ara',
+      activeReleaseText: 'The.Mentalist.S01E18.1080p.BluRay.x265.mkv',
+    });
+
+    // Batch verify enabled + video ready -> verifies all external Arabic tracks to pick synced winner
+    const dVerify = decideSubtitleAutoPick({
+      ranked,
+      embeddedLoaded: true,
+      videoReady: true,
+      hasAddonQueryContext: true,
+      attempts: 6,
+      alreadyPickedEmbedded: false,
+      alreadyPickedExternal: false,
+      alreadyVerifiedExternal: false,
+      smartAutoPick: true,
+      autoVerifyExternalBatch: true,
+    });
+    expect(dVerify).toEqual({ action: 'verify-external-batch', preferredExternalCount: 2 });
+
+    // Batch verify disabled -> picks the release-matched BluRay Arabic external track directly
+    const dDirect = decideSubtitleAutoPick({
+      ranked,
+      embeddedLoaded: true,
+      videoReady: true,
+      hasAddonQueryContext: true,
+      attempts: 6,
+      alreadyPickedEmbedded: false,
+      alreadyPickedExternal: false,
+      alreadyVerifiedExternal: false,
+      smartAutoPick: true,
+      autoVerifyExternalBatch: false,
+    });
+    expect(dDirect.action).toBe('pick-external');
+    if (dDirect.action === 'pick-external') {
+      expect(dDirect.track.track.id).toBe('ext-ar-bluray');
+    }
+  });
+
+  it('immediately prioritizes embedded Arabic (non-Forced) over external Arabic when present', () => {
+    const ranked = rankSubtitleTracks(
+      [
+        ...externalArabicTracks,
+        { id: 'EMBEDDED_9', kind: 'embedded', lang: 'ara', label: 'Arabic Forced', codec: 'ass' },
+        { id: 'EMBEDDED_10', kind: 'embedded', lang: 'ara', label: 'Arabic', codec: 'ass', isAss: true },
+      ],
+      { preferredLang: 'ara' },
+    );
+
+    const decision = decideSubtitleAutoPick({
+      ranked,
+      embeddedLoaded: true,
+      videoReady: true,
+      hasAddonQueryContext: true,
+      attempts: 1,
+      alreadyPickedEmbedded: false,
+      alreadyPickedExternal: true,
+      alreadyVerifiedExternal: true,
+      smartAutoPick: true,
+      autoVerifyExternalBatch: true,
+    });
+    expect(decision.action).toBe('pick-embedded');
+    if (decision.action === 'pick-embedded') {
+      expect(decision.track.track.id).toBe('EMBEDDED_10');
+    }
   });
 });
 

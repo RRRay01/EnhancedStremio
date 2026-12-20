@@ -3,6 +3,7 @@ import {
   resolveSubtitleDelayAction,
 } from '../shared/subtitleDelayPolicy';
 import {
+  decideSubtitleAutoPick,
   rankSubtitleTracks,
   type RankedSubtitleTrack,
 } from '../shared/subtitleRanker';
@@ -101,10 +102,12 @@ export class SubtitleAssist {
   private currentMedia: MediaContext | null = null;
   private autoPickedEmbeddedForMedia = false;
   private autoPickedExternalForMedia = false;
+  private externalBatchVerifiedCount = -1;
   private userManuallySelectedSub = false;
   private readonly triedTrackIds = new Set<string>();
   private autoPickPollTimer: number | null = null;
   private readonly embeddedGuardTimers: number[] = [];
+  private readonly externalGuardTimers: number[] = [];
   private activeAnimePreset: AnimeUpscalePreset = 'off';
 
   private batchVerifying = false;
@@ -646,6 +649,7 @@ export class SubtitleAssist {
     this.currentMediaKey = key;
     this.autoPickedEmbeddedForMedia = false;
     this.autoPickedExternalForMedia = false;
+    this.externalBatchVerifiedCount = -1;
     this.userManuallySelectedSub = false;
     this.triedTrackIds.clear();
     this.cachedBatchMediaKey = '';
@@ -676,83 +680,158 @@ export class SubtitleAssist {
           return;
         }
 
-        const ranked = this.getRankedPreferredTracks();
-        const embeddedPreferred = ranked.filter(
-          (r) => r.track.kind === 'embedded' && r.isPreferredLang,
+        const allRanked = this.getAllRankedTracks();
+        const externalPreferred = allRanked.filter(
+          (r) => r.track.kind === 'external' && r.isPreferredLang && Boolean(r.track.url),
         );
-        const externalPreferred = ranked.filter(
-          (r) => r.track.kind === 'external' && r.isPreferredLang && r.track.url,
-        );
+        const embeddedLoaded = this.subtitleFixer.getEmbeddedTrackCount() > 0;
+        const snap = this.tracker.getSnapshot();
+        const videoReady = snap.duration > 0 || snap.firstFrameReady === true;
+        const hasAddonQueryContext = Boolean(this.getMediaAddonQueryContext().videoId);
+        const alreadyVerifiedExternal =
+          this.batchVerifying ||
+          (this.externalBatchVerifiedCount >= 0 &&
+            externalPreferred.length <= this.externalBatchVerifiedCount);
 
-        // 1. Embedded preferred-language subtitle found -> select IMMEDIATELY (even if external loaded first!)
-        if (embeddedPreferred.length > 0 && this.settings.subtitles.smartAutoPick) {
-          const bestEmbedded =
-            embeddedPreferred.find((r) => !r.tags.includes('Forced')) ?? embeddedPreferred[0];
+        const decision = decideSubtitleAutoPick({
+          ranked: allRanked,
+          embeddedLoaded,
+          videoReady,
+          hasAddonQueryContext,
+          attempts,
+          alreadyPickedEmbedded: this.autoPickedEmbeddedForMedia,
+          alreadyPickedExternal: this.autoPickedExternalForMedia,
+          alreadyVerifiedExternal,
+          smartAutoPick: this.settings.subtitles.smartAutoPick,
+          autoVerifyExternalBatch: this.settings.subtitles.autoVerifyExternalBatch,
+        });
+
+        if (decision.action === 'pick-embedded') {
           this.autoPickedEmbeddedForMedia = true;
           this.clearAutoPickPoll();
-          this.applyEmbeddedAutoPick(bestEmbedded, ranked.length, key);
+          this.applyEmbeddedAutoPick(decision.track, decision.preferredCount, key);
           return;
         }
 
-        const embeddedLoaded = this.subtitleFixer.getEmbeddedTrackCount() > 0;
-
-        // 2. If libmpv's embedded track-list hasn't arrived yet, wait up to ~2.4s before falling
-        //    back to external subtitles so slower Debrid/TorBox MKV headers aren't raced out.
-        if (ranked.length === 0 || (!embeddedLoaded && !this.autoPickedExternalForMedia && attempts < 14)) {
-          const delayMs = attempts <= 16 ? 170 : 420;
-          this.autoPickPollTimer = window.setTimeout(runPollTick, delayMs);
-          return;
-        }
-
-        if (!this.autoPickedExternalForMedia) {
+        if (decision.action === 'pick-external') {
           this.autoPickedExternalForMedia = true;
+          this.applyExternalAutoPick(decision.track, decision.preferredCount, key);
+          if (!embeddedLoaded && attempts < 52) {
+            this.autoPickPollTimer = window.setTimeout(runPollTick, 420);
+          } else {
+            this.clearAutoPickPoll();
+          }
+          return;
+        }
 
-          if (!this.settings.subtitles.autoVerifyExternalBatch || externalPreferred.length === 0) {
-            if (this.settings.subtitles.smartAutoPick) {
-              const best = ranked[0];
-              if (this.subtitleFixer.getActiveSelectedSubtitleId() !== best.track.id) {
-                this.subtitleFixer.selectSubtitleTrack(best.track.kind, best.track.id);
-              }
-              this.showToast(
-                'Auto Sub',
-                `${best.displayLabel} (1/${ranked.length})`,
-                ranked.length > 1,
-                best.track.kind === 'external',
+        if (decision.action === 'verify-external-batch') {
+          const hadPrevVerify = this.externalBatchVerifiedCount >= 0;
+          this.externalBatchVerifiedCount = decision.preferredExternalCount;
+          void this.runBatchVerification(hadPrevVerify).then((res) => {
+            if (
+              this.currentMediaKey !== key ||
+              this.autoPickedEmbeddedForMedia ||
+              this.userManuallySelectedSub
+            ) {
+              return;
+            }
+            const winner = res?.verified[0];
+            if (winner) {
+              this.autoPickedExternalForMedia = true;
+              void this.applyVerifiedCandidate(winner, false);
+              return;
+            }
+            // Only fall back to an unverified external track if it actually matches the user's preferred language
+            const latestPreferredExternal = this.getAllRankedTracks().filter(
+              (r) => r.track.kind === 'external' && r.isPreferredLang && Boolean(r.track.url),
+            );
+            if (this.settings.subtitles.smartAutoPick && latestPreferredExternal.length > 0) {
+              this.autoPickedExternalForMedia = true;
+              this.applyExternalAutoPick(
+                latestPreferredExternal[0],
+                latestPreferredExternal.length,
+                key,
               );
             }
-          } else {
-            void this.runBatchVerification(false).then((res) => {
-              if (
-                this.currentMediaKey !== key ||
-                this.autoPickedEmbeddedForMedia ||
-                this.userManuallySelectedSub
-              ) {
-                return;
-              }
-              const winner = res?.verified[0];
-              if (winner && winner.confidence >= 0.3) {
-                void this.applyVerifiedCandidate(winner, false);
-              } else if (this.settings.subtitles.smartAutoPick) {
-                const fallback = ranked[0];
-                if (this.subtitleFixer.getActiveSelectedSubtitleId() !== fallback.track.id) {
-                  this.subtitleFixer.selectSubtitleTrack(fallback.track.kind, fallback.track.id);
-                }
-                this.showToast('Auto Sub', fallback.displayLabel, ranked.length > 1, true);
-              }
-            });
-          }
+          });
         }
 
-        // Keep watching gently until embedded tracks load (up to ~20s) so slow-starting streams
-        // still auto-upgrade to embedded preferred subtitles the moment track-list arrives.
-        if (!embeddedLoaded && attempts < 52) {
-          this.autoPickPollTimer = window.setTimeout(runPollTick, 420);
-        } else {
+        if (decision.action === 'done') {
           this.clearAutoPickPoll();
+          return;
         }
+
+        const delayMs = attempts <= 16 ? 170 : 420;
+        this.autoPickPollTimer = window.setTimeout(runPollTick, delayMs);
       };
       this.autoPickPollTimer = window.setTimeout(runPollTick, 140);
     }
+  }
+
+  private applyExternalAutoPick(
+    best: RankedSubtitleTrack,
+    totalPreferredCount: number,
+    mediaKey: string,
+  ): void {
+    let reapplyCount = 0;
+    const MAX_GUARD_REAPPLIES = 2;
+
+    const selectNow = (): boolean => {
+      if (
+        this.currentMediaKey !== mediaKey ||
+        this.userManuallySelectedSub ||
+        this.autoPickedEmbeddedForMedia
+      ) {
+        return false;
+      }
+      this.clearRetimedAndResetDelay();
+      if (this.subtitleFixer.getActiveSelectedSubtitleId() === best.track.id) {
+        return true;
+      }
+      return this.subtitleFixer.selectSubtitleTrack('external', best.track.id);
+    };
+
+    selectNow();
+    this.showToast(
+      'Auto Sub',
+      `${best.displayLabel} (1/${totalPreferredCount})`,
+      totalPreferredCount > 1,
+      true,
+      true,
+    );
+
+    // Guard against Stremio Web's late embedded track auto-selection (e.g. English/French)
+    // overwriting our chosen preferred-language external subtitle.
+    for (const guardDelay of [700, 2200, 5000]) {
+      const guardTimer = window.setTimeout(() => {
+        if (
+          this.currentMediaKey !== mediaKey ||
+          this.userManuallySelectedSub ||
+          this.autoPickedEmbeddedForMedia ||
+          reapplyCount >= MAX_GUARD_REAPPLIES
+        ) {
+          return;
+        }
+        const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+        const hijackedByNonPreferredEmbedded =
+          active?.kind === 'embedded' && !this.isTrackPreferredLanguage('embedded', active.id);
+        const clearedToNone =
+          this.subtitleFixer.hasKnownSelectionState() &&
+          active === null &&
+          !this.subtitleFixer.getHasRetimedMpvSub();
+        if (hijackedByNonPreferredEmbedded || clearedToNone) {
+          reapplyCount++;
+          selectNow();
+        }
+      }, guardDelay);
+      this.externalGuardTimers.push(guardTimer);
+    }
+  }
+
+  private isTrackPreferredLanguage(kind: 'embedded' | 'external', trackId: string): boolean {
+    const all = this.getAllRankedTracks();
+    const match = all.find((r) => r.track.kind === kind && r.track.id === trackId);
+    return Boolean(match?.isPreferredLang);
   }
 
   private applyEmbeddedAutoPick(
@@ -817,6 +896,10 @@ export class SubtitleAssist {
       const id = this.embeddedGuardTimers.pop();
       if (id !== undefined) clearTimeout(id);
     }
+    while (this.externalGuardTimers.length > 0) {
+      const id = this.externalGuardTimers.pop();
+      if (id !== undefined) clearTimeout(id);
+    }
   }
 
   private getMediaAddonQueryContext(): { mediaType?: 'movie' | 'series'; videoId?: string } {
@@ -838,9 +921,15 @@ export class SubtitleAssist {
       return this.cachedBatchResult;
     }
 
-    const ranked = this.getRankedPreferredTracks();
+    const ranked = this.getAllRankedTracks();
     const candidates = ranked
-      .filter((r) => r.track.kind === 'external' && r.track.url && /^https?:\/\//i.test(r.track.url))
+      .filter(
+        (r) =>
+          r.track.kind === 'external' &&
+          r.isPreferredLang &&
+          r.track.url &&
+          /^https?:\/\//i.test(r.track.url),
+      )
       .slice(0, 12)
       .map((r) => ({
         id: r.track.id,
@@ -866,6 +955,7 @@ export class SubtitleAssist {
         currentTimeSec: snap.currentTime,
         durationSec: snap.duration > 0 ? snap.duration : undefined,
         preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
+        activeReleaseText: this.cachedReleaseText || document.title || undefined,
         mediaType: mediaQuery.mediaType,
         videoId: mediaQuery.videoId,
       });
@@ -903,14 +993,19 @@ export class SubtitleAssist {
     const existsInStremio = knownTracks.some(
       (t) => t.kind === 'external' && t.id === candidate.trackId,
     );
-    const loadDirectlyInMpv =
+    const preferMpvDirect =
       this.settings.player.useLibmpv &&
-      ((candidate.needsRetimedVtt && Boolean(candidate.retimedVttUrl)) || !existsInStremio);
+      Boolean(candidate.retimedVttUrl) &&
+      (candidate.needsRetimedVtt || !existsInStremio || Math.abs(candidate.offsetSec) >= 0.15);
 
-    if (loadDirectlyInMpv) {
-      const subTargetUrl = candidate.retimedVttUrl || candidate.url;
+    const loadIntoMpv = async (): Promise<boolean> => {
+      if (!candidate.retimedVttUrl) return false;
+      // Clear both embedded and external Stremio tracks BEFORE loading our VTT into libmpv
+      // so Stremio doesn't display double subtitles or overwrite our track with embedded English/French.
+      this.subtitleFixer.disableEmbeddedStremioSubtitle();
+      this.subtitleFixer.disableExternalStremioSubtitle();
       const res = await this.bridge.mpvLoadRetimedSub(
-        subTargetUrl,
+        candidate.retimedVttUrl,
         `${candidate.origin} (Enhanced)`,
       );
       if (isStaleAutoApply()) {
@@ -918,31 +1013,71 @@ export class SubtitleAssist {
           void this.bridge.mpvClearRetimedSub();
           void this.bridge.mpvSetSubDelay(0);
         }
-        return;
+        return false;
       }
-      if (res.ok) {
-        this.subtitleFixer.setHasRetimedMpvSub(true);
-        this.subtitleFixer.disableExternalStremioSubtitle();
-      }
-      if (!candidate.retimedVttUrl && candidate.offsetSec !== 0) {
-        void this.bridge.mpvSetSubDelay(candidate.offsetSec);
-        this.currentDelaySec = candidate.offsetSec;
-      } else {
-        void this.bridge.mpvSetSubDelay(0);
-        this.currentDelaySec = 0;
-      }
-    } else {
+      if (!res.ok) return false;
+      this.subtitleFixer.setHasRetimedMpvSub(true);
+      void this.bridge.mpvSetSubDelay(0);
+      this.currentDelaySec = 0;
+      return true;
+    };
+
+    let appliedOk = false;
+    let loadedViaMpv = false;
+
+    if (preferMpvDirect) {
+      appliedOk = await loadIntoMpv();
+      loadedViaMpv = appliedOk;
+    }
+
+    if (!appliedOk && existsInStremio) {
       await this.bridge.mpvClearRetimedSub();
       this.subtitleFixer.setHasRetimedMpvSub(false);
       if (isStaleAutoApply()) return;
       // Keep libmpv sub-delay clean at 0 when Stremio's external overlay handles delay
       void this.bridge.mpvSetSubDelay(0);
-      this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
-      const applied = this.subtitleFixer.setExternalSubtitleDelaySec(candidate.offsetSec);
-      if (!applied) {
-        void this.bridge.mpvSetSubDelay(candidate.offsetSec);
+      const selected = this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
+      if (selected) {
+        appliedOk = true;
+        const appliedDelay = this.subtitleFixer.setExternalSubtitleDelaySec(candidate.offsetSec);
+        if (!appliedDelay) {
+          void this.bridge.mpvSetSubDelay(candidate.offsetSec);
+        }
+        this.currentDelaySec = candidate.offsetSec;
       }
-      this.currentDelaySec = candidate.offsetSec;
+    }
+
+    if (!appliedOk && this.settings.player.useLibmpv && candidate.retimedVttUrl) {
+      appliedOk = await loadIntoMpv();
+      loadedViaMpv = appliedOk;
+    }
+
+    if (!appliedOk) {
+      return;
+    }
+
+    if (!isManualSelection) {
+      // Guard against Stremio Web switching back to a non-preferred embedded track (e.g. English/French)
+      // right after FILE_LOADED while our auto-picked preferred-language external subtitle is active.
+      let reapplyCount = 0;
+      const MAX_GUARD_REAPPLIES = 2;
+      for (const guardDelay of [700, 2200, 5000]) {
+        const guardTimer = window.setTimeout(() => {
+          if (isStaleAutoApply() || reapplyCount >= MAX_GUARD_REAPPLIES) return;
+          const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+          const hijackedByNonPreferredEmbedded =
+            active?.kind === 'embedded' && !this.isTrackPreferredLanguage('embedded', active.id);
+          if (hijackedByNonPreferredEmbedded) {
+            reapplyCount++;
+            if (loadedViaMpv) {
+              void loadIntoMpv();
+            } else {
+              this.subtitleFixer.selectSubtitleTrack('external', candidate.trackId);
+            }
+          }
+        }, guardDelay);
+        this.externalGuardTimers.push(guardTimer);
+      }
     }
 
     if (this.currentMedia?.imdbId) {
@@ -958,7 +1093,7 @@ export class SubtitleAssist {
       'Verified Sub',
       `${candidate.origin} · ${badge.text}`,
       true,
-      !candidate.needsRetimedVtt,
+      !loadedViaMpv,
       true,
     );
     if (this.popoverOpen) this.renderPopover();
@@ -1391,18 +1526,23 @@ export class SubtitleAssist {
     });
   }
 
-  getRankedPreferredTracks(): RankedSubtitleTrack[] {
+  private getAllRankedTracks(): RankedSubtitleTrack[] {
     this.refreshReleaseTextCache();
     const all = this.subtitleFixer.getAvailableSubtitleTracks();
     if (all.length === 0) return [];
     const pref = this.loadSeriesPref(this.currentMedia?.imdbId);
-    const ranked = rankSubtitleTracks(all, {
+    return rankSubtitleTracks(all, {
       preferredLang: this.settings.streamPicker.preferredSubLang || 'ara',
       activeReleaseText: this.cachedReleaseText || document.title || '',
       rememberedKind: pref?.kind,
       rememberedOrigin: pref?.origin,
       triedIds: this.triedTrackIds,
     });
+  }
+
+  getRankedPreferredTracks(): RankedSubtitleTrack[] {
+    const ranked = this.getAllRankedTracks();
+    if (ranked.length === 0) return [];
     const preferredOnly = ranked.filter((r) => r.isPreferredLang);
     return preferredOnly.length > 0 ? preferredOnly : ranked;
   }
