@@ -40,6 +40,7 @@ export interface MpvMediaTrack {
 export interface MpvPlaybackState {
   active: boolean;
   playing: boolean;
+  firstFrameReady?: boolean;
   paused: boolean;
   buffering: boolean;
   currentTime: number;
@@ -77,6 +78,7 @@ export interface MpvRuntimeStatus {
 export interface PlaybackSnapshot {
   isPlayerRoute: boolean;
   playing: boolean;
+  firstFrameReady?: boolean;
   paused: boolean;
   buffering?: boolean;
   playbackRate?: number;
@@ -817,6 +819,10 @@ export interface EnhancedBridgeAPI {
   prewarmStream(
     stream: StremioStreamRaw,
     options?: { userInitiated?: boolean },
+  ): Promise<{ ok: boolean }>;
+  prewarmPlayerHash(
+    playerHash: string,
+    options?: { userInitiated?: boolean; source?: string },
   ): Promise<{ ok: boolean }>;
   // Next-Episode Preloader (#3)
   preloadNextEpisode(request: {

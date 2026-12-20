@@ -58,18 +58,23 @@ export class DebugCollector {
   private lastErrorToastAt = 0;
   private observer: MutationObserver | null = null;
   private observerActive = false;
+  private lastObservedHash = '';
 
   constructor(private readonly bridge: EnhancedBridgeAPI) {}
 
   install(): void {
     if (this.installed) return;
     this.installed = true;
+    this.lastObservedHash = window.location.hash || '#/';
 
     this.send('info', 'Renderer debug collector active', describeShellEnv());
 
     // 1. Track route transitions (especially entering #/detail/... and #/player/...)
-    window.addEventListener('hashchange', () => {
-      const route = sanitizeHashRoute(window.location.hash);
+    const onRouteChange = () => {
+      const rawHash = window.location.hash || '#/';
+      if (rawHash === this.lastObservedHash) return;
+      this.lastObservedHash = rawHash;
+      const route = sanitizeHashRoute(rawHash);
       const onPlayer = route.startsWith('#/player/');
       this.setErrorObserverActive(onPlayer);
       if (onPlayer) {
@@ -77,7 +82,10 @@ export class DebugCollector {
       } else if (route.startsWith('#/detail/')) {
         this.send('info', `[PERF] Navigated to detail route (${route})`);
       }
-    });
+    };
+    window.addEventListener('hashchange', onRouteChange);
+    window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('se:routechange', onRouteChange);
 
     // 2. Capture global uncaught errors & unhandled promise rejections
     window.addEventListener('error', (event) => {

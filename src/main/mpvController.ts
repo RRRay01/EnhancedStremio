@@ -828,7 +828,10 @@ export interface MpvControllerCallbacks {
   onPlaybackStopped?: () => void;
   onEmbeddedTracksDiscovered?: (rawUrl: string, tracks: ProbedSubtitleTrack[]) => void;
   resolveCachedUrl?: (rawUrl: string) => string | null;
-  wrapStreamUrl?: (rawUrl: string) => { url: string; proxied: boolean; prewarmHit?: boolean };
+  wrapStreamUrl?: (
+    rawUrl: string,
+    options?: { hasStartOffset?: boolean },
+  ) => { url: string; proxied: boolean; prewarmHit?: boolean };
   onDiagnosticLog?: (
     source: 'perf' | 'mpv' | 'shell',
     level: 'error' | 'warn' | 'info' | 'debug',
@@ -1729,8 +1732,9 @@ export class MpvController {
           this.resetSubDelayToZero('loadfile');
           this.setPropString('speed', '1');
 
+          const startOffsetSec = extractStartOffsetFromLoadArgs(cmdArgs.slice(2));
           // Route remote HTTP(S) Debrid/TorBox streams through LocalStreamProxy (single-shot 302 resolve,
-          // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and striped read-ahead)
+          // IPv4 keep-alive, parallel Head+Tail MKV Cues prefetch, and continuous sequential streaming)
           let prewarmHit: boolean | undefined;
           if (rawUrl) {
             this.activeRawUrl = rawUrl;
@@ -1743,7 +1747,9 @@ export class MpvController {
             } else if (/^http:\/\/(?:127\.0\.0\.1|localhost):11470\//i.test(rawUrl)) {
               this.streamMode = 'local-torrent';
             } else if (this.callbacks.wrapStreamUrl) {
-              const wrapped = this.callbacks.wrapStreamUrl(rawUrl);
+              const wrapped = this.callbacks.wrapStreamUrl(rawUrl, {
+                hasStartOffset: Boolean(startOffsetSec && startOffsetSec > 0),
+              });
               cmdArgs[1] = wrapped.url;
               prewarmHit = wrapped.prewarmHit;
               if (wrapped.proxied) {
@@ -1764,7 +1770,6 @@ export class MpvController {
           }
 
           const mediaLabel = extractMediaLabelFromUrl(rawUrl);
-          const startOffsetSec = extractStartOffsetFromLoadArgs(cmdArgs.slice(2));
           this.callbacks.onLoadTiming?.({
             type: 'start',
             loadId: this.loadId,
@@ -2555,6 +2560,7 @@ export class MpvController {
       const nextState: MpvPlaybackState = {
         active: true,
         playing: !paused && !buffering && duration > 0,
+        firstFrameReady: this.firstFrameEmitted,
         paused,
         buffering,
         currentTime: Number.isFinite(currentTime) ? currentTime : 0,
@@ -2790,6 +2796,8 @@ export class MpvController {
     this.videoReadyEmitted = false;
     this.loadId++;
     this.loadStartedAt = Date.now();
+    this.fileLoadedAt = 0;
+    this.firstFrameEmitted = false;
     this.lastLoadMs = 0;
     this.activeRawUrl = null;
     this.activeLoadArgs = null;

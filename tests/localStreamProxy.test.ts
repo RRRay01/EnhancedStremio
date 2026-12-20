@@ -2,10 +2,13 @@ import http, { type Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   computeDirectSeekBurstEnd,
+  computeTailPrefetchBytes,
   LocalStreamProxy,
   parseRetryAfterMs,
   PROXY_BLOCK_SIZE,
   PROXY_TAIL_PREFETCH_BYTES,
+  PROXY_TAIL_PREFETCH_MEDIUM_BYTES,
+  PROXY_TAIL_PREFETCH_SMALL_BYTES,
   shouldPreemptStaleBlock,
 } from '../src/main/localStreamProxy';
 import { SeekCoalescer } from '../src/main/mpvController';
@@ -206,7 +209,7 @@ describe('LocalStreamProxy', () => {
       prefetchBlocks: 2,
     });
     expect(warmed.ok).toBe(true);
-    expect(warmed.bytesWarmed).toBe(2 * PROXY_BLOCK_SIZE + PROXY_TAIL_PREFETCH_BYTES);
+    expect(warmed.bytesWarmed).toBe(2 * PROXY_BLOCK_SIZE + PROXY_TAIL_PREFETCH_SMALL_BYTES);
     expect(ep2Upstream.redirectHits).toBe(1);
   });
 
@@ -518,5 +521,110 @@ describe('LocalStreamProxy', () => {
     expect(rateLimitHits).toBe(2);
     expect(body.byteLength).toBe(size);
     expect(body.equals(payload)).toBe(true);
+  });
+
+  it('dynamically sizes tail prefetch (256 KiB MKV < 2 GiB, 512 KiB MP4/2-4 GiB, 1 MiB >= 4 GiB)', () => {
+    expect(computeTailPrefetchBytes(500 * 1024 * 1024, 'https://cdn.example/ep.mkv video/x-matroska')).toBe(
+      PROXY_TAIL_PREFETCH_SMALL_BYTES,
+    );
+    expect(computeTailPrefetchBytes(500 * 1024 * 1024, 'https://cdn.example/ep.mp4 video/mp4')).toBe(
+      PROXY_TAIL_PREFETCH_MEDIUM_BYTES,
+    );
+    expect(computeTailPrefetchBytes(3 * 1024 * 1024 * 1024, 'https://cdn.example/movie.mkv')).toBe(
+      PROXY_TAIL_PREFETCH_MEDIUM_BYTES,
+    );
+    expect(computeTailPrefetchBytes(8 * 1024 * 1024 * 1024, 'https://cdn.example/remux.mkv')).toBe(
+      PROXY_TAIL_PREFETCH_BYTES,
+    );
+  });
+
+  it('streams long unaligned resume/seek ranges in ONE continuous request (no double-TTFB burst) and skips speculative Blocks 1..2 on resume', async () => {
+    // 10 MiB deterministic payload
+    const size = 10 * 1024 * 1024;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 4096) {
+      payload.writeUInt32BE(i, i);
+    }
+
+    const upstream = await createMockUpstream(payload, true);
+    disposables.push(() => upstream.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    // Register with hasStartOffset=true (simulating Continue Watching `start=+363s`)
+    const localUrl = proxy.registerStream(`${upstream.baseUrl}/resolve/ep1`, true, {
+      hasStartOffset: true,
+    });
+
+    // 1) Read opening header (first 32 KiB)
+    const r0 = await fetch(localUrl, { headers: { Range: 'bytes=0-32767' } });
+    expect(r0.status).toBe(206);
+    expect(Buffer.from(await r0.arrayBuffer()).equals(payload.subarray(0, 32768))).toBe(true);
+
+    // Wait briefly so ensureMetadata + tail finish; verify Blocks 1 & 2 were NOT speculatively fetched
+    await new Promise((r) => setTimeout(r, 80));
+    expect(upstream.requestedRanges.some((r) => r.startsWith(`bytes=${PROXY_BLOCK_SIZE}-`))).toBe(false);
+    expect(upstream.requestedRanges.some((r) => r.startsWith(`bytes=${2 * PROXY_BLOCK_SIZE}-`))).toBe(false);
+
+    // 2) Long open-ended unaligned seek (like libmpv jumping to start=+363s -> Range: bytes=4390912-)
+    const seekStart = 8 * PROXY_BLOCK_SIZE + 200 * 1024;
+    const rangesBeforeSeek = upstream.requestedRanges.length;
+    const rSeek = await fetch(localUrl, { headers: { Range: `bytes=${seekStart}-` } });
+    expect(rSeek.status).toBe(206);
+    const seekBuf = Buffer.from(await rSeek.arrayBuffer());
+    expect(seekBuf.equals(payload.subarray(seekStart))).toBe(true);
+
+    // All remaining ~5.8 MiB must have been fetched in ONE single upstream range starting at exact `seekStart`!
+    const seekRanges = upstream.requestedRanges.slice(rangesBeforeSeek);
+    expect(seekRanges).toEqual([`bytes=${seekStart}-${size - 1}`]);
+  });
+
+  it('serves /h/<hashToken> bounded head/tail reads from shared RAM cache with 1 total redirect and rejects unbounded full-file reads', async () => {
+    const size = 4 * 1024 * 1024;
+    const payload = Buffer.alloc(size);
+    for (let i = 0; i < size; i += 1024) {
+      payload.writeUInt32BE(i, i);
+    }
+
+    const upstream = await createMockUpstream(payload, true);
+    disposables.push(() => upstream.close());
+
+    const proxy = new LocalStreamProxy({ allowLocalhostForTest: true });
+    await proxy.start();
+    disposables.push(() => proxy.dispose());
+
+    const rawUrl = `${upstream.baseUrl}/resolve/ep1`;
+    const hashUrl = proxy.registerHashProxyUrl(rawUrl);
+    expect(hashUrl).toBeTruthy();
+    expect(hashUrl).toMatch(/\/h\/[a-f0-9]+\/s\d+\/media\.mkv$/);
+
+    // Also register active playback URL on the same rawUrl
+    const playUrl = proxy.registerStream(rawUrl, true);
+    expect(playUrl).toMatch(/\/s\/[a-f0-9]+\/s\d+$/);
+
+    // Unbounded GET on /h/ must be rejected with 403
+    const fullRes = await fetch(hashUrl!);
+    expect(fullRes.status).toBe(403);
+
+    // Bounded head & tail reads (like opensubHash: first 64 KiB + last 64 KiB) succeed from shared cache
+    const headRes = await fetch(hashUrl!, { headers: { Range: 'bytes=0-65535' } });
+    expect(headRes.status).toBe(206);
+    expect(Buffer.from(await headRes.arrayBuffer()).equals(payload.subarray(0, 65536))).toBe(true);
+
+    const tailRes = await fetch(hashUrl!, {
+      headers: { Range: `bytes=${size - 65536}-${size - 1}` },
+    });
+    expect(tailRes.status).toBe(206);
+    expect(Buffer.from(await tailRes.arrayBuffer()).equals(payload.subarray(size - 65536))).toBe(true);
+
+    // Playback read on /s/ also hits the exact same resolved stream
+    const playRes = await fetch(playUrl, { headers: { Range: 'bytes=0-16383' } });
+    expect(playRes.status).toBe(206);
+    expect(Buffer.from(await playRes.arrayBuffer()).equals(payload.subarray(0, 16384))).toBe(true);
+
+    // Critical invariant: ONLY ONE 302 redirect across both hash proxy AND playback proxy!
+    expect(upstream.redirectHits).toBe(1);
   });
 });

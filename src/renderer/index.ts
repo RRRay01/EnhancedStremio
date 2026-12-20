@@ -9,6 +9,7 @@ import { MoreLikeThisRow } from './moreLikeThisRow';
 import { NextEpisodeCard } from './nextEpisodeCard';
 import { OfflinePlayerOverlay } from './offlinePlayerOverlay';
 import { PlaybackTracker } from './playbackTracker';
+import { PlayerIntentPrewarmer } from './playerIntentPrewarmer';
 import { PluginRuntime } from './pluginRuntime';
 import { SkipOverlay } from './skipOverlay';
 import { StreamPickerUI } from './streamPicker';
@@ -94,6 +95,7 @@ async function bootstrap(): Promise<void> {
   const streamPicker = new StreamPickerUI(bridge, initialSettings);
   const nextEpisodeCard = new NextEpisodeCard(bridge, initialSettings);
   const homeBoardRows = new HomeBoardRows(bridge, initialSettings, initialLibrary);
+  const playerIntentPrewarmer = new PlayerIntentPrewarmer(bridge);
   const moreLikeThisRow = new MoreLikeThisRow(bridge, initialSettings);
   const watchPartyUI = new WatchPartyUI(bridge, tracker, initialWatchParty, () => {
     panel.openWatchPartyTab();
@@ -182,6 +184,7 @@ async function bootstrap(): Promise<void> {
     panel.mount();
     updateBanner.mount();
     homeBoardRows.mount();
+    playerIntentPrewarmer.mount();
     moreLikeThisRow.mount();
     watchPartyUI.mount();
     offlinePlayerOverlay.mount();

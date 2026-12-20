@@ -90,6 +90,8 @@ const bridge: EnhancedBridgeAPI = {
     ipcRenderer.invoke('se:streams:recommend', request),
   prewarmStream: (stream: StremioStreamRaw, options?: { userInitiated?: boolean }) =>
     ipcRenderer.invoke('se:streams:prewarm', stream, options),
+  prewarmPlayerHash: (playerHash: string, options?: { userInitiated?: boolean; source?: string }) =>
+    ipcRenderer.invoke('se:streams:prewarmPlayerHash', playerHash, options),
 
   // Next-Episode Preloader (#3)
   preloadNextEpisode: (request) => ipcRenderer.invoke('se:nextEpisode:preload', request),

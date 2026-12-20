@@ -38,6 +38,7 @@ export class PlaybackTracker {
   private duration = 0;
   private paused = true;
   private buffering = false;
+  private firstFrameReady = false;
   private playbackRate = 1;
 
   private lastLookupKey = '';
@@ -100,6 +101,7 @@ export class PlaybackTracker {
     const wasActive = Boolean(this.mpvState?.active);
     this.mpvState = effectiveState;
     if (!effectiveState.active) {
+      this.firstFrameReady = false;
       if (!this.videoEl && (wasActive || !this.paused || this.mpvChapters.length > 0)) {
         this.paused = true;
         this.mpvChapters = [];
@@ -115,11 +117,13 @@ export class PlaybackTracker {
     const prevDur = this.duration;
     const prevPaused = this.paused;
     const prevBuffering = this.buffering;
+    const prevFirstFrameReady = this.firstFrameReady;
 
     this.currentTime = effectiveState.currentTime;
     this.duration = effectiveState.duration;
     this.paused = effectiveState.paused;
     this.buffering = Boolean(effectiveState.buffering);
+    this.firstFrameReady = Boolean(effectiveState.firstFrameReady);
     if (
       typeof effectiveState.speed === 'number' &&
       Number.isFinite(effectiveState.speed) &&
@@ -155,6 +159,7 @@ export class PlaybackTracker {
     if (
       this.paused !== prevPaused ||
       this.buffering !== prevBuffering ||
+      this.firstFrameReady !== prevFirstFrameReady ||
       chaptersChanged ||
       durationChangedSignificantly
     ) {
@@ -176,9 +181,13 @@ export class PlaybackTracker {
 
   getSnapshot(): PlaybackSnapshot {
     const mpvActive = Boolean(this.mpvState?.active);
+    const firstFrameReady = mpvActive
+      ? this.firstFrameReady
+      : this.videoEl !== null && this.videoEl.readyState >= 2;
     return {
       isPlayerRoute: this.isPlayerRoute,
       playing: this.isPlayerRoute && !this.paused && (mpvActive || this.videoEl !== null),
+      firstFrameReady,
       paused: this.paused,
       buffering: this.buffering,
       playbackRate: this.playbackRate,

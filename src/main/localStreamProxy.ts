@@ -1,22 +1,57 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import https from 'node:https';
 import { cachedIpv4Lookup, safeCachedIpv4Lookup } from './fastMediaProber';
 import { validateOutboundHttpUrl } from './safeNet';
 
 export const PROXY_BLOCK_SIZE = 512 * 1024; // 512 KiB aligned blocks for fast startup header & 48 MiB RAM LRU cache
-export const PROXY_TAIL_PREFETCH_BYTES = 1024 * 1024; // 1 MiB tail prefetch for large 4K MKV Cues / MP4 moov
+export const PROXY_TAIL_PREFETCH_SMALL_BYTES = 256 * 1024; // 256 KiB tail for < 2 GiB MKVs (covers Cues + 64 KiB OpenSubtitles hash in ~1/4 time)
+export const PROXY_TAIL_PREFETCH_MEDIUM_BYTES = 512 * 1024; // 512 KiB tail for 2-4 GiB files or MP4/MOV moov-at-end
+export const PROXY_TAIL_PREFETCH_BYTES = 1024 * 1024; // 1 MiB tail for >= 4 GiB 4K/remux files
 export const PROXY_SEQUENTIAL_WINDOW_BYTES = 8 * 1024 * 1024; // 8 MiB continuous upstream reads during playback (16x fewer HTTP requests -> prevents CDN 429s)
 const BLOCK_SIZE = PROXY_BLOCK_SIZE;
-const TAIL_PREFETCH_BYTES = PROXY_TAIL_PREFETCH_BYTES;
+const MAX_HASH_PROXY_RANGE_BYTES = 8 * 1024 * 1024; // Matches server.js subtitleSignature max read window (8 MiB)
 const MAX_CACHE_BLOCKS = 96; // 96 x 512 KiB = 48 MiB bounded RAM cache for instant timeline scrubbing
 const READAHEAD_BLOCKS = 2; // 2 x 512 KiB = 1 MiB lightweight parallel startup prefetch (avoids CDN rate-limit bursts)
-const DIRECT_SEEK_MIN_OFFSET = 32 * 1024; // Avoid discarding >=32 KiB on mid-block seeks
+const DIRECT_SEEK_MIN_OFFSET = 32 * 1024; // Avoid discarding >=32 KiB on short mid-block reads
 const METADATA_TTL_MS = 20 * 60 * 1000; // 20 minutes (within TorBox's ~3h CDN link lifetime)
 const MAX_REDIRECTS = 6;
 const UPSTREAM_TIMEOUT_MS = 18_000;
 const MAX_BLOCK_RETRIES = 2;
 const MAX_RATE_LIMIT_RETRIES = 5;
+const PRECONNECT_MIN_INTERVAL_MS = 12_000;
+const PRECONNECT_MAX_DRAIN_BYTES = 64 * 1024;
+
+export function computeTailPrefetchBytes(totalSize: number, urlOrContentType = ''): number {
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return PROXY_TAIL_PREFETCH_SMALL_BYTES;
+  const isMp4 = /\.(?:mp4|m4v|mov)(?:$|[?#])|video\/(?:mp4|quicktime)/i.test(urlOrContentType);
+  if (totalSize >= 4 * 1024 * 1024 * 1024) {
+    return PROXY_TAIL_PREFETCH_BYTES;
+  }
+  if (isMp4 || totalSize >= 2 * 1024 * 1024 * 1024) {
+    return PROXY_TAIL_PREFETCH_MEDIUM_BYTES;
+  }
+  return PROXY_TAIL_PREFETCH_SMALL_BYTES;
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  try {
+    return timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+function extractSafeMediaExt(rawUrl: string): string {
+  try {
+    const pathname = new URL(rawUrl).pathname;
+    const m = /\.(mkv|mp4|webm|avi|mov|m4v)$/i.exec(pathname);
+    return m ? `.${m[1].toLowerCase()}` : '.mkv';
+  } catch {
+    return '.mkv';
+  }
+}
 
 export function parseRetryAfterMs(
   retryAfterHeader: string | string[] | undefined,
@@ -104,8 +139,10 @@ interface ActiveStreamState {
   blocks: Map<number, Buffer>; // blockIndex -> completed Buffer
   inFlightBlocks: Map<number, InFlightBlock>;
   tailStart: number;
+  tailTargetBytes: number;
   tailBuffer: Buffer | null;
   tailPromise: Promise<Buffer | null> | null;
+  hasStartOffset: boolean;
   lastServedBlock: number;
   rateLimitedUntil: number;
   consecutive429s: number;
@@ -242,6 +279,7 @@ function sliceInFlight(inFlight: InFlightBlock, startOffset: number, maxLen: num
  */
 export class LocalStreamProxy {
   private readonly sessionToken = randomBytes(24).toString('hex');
+  private readonly hashToken = randomBytes(24).toString('hex');
   private readonly httpAgent: http.Agent;
   private readonly httpsAgent: https.Agent;
 
@@ -251,6 +289,8 @@ export class LocalStreamProxy {
   private readonly urlToId = new Map<string, string>();
   private readonly streams = new Map<string, ActiveStreamState>();
   private readonly seededFinalUrls = new Map<string, { finalUrl: string; seededAt: number }>();
+  private readonly lastPreconnectedAt = new Map<string, number>();
+  private readonly knownCdnOrigins = new Set<string>();
   private activeStreamId: string | null = null;
 
   constructor(
@@ -262,6 +302,7 @@ export class LocalStreamProxy {
         details?: string,
       ) => void;
       onLoadTiming?: (event: ProxyTimingEvent) => void;
+      onCdnOriginDiscovered?: (origin: string) => void;
     },
   ) {
     const lookupFn = options?.allowLocalhostForTest ? cachedIpv4Lookup : safeCachedIpv4Lookup;
@@ -414,7 +455,11 @@ export class LocalStreamProxy {
     return !isLocalhostUrl(rawUrl) && this.parseAllowedUpstreamUrl(rawUrl) !== null;
   }
 
-  registerStream(rawUrl: string, markAsActive = true): string {
+  registerStream(
+    rawUrl: string,
+    markAsActive = true,
+    opts?: { hasStartOffset?: boolean },
+  ): string {
     if (!this.canProxyUrl(rawUrl)) return rawUrl;
 
     let id = this.urlToId.get(rawUrl);
@@ -430,8 +475,10 @@ export class LocalStreamProxy {
         blocks: new Map(),
         inFlightBlocks: new Map(),
         tailStart: -1,
+        tailTargetBytes: PROXY_TAIL_PREFETCH_SMALL_BYTES,
         tailBuffer: null,
         tailPromise: null,
+        hasStartOffset: Boolean(opts?.hasStartOffset),
         lastServedBlock: -1,
         rateLimitedUntil: 0,
         consecutive429s: 0,
@@ -450,6 +497,7 @@ export class LocalStreamProxy {
     }
 
     if (markAsActive) {
+      state.hasStartOffset = Boolean(opts?.hasStartOffset);
       if (this.activeStreamId && this.activeStreamId !== id) {
         this.abortStreamById(this.activeStreamId);
       }
@@ -457,7 +505,7 @@ export class LocalStreamProxy {
       const warmHit = Boolean(state.meta && Date.now() - state.meta.resolvedAt < METADATA_TTL_MS);
       this.diag(
         'info',
-        `registerStream ${id} (active, ${warmHit ? 'prewarm=HIT' : 'prewarm=cold'})`,
+        `registerStream ${id} (active, ${warmHit ? 'prewarm=HIT' : 'prewarm=cold'}${state.hasStartOffset ? ', resume=true' : ''})`,
         rawUrl,
       );
       if (warmHit && state.meta) {
@@ -478,8 +526,9 @@ export class LocalStreamProxy {
           detail: `cached blocks=${state.blocks.size} tail=${state.tailBuffer ? 'ready' : 'pending'} cdn=${safeHostOf(state.meta.finalUrl)}`,
         });
       }
-      // If this stream was already prewarmed, start striped read-ahead immediately before libmpv opens HTTP
-      if (state.meta?.acceptRanges) {
+      // If starting from 0:00 on an already-prewarmed stream, kick off lightweight read-ahead immediately.
+      // When resuming mid-episode (start=+...s), skip Blocks 1..2 so we don't waste sockets on skipped intro data.
+      if (state.meta?.acceptRanges && !state.hasStartOffset) {
         this.triggerReadahead(state, state.meta, 0);
       }
     }
@@ -487,6 +536,112 @@ export class LocalStreamProxy {
     void this.ensureMetadata(state);
 
     return `http://127.0.0.1:${this.port}/s/${this.sessionToken}/${id}`;
+  }
+
+  /**
+   * Registers (or reuses) a stream under a separate read-only hash token (`/h/<hashToken>/<id>/media.<ext>`)
+   * so Stremio's local server `/opensubHash` and `/subtitleSignature` reuse our single Debrid 302 resolve
+   * and RAM-cached Head + Tail without ever exposing the full playback session token or spawning duplicate
+   * TorBox API / CDN connections during video startup.
+   */
+  registerHashProxyUrl(rawUrl: string): string | null {
+    if (!this.canProxyUrl(rawUrl)) return null;
+    this.registerStream(rawUrl, false);
+    const id = this.urlToId.get(rawUrl);
+    if (!id) return null;
+    const ext = extractSafeMediaExt(rawUrl);
+    return `http://127.0.0.1:${this.port}/h/${this.hashToken}/${id}/media${ext}`;
+  }
+
+  /**
+   * Opens lightweight GET keep-alive sockets into the proxy's IPv4 HTTP(S) agent pool for
+   * known addon and CDN origins (e.g. `https://torrentio.strem.fun/manifest.json` and
+   * `https://nexus.erth.tb-cdn.earth/`). Costs zero Debrid API calls and zero TorBox slots,
+   * while shaving ~500-1300 ms of cold TCP+TLS 1.3 handshake off the first playback load.
+   */
+  preconnectOrigins(targets: ReadonlyArray<{ url: string; count?: number }>): void {
+    const now = Date.now();
+    for (const target of targets) {
+      const parsed = this.parseAllowedUpstreamUrl(target.url);
+      if (!parsed) continue;
+      const origin = parsed.origin;
+      const desiredCount = Math.max(1, Math.min(3, target.count ?? 1));
+      const isHttps = parsed.protocol === 'https:';
+      const agent = isHttps ? this.httpsAgent : this.httpAgent;
+
+      // Count already-warm idle sockets in the agent pool for this host:port
+      const portStr = parsed.port || (isHttps ? '443' : '80');
+      const hostPrefix = `${parsed.hostname}:${portStr}:`;
+      let freeCount = 0;
+      for (const [key, list] of Object.entries(agent.freeSockets)) {
+        if (key.startsWith(hostPrefix) && Array.isArray(list)) {
+          freeCount += list.length;
+        }
+      }
+      if (freeCount >= desiredCount) continue;
+
+      const lastAt = this.lastPreconnectedAt.get(origin) ?? 0;
+      if (now - lastAt < PRECONNECT_MIN_INTERVAL_MS) continue;
+      this.lastPreconnectedAt.set(origin, now);
+
+      const needed = desiredCount - freeCount;
+      const mod = isHttps ? https : http;
+      const path = parsed.pathname + parsed.search;
+
+      for (let i = 0; i < needed; i++) {
+        try {
+          const startedAt = Date.now();
+          const req = mod.request(
+            {
+              protocol: parsed.protocol,
+              hostname: parsed.hostname,
+              port: parsed.port || undefined,
+              path: path || '/',
+              method: 'GET',
+              agent,
+              timeout: 4500,
+              headers: {
+                'User-Agent': 'mpv/0.41.0',
+                Accept: '*/*',
+                Connection: 'keep-alive',
+              },
+            },
+            (res) => {
+              let drained = 0;
+              res.on('data', (chunk: Buffer) => {
+                drained += chunk.byteLength;
+                if (drained > PRECONNECT_MAX_DRAIN_BYTES) {
+                  res.destroy();
+                }
+              });
+              res.on('end', () => {
+                if (i === 0) {
+                  this.diag(
+                    'debug',
+                    `TLS preconnect warm: ${parsed.host}${path} (HTTP ${res.statusCode ?? 0}, ${Date.now() - startedAt}ms)`,
+                  );
+                }
+              });
+              res.on('error', () => {
+                // Non-fatal preconnect error
+              });
+            },
+          );
+          req.setNoDelay(true);
+          req.on('timeout', () => req.destroy());
+          req.on('error', () => {
+            // Non-fatal preconnect error
+          });
+          req.end();
+        } catch {
+          // Non-fatal preconnect error
+        }
+      }
+    }
+  }
+
+  getKnownCdnOrigins(): string[] {
+    return Array.from(this.knownCdnOrigins);
   }
 
   /**
@@ -547,7 +702,10 @@ export class LocalStreamProxy {
         }
       }
 
-      if (meta.acceptRanges && meta.totalSize && meta.totalSize > TAIL_PREFETCH_BYTES) {
+      const tailTargetBytes = meta.totalSize
+        ? computeTailPrefetchBytes(meta.totalSize, `${meta.finalUrl} ${meta.contentType}`)
+        : PROXY_TAIL_PREFETCH_SMALL_BYTES;
+      if (meta.acceptRanges && meta.totalSize && meta.totalSize > tailTargetBytes) {
         waitTasks.push(this.ensureTail(state, meta));
       }
 
@@ -1051,6 +1209,23 @@ export class LocalStreamProxy {
           resolvedAt: Date.now(),
         };
         state.meta = meta;
+        if (totalSize !== null) {
+          state.tailTargetBytes = computeTailPrefetchBytes(totalSize, `${finalUrl} ${contentType}`);
+        }
+        try {
+          const cdnOrigin = new URL(finalUrl).origin;
+          if (!this.knownCdnOrigins.has(cdnOrigin) && !isLocalhostUrl(cdnOrigin)) {
+            this.knownCdnOrigins.add(cdnOrigin);
+            while (this.knownCdnOrigins.size > 8) {
+              const oldest = this.knownCdnOrigins.values().next().value;
+              if (oldest !== undefined) this.knownCdnOrigins.delete(oldest);
+              else break;
+            }
+            this.options?.onCdnOriginDiscovered?.(cdnOrigin);
+          }
+        } catch {
+          // Ignore malformed finalUrl
+        }
         const isActive = this.activeStreamId === state.id;
         const sizeMb = totalSize ? `${(totalSize / (1024 * 1024)).toFixed(1)}MiB` : 'unknown';
         this.diag(
@@ -1099,9 +1274,10 @@ export class LocalStreamProxy {
             res.destroy();
           }
 
-          // If this is the active playback stream, immediately kick off 6-connection parallel read-ahead
-          // for Blocks 1..6 so embedded anime fonts & opening video clusters arrive concurrently!
-          if (this.activeStreamId === state.id) {
+          // If this is the active playback stream starting near 0:00 (not resuming mid-episode),
+          // kick off lightweight parallel read-ahead for Blocks 1..2. When resuming at start=+...s,
+          // skip Blocks 1..2 so they don't compete with Block 0, Tail Cues, or the seek jump.
+          if (this.activeStreamId === state.id && !state.hasStartOffset) {
             this.triggerReadahead(state, meta, 0);
           }
         } else {
@@ -1147,13 +1323,18 @@ export class LocalStreamProxy {
   }
 
   private async ensureTail(state: ActiveStreamState, meta: StreamMetadata): Promise<Buffer | null> {
-    if (!meta.acceptRanges || !meta.totalSize || meta.totalSize <= TAIL_PREFETCH_BYTES) {
+    if (!meta.acceptRanges || !meta.totalSize) {
+      return null;
+    }
+    const tailBytes = computeTailPrefetchBytes(meta.totalSize, `${meta.finalUrl} ${meta.contentType}`);
+    state.tailTargetBytes = tailBytes;
+    if (meta.totalSize <= tailBytes) {
       return null;
     }
     if (state.tailBuffer) return state.tailBuffer;
     if (state.tailPromise) return state.tailPromise;
 
-    const tailStart = meta.totalSize - TAIL_PREFETCH_BYTES;
+    const tailStart = meta.totalSize - tailBytes;
     const tailEnd = meta.totalSize - 1;
     const signal = state.abortController.signal;
 
@@ -1169,16 +1350,20 @@ export class LocalStreamProxy {
           res.resume();
           return null;
         }
-        const buf = await this.readStreamToBuffer(res, TAIL_PREFETCH_BYTES);
-        if (buf.byteLength < TAIL_PREFETCH_BYTES) {
+        const buf = await this.readStreamToBuffer(res, tailBytes);
+        if (buf.byteLength < tailBytes) {
           return null;
         }
         state.tailStart = tailStart;
         state.tailBuffer = buf;
         const tailMs = Math.max(0, Date.now() - tailStartedAt);
+        const tailSizeLabel =
+          buf.byteLength >= 1024 * 1024
+            ? `${(buf.byteLength / (1024 * 1024)).toFixed(1)} MiB`
+            : `${Math.round(buf.byteLength / 1024)} KiB`;
         this.diag(
           'info',
-          `Tail prefetch (${(buf.byteLength / (1024 * 1024)).toFixed(1)} MiB) completed in ${tailMs}ms (ttfb=${timing.ttfbMs}ms)`,
+          `Tail prefetch (${tailSizeLabel}) completed in ${tailMs}ms (ttfb=${timing.ttfbMs}ms)`,
         );
         this.options?.onLoadTiming?.({
           type: 'phase',
@@ -1186,7 +1371,7 @@ export class LocalStreamProxy {
           isActive: this.activeStreamId === state.id,
           phaseName: 'proxy-tail-prefetch',
           durationMs: tailMs,
-          detail: `${(buf.byteLength / (1024 * 1024)).toFixed(1)} MiB parallel (ttfb=${timing.ttfbMs}ms)`,
+          detail: `${tailSizeLabel} parallel (ttfb=${timing.ttfbMs}ms)`,
         });
         return buf;
       } catch {
@@ -1461,6 +1646,8 @@ export class LocalStreamProxy {
 
   private triggerReadahead(state: ActiveStreamState, meta: StreamMetadata, fromBlock: number): void {
     if (!meta.totalSize) return;
+    // When resuming mid-episode (start=+...s), never waste cold sockets on Blocks 1..2
+    if (fromBlock === 0 && state.hasStartOffset) return;
     // Never fire speculative parallel requests while the CDN is rate-limiting this stream
     if (Date.now() < state.rateLimitedUntil) return;
     const totalBlocks = Math.ceil(meta.totalSize / BLOCK_SIZE);
@@ -1503,16 +1690,29 @@ export class LocalStreamProxy {
       return;
     }
 
-    const match = /^\/s\/([a-f0-9]+)\/(s\d+)$/.exec(reqUrl);
-    if (!match || match[1] !== this.sessionToken) {
+    const streamMatch = /^\/s\/([a-f0-9]+)\/(s\d+)$/.exec(reqUrl);
+    const hashMatch = !streamMatch
+      ? /^\/h\/([a-f0-9]+)\/(s\d+)(?:\/media\.[a-z0-9]{2,5})?$/.exec(reqUrl)
+      : null;
+
+    let streamId: string | null = null;
+    let isHashMode = false;
+    if (streamMatch && timingSafeHexEqual(streamMatch[1], this.sessionToken)) {
+      streamId = streamMatch[2];
+    } else if (hashMatch && timingSafeHexEqual(hashMatch[1], this.hashToken)) {
+      streamId = hashMatch[2];
+      isHashMode = true;
+    }
+
+    if (!streamId) {
       res.writeHead(403, { 'Content-Type': 'text/plain' });
       res.end('Forbidden');
       return;
     }
 
-    const state = this.streams.get(match[2]);
+    const state = this.streams.get(streamId);
     if (!state) {
-      this.diag('warn', `Proxy 404 for unknown stream ${match[2]}`);
+      this.diag('warn', `Proxy 404 for unknown stream ${streamId}`);
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Stream not found');
       return;
@@ -1575,6 +1775,14 @@ export class LocalStreamProxy {
       return;
     }
 
+    // Hash proxy route (`/h/`) only serves bounded metadata/hash range reads (<= 8 MiB)
+    // so it can never be abused for full-file streaming outside the main playback token.
+    if (isHashMode && (!isRange || length > MAX_HASH_PROXY_RANGE_BYTES)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain' });
+      res.end('Bounded Range required');
+      return;
+    }
+
     res.writeHead(isRange ? 206 : 200, {
       'Content-Type': meta.contentType,
       'Accept-Ranges': 'bytes',
@@ -1582,7 +1790,7 @@ export class LocalStreamProxy {
       ...(isRange ? { 'Content-Range': `bytes ${start}-${end}/${totalSize}` } : {}),
     });
 
-    // Fast path: serve MKV Cues / Tail seeks directly from prefetched 512 KiB tail buffer in <1 ms!
+    // Fast path: serve MKV Cues / Tail seeks & OpenSubtitles tail hash directly from prefetched tail buffer in <1 ms!
     if (
       state.tailBuffer &&
       state.tailStart >= 0 &&
@@ -1594,10 +1802,11 @@ export class LocalStreamProxy {
       return;
     }
 
+    const tailTargetBytes = state.tailTargetBytes || PROXY_TAIL_PREFETCH_SMALL_BYTES;
     if (
       state.tailPromise &&
-      totalSize > TAIL_PREFETCH_BYTES &&
-      start >= totalSize - TAIL_PREFETCH_BYTES
+      totalSize > tailTargetBytes &&
+      start >= totalSize - tailTargetBytes
     ) {
       const tail = await state.tailPromise;
       if (isClosed()) return;
@@ -1612,6 +1821,7 @@ export class LocalStreamProxy {
 
     const firstBlockIdx = Math.floor(start / BLOCK_SIZE);
     const isSeekJump =
+      !isHashMode &&
       firstBlockIdx > 0 &&
       state.lastServedBlock >= 0 &&
       Math.abs(firstBlockIdx - state.lastServedBlock) > READAHEAD_BLOCKS + 2;
@@ -1619,15 +1829,21 @@ export class LocalStreamProxy {
       // Immediately cancel stale read-ahead blocks from the old playback position!
       this.preemptStaleBlocks(state, firstBlockIdx);
     }
-    state.lastServedBlock = firstBlockIdx;
+    if (!isHashMode) {
+      state.lastServedBlock = firstBlockIdx;
+    }
 
     let cursor = start;
 
     // Unaligned Direct-Offset Seek Fast-Path:
-    // If a seek lands >=32 KiB into an uncached, non-in-flight block, fetch directly from
-    // `cursor` to `blockEnd` so the VERY FIRST TCP packet reaches libmpv with zero discarded bytes!
-    const burstEnd = computeDirectSeekBurstEnd(cursor, end, totalSize, BLOCK_SIZE);
-    const isLongSequentialRequest = end - start + 1 >= 2 * BLOCK_SIZE;
+    // ONLY needed for short (< 1 MiB) block-mode mid-block reads! For long sequential reads
+    // (>= 1 MiB, which covers every libmpv `start=+...s` resume & timeline scrub), skip the
+    // small burst and let `streamSequentialRange` fetch directly from unaligned `cursor` in
+    // ONE single 8 MiB HTTP request (eliminating a wasted 500-1100 ms second TTFB round-trip!).
+    const isLongSequentialRequest = !isHashMode && end - start + 1 >= 2 * BLOCK_SIZE;
+    const burstEnd = isLongSequentialRequest
+      ? null
+      : computeDirectSeekBurstEnd(cursor, end, totalSize, BLOCK_SIZE);
     if (
       burstEnd !== null &&
       !state.blocks.has(firstBlockIdx) &&
@@ -1642,7 +1858,7 @@ export class LocalStreamProxy {
         res,
         reqAbort.signal,
         isClosed,
-        !isLongSequentialRequest,
+        !isLongSequentialRequest && !isHashMode,
       );
       if (burstSent > 0) {
         cursor += burstSent;
@@ -1657,7 +1873,9 @@ export class LocalStreamProxy {
       const blockOffset = cursor - blockIdx * BLOCK_SIZE;
       const blockLen = Math.min(BLOCK_SIZE, totalSize - blockIdx * BLOCK_SIZE);
       const wantFromBlock = Math.min(end - cursor + 1, blockLen - blockOffset);
-      state.lastServedBlock = blockIdx;
+      if (!isHashMode) {
+        state.lastServedBlock = blockIdx;
+      }
 
       // 1) Completed block in RAM cache -> write immediately
       const cached = state.blocks.get(blockIdx);
@@ -1665,7 +1883,7 @@ export class LocalStreamProxy {
         if (firstSeekBlock) {
           firstSeekBlock = false;
         }
-        if (!isLongSequentialRequest) {
+        if (!isLongSequentialRequest && !isHashMode) {
           this.triggerReadahead(state, meta, blockIdx);
         }
         state.blocks.delete(blockIdx);
@@ -1690,6 +1908,7 @@ export class LocalStreamProxy {
       // fetch up to 8 MiB in ONE continuous upstream HTTP Range request instead of firing 16+
       // separate 512 KiB requests, streaming straight to libmpv while populating the 512 KiB cache.
       if (
+        !isHashMode &&
         !state.inFlightBlocks.has(blockIdx) &&
         end - cursor + 1 >= 2 * BLOCK_SIZE
       ) {
@@ -1732,7 +1951,7 @@ export class LocalStreamProxy {
       }
 
       // On short block-mode reads (header probes / small seeks), trigger lightweight read-ahead
-      if (!firstSeekBlock && !isLongSequentialRequest) {
+      if (!firstSeekBlock && !isLongSequentialRequest && !isHashMode) {
         this.triggerReadahead(state, meta, blockIdx);
       }
 
@@ -1751,7 +1970,7 @@ export class LocalStreamProxy {
           if (inFlight.bytesReceived > localOff) {
             if (firstSeekBlock) {
               firstSeekBlock = false;
-              if (!isLongSequentialRequest) {
+              if (!isLongSequentialRequest && !isHashMode) {
                 this.triggerReadahead(state, meta, blockIdx);
               }
             }
@@ -1775,7 +1994,7 @@ export class LocalStreamProxy {
             if (doneBuf && doneBuf.byteLength > localOff) {
               if (firstSeekBlock) {
                 firstSeekBlock = false;
-                if (!isLongSequentialRequest) {
+                if (!isLongSequentialRequest && !isHashMode) {
                   this.triggerReadahead(state, meta, blockIdx);
                 }
               }

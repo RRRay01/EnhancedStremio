@@ -6,6 +6,35 @@ import type {
 } from '../shared/types';
 import { escapeHtml, SE_ICONS, UI_BASE_CSS } from './uiTheme';
 
+export const NEXT_EPISODE_PRELOAD_SETTLE_MS = 10_000;
+export const NEXT_EPISODE_PRELOAD_URGENT_SETTLE_MS = 2_500;
+
+/**
+ * Prevents Next-Episode Preloader from firing BEFORE the current episode renders its first
+ * frame (e.g., when resuming a Continue Watching episode at >=88% progress) and stealing
+ * CDN/Debrid bandwidth during initial seek/decode.
+ */
+export function shouldTriggerNextEpisodePreload(params: {
+  inOutro: boolean;
+  remainingSec: number;
+  progress: number;
+  playing: boolean;
+  paused: boolean;
+  buffering: boolean;
+  firstFrameReady?: boolean;
+  elapsedSinceReadyMs: number;
+}): boolean {
+  const wantsPreload = params.inOutro || params.remainingSec <= 95 || params.progress >= 0.88;
+  if (!wantsPreload) return false;
+  if (!params.playing || params.paused || params.buffering) return false;
+  if (params.firstFrameReady === false) return false;
+  const minSettleMs =
+    params.remainingSec <= 25
+      ? NEXT_EPISODE_PRELOAD_URGENT_SETTLE_MS
+      : NEXT_EPISODE_PRELOAD_SETTLE_MS;
+  return params.elapsedSinceReadyMs >= minSettleMs;
+}
+
 export class NextEpisodeCard {
   private readonly host: HTMLDivElement;
   private readonly shadow: ShadowRoot;
@@ -190,11 +219,13 @@ export class NextEpisodeCard {
 
   private lastShouldShow = false;
   private lastCurrentVideoId = '';
+  private currentVideoReadyAt = 0;
 
   onPlaybackUpdate(snap: PlaybackSnapshot): void {
     this.attachToViewport();
     this.lastPaused = snap.paused;
     if (!this.settings.player.preloadNextEpisode || !snap.isPlayerRoute || !snap.media) {
+      this.currentVideoReadyAt = 0;
       this.hideAndCancel();
       return;
     }
@@ -207,6 +238,7 @@ export class NextEpisodeCard {
       typeof m.episode !== 'number' ||
       snap.duration < 120
     ) {
+      this.currentVideoReadyAt = 0;
       this.hideAndCancel();
       return;
     }
@@ -214,15 +246,36 @@ export class NextEpisodeCard {
     const currentVideoId = `${m.imdbId}:${m.season}:${m.episode}`;
     if (currentVideoId !== this.lastCurrentVideoId) {
       this.lastCurrentVideoId = currentVideoId;
+      this.currentVideoReadyAt = 0;
       this.lastRenderedSig = '';
       this.clearAutoPlayTimer();
+    }
+
+    const isActivelyPlayingFirstFrame =
+      snap.playing &&
+      !snap.paused &&
+      !snap.buffering &&
+      snap.firstFrameReady !== false;
+    if (isActivelyPlayingFirstFrame && this.currentVideoReadyAt === 0) {
+      this.currentVideoReadyAt = Date.now();
     }
 
     const remaining = Math.max(0, snap.duration - snap.currentTime);
     const progress = snap.duration > 0 ? snap.currentTime / snap.duration : 0;
     const inOutro = snap.activeSegment?.type === 'outro';
+    const elapsedSinceReadyMs =
+      this.currentVideoReadyAt > 0 ? Math.max(0, Date.now() - this.currentVideoReadyAt) : 0;
 
-    const shouldPreload = inOutro || remaining <= 95 || progress >= 0.88;
+    const shouldPreload = shouldTriggerNextEpisodePreload({
+      inOutro,
+      remainingSec: remaining,
+      progress,
+      playing: snap.playing,
+      paused: snap.paused,
+      buffering: Boolean(snap.buffering),
+      firstFrameReady: snap.firstFrameReady,
+      elapsedSinceReadyMs,
+    });
     if (shouldPreload && this.triggeredVideoId !== currentVideoId) {
       this.triggeredVideoId = currentVideoId;
       void this.bridge.preloadNextEpisode({

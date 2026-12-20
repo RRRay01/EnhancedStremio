@@ -29,6 +29,7 @@ import {
 import { MpvController } from './mpvController';
 import { NextEpisodePreloader } from './nextEpisodePreloader';
 import { PlaybackDiagnostics } from './playbackDiagnostics';
+import { decodeStremioPlayerHashStream, rewriteLocalHashRequestUrl } from './playerHashDecoder';
 import { RecommendationService } from './recommendationService';
 import { SettingsStore } from './settingsStore';
 import { SkipSegmentService } from './skipSegmentService';
@@ -199,6 +200,90 @@ let downloadService: DownloadService | null = null;
 let playbackDiagnostics: PlaybackDiagnostics | null = null;
 let pendingWatchPartyInviteCode: string | null = null;
 let hasAttemptedInitialHydration = false;
+let persistedCdnOrigins: string[] = [];
+
+function loadPersistedCdnOrigins(userDataDir: string): string[] {
+  const filePath = join(userDataDir, 'proxy-hints.json');
+  try {
+    if (!existsSync(filePath)) return [];
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as { cdnOrigins?: unknown };
+    if (!Array.isArray(parsed.cdnOrigins)) return [];
+    const valid: string[] = [];
+    for (const raw of parsed.cdnOrigins) {
+      if (typeof raw !== 'string') continue;
+      try {
+        const u = new URL(raw);
+        if ((u.protocol === 'https:' || u.protocol === 'http:') && u.origin === raw) {
+          valid.push(u.origin);
+        }
+      } catch {
+        // Skip invalid origin
+      }
+      if (valid.length >= 3) break;
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+function recordPersistedCdnOrigin(userDataDir: string, origin: string): void {
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return;
+    const clean = u.origin;
+    const next = [clean, ...persistedCdnOrigins.filter((o) => o !== clean)].slice(0, 3);
+    if (
+      next.length === persistedCdnOrigins.length &&
+      next.every((v, idx) => v === persistedCdnOrigins[idx])
+    ) {
+      return;
+    }
+    persistedCdnOrigins = next;
+    writeFileSync(
+      join(userDataDir, 'proxy-hints.json'),
+      JSON.stringify({ cdnOrigins: persistedCdnOrigins }, null, 2),
+      'utf8',
+    );
+  } catch {
+    // Non-fatal hint persistence failure
+  }
+}
+
+function warmProxyKeepAliveSockets(stremioDataService: StremioDataService): void {
+  if (!localStreamProxy) return;
+  const targets: Array<{ url: string; count?: number }> = [];
+  const seenOrigins = new Set<string>();
+
+  // 1. Warm 1 keep-alive socket per top stream addon origin using public `/manifest.json` (zero API keys)
+  for (const ep of stremioDataService.getStreamAddonEndpoints()) {
+    try {
+      const u = new URL(ep.transportUrl);
+      if ((u.protocol === 'https:' || u.protocol === 'http:') && !seenOrigins.has(u.origin)) {
+        seenOrigins.add(u.origin);
+        targets.push({ url: `${u.origin}/manifest.json`, count: 1 });
+        if (seenOrigins.size >= 2) break;
+      }
+    } catch {
+      // Ignore malformed transportUrl
+    }
+  }
+
+  // 2. Warm 2 keep-alive sockets per recently used CDN origin so Block 0 + Tail both get warm TLS 1.3 sockets
+  const cdnOrigins = Array.from(
+    new Set([...localStreamProxy.getKnownCdnOrigins(), ...persistedCdnOrigins]),
+  ).slice(0, 2);
+  for (const origin of cdnOrigins) {
+    if (!seenOrigins.has(origin)) {
+      seenOrigins.add(origin);
+      targets.push({ url: `${origin}/`, count: 2 });
+    }
+  }
+
+  if (targets.length > 0) {
+    localStreamProxy.preconnectOrigins(targets);
+  }
+}
 
 function extractPartyCodeFromArgv(argv: readonly string[]): string | null {
   for (const arg of argv) {
@@ -1017,6 +1102,34 @@ function registerIpcHandlers(
     },
   );
 
+  ipcMain.handle(
+    'se:streams:prewarmPlayerHash',
+    async (
+      event,
+      playerHash: string,
+      options?: { userInitiated?: boolean; source?: string },
+    ) => {
+      assertMainWindowSender(event);
+      if (!streamPickerService) return { ok: false };
+      const stream = decodeStremioPlayerHashStream(playerHash);
+      if (!stream) return { ok: false };
+      const t0 = Date.now();
+      const res = await streamPickerService.prewarmStream(stream, undefined, 2 * 1024 * 1024, {
+        userInitiated: Boolean(options?.userInitiated),
+        prefetchBlocks: 1,
+      });
+      const ms = Date.now() - t0;
+      const src = typeof options?.source === 'string' && options.source ? options.source : 'hover';
+      playbackDiagnostics?.log(
+        'perf',
+        'info',
+        `Player-hash prewarm ${res.ok ? 'OK' : 'skipped'} in ${ms}ms (${src}, ${Math.round(res.bytesPreloaded / 1024)} KiB)`,
+        stream.url ?? stream.infoHash ?? '',
+      );
+      return { ok: res.ok };
+    },
+  );
+
   // Next-Episode Preloader (#3)
   ipcMain.handle(
     'se:nextEpisode:preload',
@@ -1378,6 +1491,8 @@ function registerIpcHandlers(
           : 'info';
       if (message.startsWith('Navigated to player route')) {
         playbackDiagnostics?.markPlayerRouteEntered();
+      } else if (message.includes('Navigated to detail route')) {
+        warmProxyKeepAliveSockets(stremioDataService);
       }
       const isPerf = message.startsWith('[PERF] ');
       playbackDiagnostics?.log(
@@ -1480,6 +1595,7 @@ async function createMainWindow(
   settingsStore: SettingsStore,
   extensionManager: ExtensionManager,
   stremioDataService: StremioDataService,
+  waitBeforeLoad?: Promise<unknown>,
 ): Promise<BrowserWindow> {
   const bounds = loadWindowState(userDataDir);
   const settings = settingsStore.get();
@@ -1523,7 +1639,7 @@ async function createMainWindow(
         streamPickerService?.recordPlayedStreamSubtitles(rawUrl, tracks);
       },
       resolveCachedUrl: (rawUrl) => streamUrlResolver?.getCachedFinalUrl(rawUrl) ?? null,
-      wrapStreamUrl: (rawUrl) => {
+      wrapStreamUrl: (rawUrl, options) => {
         if (playbackDiagnostics?.isBypassLocalProxy()) {
           playbackDiagnostics.log(
             'proxy',
@@ -1536,7 +1652,9 @@ async function createMainWindow(
         if (localStreamProxy?.canProxyUrl(rawUrl)) {
           const prewarmHit = localStreamProxy.isStreamPrewarmed(rawUrl);
           return {
-            url: localStreamProxy.registerStream(rawUrl, true),
+            url: localStreamProxy.registerStream(rawUrl, true, {
+              hasStartOffset: options?.hasStartOffset,
+            }),
             proxied: true,
             prewarmHit,
           };
@@ -1795,6 +1913,36 @@ async function createMainWindow(
     });
   }
 
+  // Deduplicate Stremio local server `/opensubHash` & `/subtitleSignature` fetches by routing
+  // their remote `videoUrl` through LocalStreamProxy's read-only `/h/` endpoint so they share
+  // the single Debrid 302 resolve and RAM-cached Head+Tail instead of competing with libmpv.
+  win.webContents.session.webRequest.onBeforeRequest(
+    {
+      urls: [
+        'http://127.0.0.1:11470/opensubHash*',
+        'http://127.0.0.1:11470/subtitleSignature*',
+        'http://localhost:11470/opensubHash*',
+        'http://localhost:11470/subtitleSignature*',
+      ],
+    },
+    (details, callback) => {
+      if (
+        details.method === 'GET' &&
+        localStreamProxy &&
+        !playbackDiagnostics?.isBypassLocalProxy()
+      ) {
+        const redirectURL = rewriteLocalHashRequestUrl(details.url, (rawVideoUrl) =>
+          localStreamProxy?.registerHashProxyUrl(rawVideoUrl) ?? null,
+        );
+        if (redirectURL) {
+          callback({ redirectURL });
+          return;
+        }
+      }
+      callback({});
+    },
+  );
+
   // Ensure https://web.stremio.com can always reach local Stremio streaming server (127.0.0.1:11470)
   // even under Chromium 136's Private Network Access checks in fresh user profiles.
   win.webContents.session.webRequest.onHeadersReceived(
@@ -1853,7 +2001,7 @@ async function createMainWindow(
     }
   });
 
-  const pageLoadT0 = Date.now();
+  let pageLoadT0 = Date.now();
   win.webContents.on('did-finish-load', async () => {
     const pageLoadMs = Date.now() - pageLoadT0;
     insertedThemeKeys.clear();
@@ -1879,6 +2027,11 @@ async function createMainWindow(
     }
   });
 
+  if (waitBeforeLoad) {
+    await waitBeforeLoad;
+  }
+
+  pageLoadT0 = Date.now();
   const urlArg = process.argv.find((arg) => arg.startsWith('--url='));
   const startUrl = urlArg ? urlArg.slice('--url='.length) : STREMIO_WEB_URL;
   await win.loadURL(isAllowedAppUrl(startUrl) ? startUrl : STREMIO_WEB_URL);
@@ -1923,9 +2076,13 @@ app.whenReady().then(async () => {
   streamingServerManager = new StreamingServerManager(userDataDir, (level, message, details) => {
     playbackDiagnostics?.log('server', level, message, details);
   });
+  persistedCdnOrigins = loadPersistedCdnOrigins(userDataDir);
   localStreamProxy = new LocalStreamProxy({
     onDiagnosticLog: (level, message, details) => {
       playbackDiagnostics?.log('proxy', level, message, details);
+    },
+    onCdnOriginDiscovered: (origin) => {
+      recordPersistedCdnOrigin(userDataDir, origin);
     },
     onLoadTiming: (ev) => {
       if (!playbackDiagnostics || !ev.isActive) return;
@@ -2034,16 +2191,19 @@ app.whenReady().then(async () => {
     },
   );
 
-  // Start local streaming server before web.stremio.com loads so it connects immediately
+  // Start local streaming server in parallel while local import, cloud sync, TLS preconnect,
+  // and libmpv window initialization run — only awaiting readiness right before web.stremio.com loads.
   const srvStartT0 = Date.now();
-  await streamingServerManager.ensureRunning(7000);
-  playbackDiagnostics.log(
-    'perf',
-    'info',
-    `StreamingServer ensureRunning finished in ${Date.now() - srvStartT0}ms`,
-  );
+  const streamingServerReady = streamingServerManager.ensureRunning(7000).then((status) => {
+    playbackDiagnostics?.log(
+      'perf',
+      'info',
+      `StreamingServer ensureRunning finished in ${Date.now() - srvStartT0}ms`,
+    );
+    return status;
+  });
 
-  // Start local import & cloud sync immediately during initialization
+  // Start local import, TLS keep-alive preconnect, & cloud sync immediately in parallel
   const localImportT0 = Date.now();
   const imported = stremioDataService.refreshLocalImport();
   playbackDiagnostics.log(
@@ -2051,6 +2211,7 @@ app.whenReady().then(async () => {
     'info',
     `Local Stremio import finished in ${Date.now() - localImportT0}ms (found=${imported.found})`,
   );
+  warmProxyKeepAliveSockets(stremioDataService);
   const cloudSyncT0 = Date.now();
   void stremioDataService.sync().then((snapshot) => {
     playbackDiagnostics?.log(
@@ -2058,6 +2219,7 @@ app.whenReady().then(async () => {
       'info',
       `Initial cloud library sync finished in ${Date.now() - cloudSyncT0}ms (watching=${snapshot.watching.length}, watchlist=${snapshot.watchlist.length})`,
     );
+    warmProxyKeepAliveSockets(stremioDataService);
     void streamPickerService?.prewarmContinueWatching(snapshot);
   });
 
@@ -2074,6 +2236,7 @@ app.whenReady().then(async () => {
     settingsStore,
     extensionManager,
     stremioDataService,
+    streamingServerReady,
   );
   updaterService.startBackgroundChecks();
 
