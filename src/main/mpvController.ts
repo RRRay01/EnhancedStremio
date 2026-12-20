@@ -3173,7 +3173,8 @@ export class MpvController {
     }
     this.clearRetimedSubtitle();
     this.setPropString('sub-delay', '0');
-    const rc = this.runCommand(['sub-add', vttUrl, 'select', title]);
+    const lang = this.preferredSubLang || 'ara';
+    const rc = this.runCommand(['sub-add', vttUrl, 'select', title, lang]);
     if (rc < 0) return { ok: false };
     this.activeExternalSubUrl = vttUrl;
     this.retimedSubLoadedAt = Date.now();

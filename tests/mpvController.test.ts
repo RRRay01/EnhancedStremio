@@ -374,6 +374,7 @@ describe('MpvController startup options & playback lifecycle', () => {
       'http://127.0.0.1:54321/sub/tok/1',
       'select',
       'Synced',
+      'ara',
       null,
     ]);
 

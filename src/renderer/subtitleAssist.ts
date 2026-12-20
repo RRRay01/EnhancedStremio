@@ -592,18 +592,41 @@ export class SubtitleAssist {
     const subOption = target.closest(
       '[class*="subtitles-menu-container"] [class*="option"], [class*="subtitles-menu-container"] [class*="track"], [class*="subtitles-menu-container"] [class*="variant"]',
     );
-    if (subOption) {
-      this.userManuallySelectedSub = true;
-      this.clearAutoPickPoll();
-      const clickedMediaKey = this.currentMediaKey;
-      window.setTimeout(() => {
-        if (this.currentMediaKey !== clickedMediaKey) return;
-        const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+    if (!subOption) return;
+
+    const optionText = (subOption.textContent ?? '').trim();
+    const isEnhancedOption = /\(enhanced\)/i.test(optionText) || /enhanced synced/i.test(optionText);
+    if (isEnhancedOption) {
+      // User clicked our own synced track — keep it active, do not remove it
+      return;
+    }
+
+    const isOffOption = /^off$/i.test(optionText);
+    const inVariantsList = Boolean(
+      subOption.closest('[class*="variants"], [class*="subtitles-tracks"], [class*="track-list"]'),
+    );
+    const inLanguagesList = Boolean(subOption.closest('[class*="languages"]')) && !isOffOption;
+
+    // Browsing the Languages column (e.g. clicking "العربية" to inspect variants) should NOT
+    // cancel or delete the currently active Enhanced synced subtitle.
+    if (inLanguagesList && !inVariantsList) {
+      return;
+    }
+
+    this.userManuallySelectedSub = true;
+    this.clearAutoPickPoll();
+    const clickedMediaKey = this.currentMediaKey;
+    const prevActiveId = this.subtitleFixer.getActiveSelectedSubtitleId();
+    window.setTimeout(() => {
+      if (this.currentMediaKey !== clickedMediaKey) return;
+      const active = this.subtitleFixer.getActiveSelectedSubtitleInfo();
+      const selectionChanged = (active?.id ?? null) !== prevActiveId;
+      if (isOffOption || inVariantsList || selectionChanged || active?.kind === 'embedded') {
         if (active?.kind === 'embedded' || this.subtitleFixer.getHasRetimedMpvSub()) {
           this.clearRetimedAndResetDelay();
         }
-      }, 90);
-    }
+      }
+    }, 90);
   };
 
   private readonly handleOutsideMouseDown = (e: MouseEvent): void => {
