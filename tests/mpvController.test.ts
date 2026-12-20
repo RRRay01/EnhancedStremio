@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   evaluateEndFileDecision,
   getDefaultMpvStartupOptions,
+  MpvController,
   pickBestReferenceEmbeddedSubIndex,
   shouldResetSubDelayOnSidChange,
 } from '../src/main/mpvController';
@@ -253,5 +254,129 @@ describe('MpvController startup options & playback lifecycle', () => {
         { codec: 'vobsub', lang: 'ara' },
       ]),
     ).toBe(-1);
+  });
+
+  it('uses mpv_observe_property + mpv_command_async without calling blocking synchronous libmpv APIs', () => {
+    const shellMessages: string[] = [];
+    const ctrl = new MpvController(
+      {
+        sendShellMessage: (msg) => shellMessages.push(msg),
+        onPlaybackStateChanged: () => {},
+        onWindowVisibilityRequest: () => {},
+        onInterfaceScaleRequest: () => {},
+        onQuitRequest: () => {},
+      },
+      true,
+      true,
+    );
+
+    const syncGet = vi.fn(() => {
+      throw new Error('synchronous mpv_get_property_string must NOT be called');
+    });
+    const syncSet = vi.fn(() => {
+      throw new Error('synchronous mpv_set_property_string must NOT be called');
+    });
+    const syncCmd = vi.fn(() => {
+      throw new Error('synchronous mpv_command must NOT be called');
+    });
+    const asyncCmd = vi.fn(() => 0);
+    const observeProp = vi.fn(() => 0);
+
+    const queuedEvents: Array<{
+      event_id: number;
+      error: number;
+      data: unknown;
+    }> = [
+      {
+        event_id: 22, // MPV_EVENT_PROPERTY_CHANGE
+        error: 0,
+        data: { name: 'duration', format: 1, data: { value: '1336.46' } },
+      },
+      {
+        event_id: 22,
+        error: 0,
+        data: { name: 'video-params', format: 1, data: { value: '{"w":1920,"h":1080}' } },
+      },
+      {
+        event_id: 22,
+        error: 0,
+        data: { name: 'hwdec-current', format: 1, data: { value: 'd3d11va' } },
+      },
+      {
+        event_id: 22,
+        error: 0,
+        data: { name: 'time-pos', format: 1, data: { value: '42.5' } },
+      },
+    ];
+
+    const fakeBindings = {
+      koffi: {
+        decode: (ptr: unknown) => ptr,
+      },
+      mpv_create: () => ({}),
+      mpv_initialize: () => 0,
+      mpv_set_option_string: () => 0,
+      mpv_set_property_string: syncSet,
+      mpv_get_property_string: syncGet,
+      mpv_observe_property: observeProp,
+      mpv_command: syncCmd,
+      mpv_command_async: asyncCmd,
+      mpv_request_log_messages: () => 0,
+      mpv_wait_event: () => queuedEvents.shift() ?? { event_id: 0, error: 0, data: null },
+      mpv_terminate_destroy: () => {},
+      eventStruct: {},
+      startFileStruct: {},
+      endFileStruct: {},
+      logMessageStruct: {},
+      propertyStruct: {},
+      strPtrStruct: {},
+    };
+
+    const internal = ctrl as unknown as {
+      ctx: unknown;
+      bindings: unknown;
+      hasActiveFile: boolean;
+      drainEvents: () => void;
+      pollObservedProperties: (force: boolean) => void;
+    };
+    internal.ctx = { fake: true };
+    internal.bindings = fakeBindings;
+    internal.hasActiveFile = true;
+
+    internal.drainEvents();
+    internal.pollObservedProperties(true);
+
+    expect(syncGet).not.toHaveBeenCalled();
+    expect(syncSet).not.toHaveBeenCalled();
+    expect(syncCmd).not.toHaveBeenCalled();
+    expect(observeProp).toHaveBeenCalled();
+
+    // Verify async property updates populated status and emitted video-ready
+    expect(ctrl.getStatus().hwdec).toBe('d3d11va');
+    expect(ctrl.getPlaybackState().currentTime).toBe(42.5);
+    expect(ctrl.getPlaybackState().duration).toBe(1336.46);
+    expect(shellMessages.some((m) => m.includes('mpv-event-video-ready'))).toBe(true);
+
+    // Verify runtime setters and retimed sub-add dispatch via mpv_command_async only
+    ctrl.setPaused(false);
+    ctrl.setSpeed(1.25);
+    ctrl.setSubDelay(-0.5);
+    ctrl.loadRetimedSubtitle('http://127.0.0.1:54321/sub/tok/1', 'Synced', 54321);
+
+    expect(syncGet).not.toHaveBeenCalled();
+    expect(syncSet).not.toHaveBeenCalled();
+    expect(syncCmd).not.toHaveBeenCalled();
+    expect(asyncCmd).toHaveBeenCalledWith(expect.anything(), 0, ['set', 'pause', 'no', null]);
+    expect(asyncCmd).toHaveBeenCalledWith(expect.anything(), 0, ['set', 'speed', '1.250', null]);
+    expect(asyncCmd).toHaveBeenCalledWith(expect.anything(), 0, ['set', 'sub-delay', '-0.500', null]);
+    expect(asyncCmd).toHaveBeenCalledWith(expect.anything(), 0, [
+      'sub-add',
+      'http://127.0.0.1:54321/sub/tok/1',
+      'select',
+      'Synced',
+      null,
+    ]);
+
+    ctrl.dispose();
   });
 });

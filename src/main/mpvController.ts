@@ -430,6 +430,39 @@ const MPV_EVENT_FILE_LOADED = 8;
 const MPV_EVENT_VIDEO_RECONFIG = 17;
 const MPV_EVENT_SEEK = 20;
 const MPV_EVENT_PLAYBACK_RESTART = 21;
+const MPV_EVENT_PROPERTY_CHANGE = 22;
+
+const MPV_FORMAT_NONE = 0;
+const MPV_FORMAT_STRING = 1;
+
+const CORE_NATIVE_OBSERVED_PROPS = [
+  'time-pos',
+  'duration',
+  'pause',
+  'paused-for-cache',
+  'seeking',
+  'eof-reached',
+  'video-params',
+  'track-list',
+  'chapter-list',
+  'path',
+  'sid',
+  'aid',
+  'volume',
+  'mute',
+  'sub-delay',
+  'speed',
+  'hwdec-current',
+  'vo-configured',
+  'video-codec',
+  'audio-codec-name',
+  'file-format',
+  'idle-active',
+  'core-idle',
+  'demuxer-via-network',
+  'cache-buffering-state',
+  'demuxer-cache-duration',
+] as const;
 
 function extractMediaLabelFromUrl(rawUrl: string | null | undefined): string {
   if (!rawUrl) return 'Unknown stream';
@@ -849,6 +882,9 @@ interface KoffiMpvBindings {
   mpv_set_option_string: (ctx: unknown, name: string, value: string) => number;
   mpv_set_property_string: (ctx: unknown, name: string, value: string) => number;
   mpv_get_property_string: (ctx: unknown, name: string) => string | null;
+  mpv_observe_property:
+    | ((ctx: unknown, replyUserdata: number, name: string, format: number) => number)
+    | null;
   mpv_command: (ctx: unknown, args: Array<string | null>) => number;
   mpv_command_async: ((ctx: unknown, replyUserdata: number, args: Array<string | null>) => number) | null;
   mpv_request_log_messages: ((ctx: unknown, minLevel: string) => number) | null;
@@ -858,6 +894,8 @@ interface KoffiMpvBindings {
   startFileStruct: unknown;
   endFileStruct: unknown;
   logMessageStruct: unknown;
+  propertyStruct: unknown;
+  strPtrStruct: unknown;
 }
 
 let cachedKoffiStructs: {
@@ -865,6 +903,8 @@ let cachedKoffiStructs: {
   startFileStruct: unknown;
   endFileStruct: unknown;
   logMessageStruct: unknown;
+  propertyStruct: unknown;
+  strPtrStruct: unknown;
 } | null = null;
 
 function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
@@ -872,6 +912,8 @@ function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
   startFileStruct: unknown;
   endFileStruct: unknown;
   logMessageStruct: unknown;
+  propertyStruct: unknown;
+  strPtrStruct: unknown;
 } {
   if (cachedKoffiStructs) return cachedKoffiStructs;
   cachedKoffiStructs = {
@@ -894,6 +936,14 @@ function getOrCreateKoffiStructs(koffi: typeof import('koffi')): {
       level: 'const char*',
       text: 'const char*',
       log_level: 'int',
+    }),
+    propertyStruct: koffi.struct('mpv_event_property_se', {
+      name: 'const char*',
+      format: 'int',
+      data: 'void*',
+    }),
+    strPtrStruct: koffi.struct('mpv_str_ptr_se', {
+      value: 'const char*',
     }),
   };
   return cachedKoffiStructs;
@@ -929,6 +979,8 @@ export class MpvController {
     'sid',
   ]);
   private readonly lastEmittedRaw = new Map<string, string | null>();
+  private readonly propCache = new Map<string, string | null>();
+  private readonly nativeObservedProps = new Set<string>();
 
   private loadId = 0;
   private loadStartedAt = 0;
@@ -1112,8 +1164,21 @@ export class MpvController {
 
       const mpv_free = lib.func('void mpv_free(void*)');
       const MpvDisposableStr = koffi.disposable('str', mpv_free);
-      const { eventStruct, startFileStruct, endFileStruct, logMessageStruct } =
-        getOrCreateKoffiStructs(koffi);
+      const {
+        eventStruct,
+        startFileStruct,
+        endFileStruct,
+        logMessageStruct,
+        propertyStruct,
+        strPtrStruct,
+      } = getOrCreateKoffiStructs(koffi);
+
+      let mpvObserveProperty: KoffiMpvBindings['mpv_observe_property'] = null;
+      try {
+        mpvObserveProperty = lib.func('int mpv_observe_property(void*, uint64, const char*, int)');
+      } catch {
+        mpvObserveProperty = null;
+      }
 
       let mpvCommandAsync: KoffiMpvBindings['mpv_command_async'] = null;
       try {
@@ -1141,6 +1206,7 @@ export class MpvController {
           'void*',
           'const char*',
         ]),
+        mpv_observe_property: mpvObserveProperty,
         mpv_command: lib.func('int mpv_command(void*, const char**)'),
         mpv_command_async: mpvCommandAsync,
         mpv_request_log_messages: mpvRequestLogMessages,
@@ -1150,6 +1216,8 @@ export class MpvController {
         startFileStruct,
         endFileStruct,
         logMessageStruct,
+        propertyStruct,
+        strPtrStruct,
       };
 
       const ctx = bindings.mpv_create();
@@ -1239,6 +1307,8 @@ export class MpvController {
 
       this.bindings = bindings;
       this.ctx = ctx;
+      this.propCache.clear();
+      this.nativeObservedProps.clear();
       if (bindings.mpv_request_log_messages) {
         try {
           bindings.mpv_request_log_messages(ctx, this.verboseLogging ? 'v' : 'info');
@@ -1246,15 +1316,30 @@ export class MpvController {
           // Non-fatal
         }
       }
-      const rawMpvVersion = this.getPropString('mpv-version') ?? '0.41.0';
+      // Read static version strings once while mpv core is completely idle before any playback/VO work.
+      let rawMpvVersion = '0.41.0';
+      try {
+        rawMpvVersion = bindings.mpv_get_property_string(ctx, 'mpv-version') ?? '0.41.0';
+      } catch {
+        // Ignore
+      }
       const semverMatch = /(\d+\.\d+\.\d+)/.exec(rawMpvVersion);
       this.mpvVersion = semverMatch ? semverMatch[1] : rawMpvVersion;
-      this.ffmpegVersion = this.getPropString('ffmpeg-version') ?? '';
+      try {
+        this.ffmpegVersion = bindings.mpv_get_property_string(ctx, 'ffmpeg-version') ?? '';
+      } catch {
+        this.ffmpegVersion = '';
+      }
+      // Subscribe to all core properties asynchronously via mpv_observe_property so the Electron
+      // main/GUI thread NEVER blocks in synchronous mpv_get_property_string during playback.
+      for (const propName of CORE_NATIVE_OBSERVED_PROPS) {
+        this.observeNativeProperty(propName);
+      }
       this.diag(
         'mpv',
         'info',
         `libmpv initialized v${this.mpvVersion}`,
-        `ffmpeg=${this.ffmpegVersion || 'n/a'} hwdec=${this.hardwareDecoding ? 'd3d11va' : 'no'} asyncCmd=${Boolean(mpvCommandAsync)} logHook=${Boolean(mpvRequestLogMessages)} dll=${this.dllPath}`,
+        `ffmpeg=${this.ffmpegVersion || 'n/a'} hwdec=${this.hardwareDecoding ? 'd3d11va' : 'no'} asyncCmd=${Boolean(mpvCommandAsync)} asyncObserve=${Boolean(mpvObserveProperty)} logHook=${Boolean(mpvRequestLogMessages)} dll=${this.dllPath}`,
       );
       this.startEventLoop();
       return true;
@@ -1265,8 +1350,29 @@ export class MpvController {
     }
   }
 
+  private observeNativeProperty(name: string): void {
+    if (!this.bindings?.mpv_observe_property || !this.ctx) return;
+    if (!name || name === 'mpv-version' || name === 'ffmpeg-version') return;
+    if (this.nativeObservedProps.has(name)) return;
+    this.nativeObservedProps.add(name);
+    try {
+      this.bindings.mpv_observe_property(this.ctx, 0, name, MPV_FORMAT_STRING);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  /**
+   * Non-blocking property read backed by `mpv_observe_property` + `MPV_EVENT_PROPERTY_CHANGE`.
+   * Never calls synchronous `mpv_get_property_string` on the Electron GUI thread when async
+   * observation is available, preventing Win32 `wid` and LocalStreamProxy main-thread deadlocks.
+   */
   private getPropString(name: string): string | null {
     if (!this.bindings || !this.ctx) return null;
+    if (this.bindings.mpv_observe_property) {
+      this.observeNativeProperty(name);
+      return this.propCache.get(name) ?? null;
+    }
     try {
       return this.bindings.mpv_get_property_string(this.ctx, name) ?? null;
     } catch {
@@ -1274,17 +1380,48 @@ export class MpvController {
     }
   }
 
+  /**
+   * Non-blocking property write via `mpv_command_async(['set', name, value])` so setting
+   * properties never blocks the Electron GUI thread waiting on `mpv_core`.
+   */
   private setPropString(name: string, value: string): number {
     if (!this.bindings || !this.ctx) return -1;
+    if (this.bindings.mpv_command_async) {
+      try {
+        const rc = this.bindings.mpv_command_async(this.ctx, 0, ['set', name, value, null]);
+        if (rc >= 0) {
+          this.propCache.set(name, value);
+        }
+        return rc;
+      } catch {
+        return -1;
+      }
+    }
     try {
-      return this.bindings.mpv_set_property_string(this.ctx, name, value);
+      const rc = this.bindings.mpv_set_property_string(this.ctx, name, value);
+      if (rc >= 0) {
+        this.propCache.set(name, value);
+      }
+      return rc;
     } catch {
       return -1;
     }
   }
 
+  /**
+   * Non-blocking command dispatch via `mpv_command_async` (falls back to `mpv_command` only
+   * if the loaded libmpv DLL does not export `mpv_command_async`). Prevents main-thread hangs
+   * when `loadfile`, `sub-add`, or `stop` wait on LocalStreamProxy / network I/O / D3D11 VO.
+   */
   private runCommand(args: string[]): number {
     if (!this.bindings || !this.ctx || args.length === 0) return -1;
+    if (this.bindings.mpv_command_async) {
+      try {
+        return this.bindings.mpv_command_async(this.ctx, 0, [...args, null]);
+      } catch {
+        return -1;
+      }
+    }
     try {
       return this.bindings.mpv_command(this.ctx, [...args, null]);
     } catch {
@@ -1293,23 +1430,10 @@ export class MpvController {
   }
 
   /**
-   * Non-blocking libmpv command dispatch (`mpv_command_async`) for mid-playback `seek` and
-   * `sub-add`, falling back synchronously to `mpv_command` whenever unavailable or rejected.
+   * Non-blocking libmpv command dispatch (`mpv_command_async`).
    */
   private runCommandAsync(args: string[]): number {
-    if (!this.bindings || !this.ctx || args.length === 0) return -1;
-    if (!this.bindings.mpv_command_async) {
-      return this.runCommand(args);
-    }
-    try {
-      const rc = this.bindings.mpv_command_async(this.ctx, 0, [...args, null]);
-      if (rc < 0) {
-        return this.runCommand(args);
-      }
-      return rc;
-    } catch {
-      return this.runCommand(args);
-    }
+    return this.runCommand(args);
   }
 
   private dispatchAsyncKeyframeSeek(seconds: number): void {
@@ -2055,12 +2179,21 @@ export class MpvController {
 
   private drainEvents(): void {
     if (!this.bindings || !this.ctx) return;
-    const { koffi, mpv_wait_event, eventStruct, startFileStruct, endFileStruct, logMessageStruct } =
-      this.bindings;
+    const {
+      koffi,
+      mpv_wait_event,
+      eventStruct,
+      startFileStruct,
+      endFileStruct,
+      logMessageStruct,
+      propertyStruct,
+      strPtrStruct,
+    } = this.bindings;
 
     let nonLogEvents = 0;
     let logEvents = 0;
-    while (this.ctx && nonLogEvents < 128 && logEvents < 512) {
+    let propEvents = 0;
+    while (this.ctx && nonLogEvents < 128 && logEvents < 512 && propEvents < 512) {
       let ev: { event_id: number; error: number; data: unknown } | null = null;
       try {
         const evPtr = mpv_wait_event(this.ctx, 0);
@@ -2076,6 +2209,37 @@ export class MpvController {
         break;
       }
       if (!ev || ev.event_id === 0) break;
+
+      if (ev.event_id === MPV_EVENT_PROPERTY_CHANGE) {
+        propEvents++;
+        if (ev.data) {
+          try {
+            const prop = koffi.decode(ev.data, propertyStruct as never) as {
+              name?: string | null;
+              format: number;
+              data: unknown;
+            };
+            const propName = prop?.name ? String(prop.name) : '';
+            if (propName) {
+              let val: string | null = null;
+              if (prop.format === MPV_FORMAT_STRING && prop.data) {
+                const boxed = koffi.decode(prop.data, strPtrStruct as never) as {
+                  value?: string | null;
+                };
+                if (typeof boxed?.value === 'string') {
+                  val = boxed.value;
+                }
+              } else if (prop.format === MPV_FORMAT_NONE) {
+                val = null;
+              }
+              this.propCache.set(propName, val);
+            }
+          } catch {
+            // Ignore property decode error
+          }
+        }
+        continue;
+      }
 
       if (ev.event_id === MPV_EVENT_SHUTDOWN) {
         this.diag('mpv', 'warn', 'Received MPV_EVENT_SHUTDOWN from libmpv; stopping event polling');
@@ -2406,6 +2570,22 @@ export class MpvController {
     this.cachedAudioTracks = [];
     this.cachedSubTracks = [];
     this.learnedTracksForUrl = null;
+    for (const key of [
+      'time-pos',
+      'duration',
+      'video-params',
+      'track-list',
+      'chapter-list',
+      'eof-reached',
+      'paused-for-cache',
+      'seeking',
+      'file-format',
+      'video-codec',
+      'audio-codec-name',
+      'path',
+    ]) {
+      this.propCache.delete(key);
+    }
   }
 
   private pollObservedProperties(forceEmitPlayback: boolean): void {
@@ -2551,6 +2731,17 @@ export class MpvController {
                     selected: Boolean(t.selected),
                     external: Boolean(t.external),
                   };
+                  if (
+                    rawType === 'sub' &&
+                    Boolean(t.external) &&
+                    this.retimedSubTrackId === null &&
+                    this.activeExternalSubUrl &&
+                    t['external-filename'] === this.activeExternalSubUrl &&
+                    /^http:\/\/127\.0\.0\.1:\d+\/sub\//i.test(this.activeExternalSubUrl)
+                  ) {
+                    this.retimedSubTrackId = id;
+                    this.lastSelectedSid = id;
+                  }
                   if (rawType === 'audio') {
                     this.cachedAudioTracks.push(trackInfo);
                   } else {
@@ -3039,6 +3230,8 @@ export class MpvController {
     const bindings = this.bindings;
     this.ctx = null;
     this.bindings = null;
+    this.propCache.clear();
+    this.nativeObservedProps.clear();
     this.hasActiveFile = false;
     this.videoReadyEmitted = false;
     if (ctx && bindings) {
